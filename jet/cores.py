@@ -407,18 +407,33 @@ def pin(cores: Iterable[int]) -> None:
 
 def pool_check(cfg, topo=None):
     """核池防呆（doctor 與 check-config 共用）。回傳 [(狀態, 訊息)]；狀態 fail／warn／ok。
-    實體核模式：兄弟執行緒不在池裡的實體核整顆排除；可用實體核比單一工作要的少就 fail。"""
+    實體核模式：兄弟執行緒不在池裡的實體核整顆排除；可用實體核比單一工作要的少就 fail。
+    設了 cores.background（背景專用核段）時：背景段要放得下背景工作（loop 的核數）、其餘主段要放得下自測與完整層，
+    否則那類工作永遠配不到核、靜悄悄地不派（v67 實例：背景段 4 個實體核、背景閘門要 12 個）。"""
     need = max(cfg.selftest_cores, cfg.batch_cores)
+    bg_need = cfg.loop_cores or cfg.batch_cores
+    main_need = max(cfg.selftest_cores, cfg.nightly_cores or cfg.batch_cores)
     if cfg.core_unit != "physical":
-        return [("ok", f"邏輯核模式，池 {len(cfg.pool)} 顆")] if len(cfg.pool) >= need else \
+        out = [("ok", f"邏輯核模式，池 {len(cfg.pool)} 顆")] if len(cfg.pool) >= need else \
             [("fail", f"池只有 {len(cfg.pool)} 顆，單一工作要 {need} 顆")]
-    pp = PhysicalPool(cfg.pool, cfg.threads, topo)
-    n, ex = len(pp.units), pp.excluded
-    exs = f"；因為兄弟執行緒不在池裡而被排除的核：{ex[:16]}{'…' if len(ex) > 16 else ''}（把兄弟也加進 cores.pool）" if ex else ""
-    if n == 0:
-        return [("fail", f"實體核模式下可用實體核是 0 顆，排隊器永遠派不出工作{exs}")]
-    if n < need:
-        return [("fail", f"實體核模式下可用實體核只有 {n} 顆，單一工作要 {need} 顆{exs}")]
-    if ex:
-        return [("warn", f"實體核模式：可用 {n} 顆實體核，另有 {len(ex)} 條邏輯核被排除{exs}")]
-    return [("ok", f"實體核模式：可用 {n} 顆實體核")]
+        bg, rest = len(cfg.background), len(cfg.pool) - len(cfg.background)
+    else:
+        pp = PhysicalPool(cfg.pool, cfg.threads, topo, background=cfg.background)
+        n, ex = len(pp.units), pp.excluded
+        exs = f"；因為兄弟執行緒不在池裡而被排除的核：{ex[:16]}{'…' if len(ex) > 16 else ''}（把兄弟也加進 cores.pool）" if ex else ""
+        if n == 0:
+            return [("fail", f"實體核模式下可用實體核是 0 顆，排隊器永遠派不出工作{exs}")]
+        if n < need:
+            return [("fail", f"實體核模式下可用實體核只有 {n} 顆，單一工作要 {need} 顆{exs}")]
+        out = [("warn", f"實體核模式：可用 {n} 顆實體核，另有 {len(ex)} 條邏輯核被排除{exs}")] if ex else \
+            [("ok", f"實體核模式：可用 {n} 顆實體核")]
+        bg, rest = len(pp.bg_units), len(pp.main_units)
+    if cfg.background:
+        unit = "實體核" if cfg.core_unit == "physical" else "核"
+        if bg < bg_need:
+            out.append(("fail", f"背景專用核段只有 {bg} 顆{unit}，背景工作（{'、'.join(cfg.background_kinds)}）一個要 {bg_need} 顆，永遠配不到核、不會派"))
+        elif cfg.loop_probe_parallel > 1 and bg < bg_need * cfg.loop_probe_parallel:
+            out.append(("warn", f"背景專用核段 {bg} 顆{unit}，二分同時開 {cfg.loop_probe_parallel} 個探測要 {bg_need * cfg.loop_probe_parallel} 顆，探測會排隊"))
+        if rest < main_need:
+            out.append(("fail", f"扣掉背景專用核段後主段只剩 {rest} 顆{unit}，自測／完整層一個要 {main_need} 顆，永遠配不到核、不會派"))
+    return out
