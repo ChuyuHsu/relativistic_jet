@@ -68,6 +68,9 @@ class Config:
     nightly_timeout_s: int = 0        # 完整層逾時；0＝同 limits 的批測逾時
     nightly_require: tuple = ()       # 完整層開跑前必須存在的檔案路徑（例：測試引擎）；缺一個就不開跑、送一筆「未測」，不算紅
     nightly_keep_days: int = 7        # 完整層的 log 與報告留在 state_dir/nightly/<日期>/ 的天數
+    spread: bool = False              # 配核輪流（不再每次從最低編號開始），把測試攤到整個核池
+    background: List[int] = field(default_factory=list)   # 背景效能迴圈（background_kinds）專用的獨立核段；空＝不分段。必須在 pool 裡
+    background_kinds: tuple = ("baseline", "loopprobe")
     kill_orphans: bool = False        # 定期掃到孤兒測試行程（原主人已不在、還占著核）時是否自動殺；預設只回報事件
     job_env: tuple = ()               # 排隊器啟動時加進自己環境變數的 (名, 值) 清單（來自設定檔 env；例：TMPDIR 指到大碟，測試的暫存／log 就不寫在系統碟）
     main_red_ignore: tuple = ()       # 項目名符合其中一個正規式的，乾淨 main 上也紅時只記錄、不算「main 自己紅」（不擋批次）；預設空＝全部都算
@@ -136,6 +139,10 @@ def parse(d: dict) -> Config:
         pool = parse_cores(_need(cores, "pool", str))
     except ValueError as e:
         raise ConfigError(str(e))
+    try:
+        bg = parse_cores(str(cores.get("background") or ""))
+    except ValueError as e:
+        raise ConfigError(str(e))
     cfg = Config(
         remote=_need(git, "remote", str),
         main_branch=git.get("main", "main"),
@@ -184,6 +191,9 @@ def parse(d: dict) -> Config:
         main_red_ignore=tuple(pol.get("main_red_ignore", ())),
         job_env=_job_env(d.get("env")),
         kill_orphans=bool(cores.get("kill_orphans", False)),
+        spread=bool(cores.get("spread", False)),
+        background=bg,
+        background_kinds=tuple(str(x) for x in (cores.get("background_kinds") or ("baseline", "loopprobe"))),
         workflow_mode=str((d.get("workflow") or {}).get("mode", "gate_batch")),
         loop_enabled=bool(((d.get("workflow") or {}).get("loop") or {}).get("enabled", True)),
         loop_cores=int(((d.get("workflow") or {}).get("loop") or {}).get("cores", 0)),
@@ -292,6 +302,10 @@ def _validate(c: Config) -> None:
         raise ConfigError('有設 source 時 git.scope 必須是 "tracked"（清單裡有的才管）')
     if any(k not in ("selftest", "recheck", "point", "probe", "pretry", "baseline", "loopprobe", "nightly") for k in c.one_thread_kinds):
         raise ConfigError("cores.one_thread_kinds 只能列 selftest／recheck／point／probe／pretry／baseline／loopprobe／nightly")
+    if any(k not in ("selftest", "recheck", "point", "probe", "pretry", "baseline", "loopprobe", "nightly") for k in c.background_kinds):
+        raise ConfigError("cores.background_kinds 只能列 selftest／recheck／point／probe／pretry／baseline／loopprobe／nightly")
+    if c.background and not set(c.background) <= set(c.pool):
+        raise ConfigError("cores.background 的核必須都在 cores.pool 裡")
     if c.core_unit not in ("logical", "physical") or c.threads not in ("all", "one"):
         raise ConfigError('cores.unit 要是 "logical" 或 "physical"，cores.threads 要是 "all" 或 "one"')
     if not isinstance(c.max_selftest_slots_with_batch, int) or c.max_selftest_slots_with_batch < 0:

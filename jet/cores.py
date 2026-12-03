@@ -21,17 +21,41 @@ def parse_cores(spec: str) -> List[int]:
     return out
 
 
+def _pick(free: List, order: List, n: int, cursors: Dict[str, int], seg: str, spread: bool) -> List:
+    """從空的單位（free，依 order 的位置排序）挑 n 個。spread＝輪流：從上次挑到的下一個位置開始、繞一圈，
+    不再每次都從編號最低的開始（否則同一小段核永遠最忙、其餘永遠閒）；沒開就是最低編號先。"""
+    if not spread or not free:
+        return free[:n]
+    pos = {u: i for i, u in enumerate(order)}
+    start = cursors.get(seg, 0)
+    ranked = sorted(free, key=lambda u: (pos[u] < start, pos[u]))
+    got = ranked[:n]
+    cursors[seg] = pos[got[-1]] + 1
+    return got
+
+
 class CorePool:
-    def __init__(self, cores: Iterable[int]):
+    def __init__(self, cores: Iterable[int], spread: bool = False, background: Iterable[int] = ()):
         self.all: List[int] = sorted(cores)
         self.busy: Set[int] = set()
+        self.spread = spread
+        self.bg: Set[int] = set(background) & set(self.all)     # 背景效能迴圈專用的核段（沒設就沒有分段）
+        self._cursor: Dict[str, int] = {}
 
-    def acquire(self, n: int) -> List[int]:
-        """拿 n 顆空核；不夠就回空清單（不部分給）。"""
-        free = [c for c in self.all if c not in self.busy]
+    def _segment(self, segment: Optional[str]) -> List[int]:
+        if segment == "bg" and self.bg:
+            return [c for c in self.all if c in self.bg]
+        if segment == "main" and self.bg:
+            return [c for c in self.all if c not in self.bg]
+        return self.all
+
+    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
+        """拿 n 顆空核；不夠就回空清單（不部分給）。segment＝bg／main：背景迴圈只拿 bg 核段，其他工作只拿其餘的。"""
+        seg = self._segment(segment)
+        free = [c for c in seg if c not in self.busy]
         if len(free) < n:
             return []
-        got = free[:n]
+        got = _pick(free, seg, n, self._cursor, segment or "", self.spread)
         self.busy.update(got)
         return got
 
@@ -78,8 +102,11 @@ class PhysicalPool(CorePool):
     """
 
     def __init__(self, cores: Iterable[int], threads: str = "all",
-                 topo: Optional[Dict[int, FrozenSet[int]]] = None):
+                 topo: Optional[Dict[int, FrozenSet[int]]] = None, spread: bool = False,
+                 background: Iterable[int] = ()):
         cores = set(cores)
+        self.spread = spread
+        self._bg_cores = set(background)
         topo = read_topology() if topo is None else topo
         seen: Set[int] = set()
         self.units: List[Tuple[int, ...]] = []
@@ -95,18 +122,27 @@ class PhysicalPool(CorePool):
                 self.excluded.extend(sorted(sib & cores))
         self.threads = threads
         self._unit_of = {c: u for u in self.units for c in u}
-        super().__init__([c for u in self.units for c in u])
+        super().__init__([c for u in self.units for c in u], spread=spread, background=self._bg_cores)
+        self.bg_units = [u for u in self.units if set(u) & self.bg]          # 背景效能迴圈專用的實體核
+        self.main_units = [u for u in self.units if not (set(u) & self.bg)]
 
-    def _free_units(self) -> List[Tuple[int, ...]]:
-        return [u for u in self.units if not (set(u) & self.busy)]
+    def segment_units(self, segment: Optional[str] = None) -> List[Tuple[int, ...]]:
+        if segment == "bg" and self.bg_units:
+            return self.bg_units
+        if segment == "main" and self.bg_units:
+            return self.main_units
+        return self.units
 
-    def acquire(self, n: int, threads: Optional[str] = None) -> List[int]:
-        free = self._free_units()
+    def _free_units(self, segment: Optional[str] = None) -> List[Tuple[int, ...]]:
+        return [u for u in self.segment_units(segment) if not (set(u) & self.busy)]
+
+    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
+        free = self._free_units(segment)
         if n < 1 or len(free) < n:
             return []
         th = threads or self.threads                  # 這次要的執行緒模式（沒指定就用池的預設）
         got: List[int] = []
-        for u in free[:n]:
+        for u in _pick(free, self.segment_units(segment), n, self._cursor, segment or "", self.spread):
             self.busy.update(u)                       # 兄弟執行緒一起占住
             got.extend(u if th == "all" else u[:1])
         return got
