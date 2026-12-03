@@ -40,8 +40,8 @@ from .sched_idle import IdleMixin
 def make_pool(cfg):
     """依設定建核池：unit=physical 時以實體核為單位（兄弟執行緒不分給兩個槽）。"""
     if cfg.core_unit == "physical":
-        return PhysicalPool(cfg.pool, cfg.threads)
-    return CorePool(cfg.pool)
+        return PhysicalPool(cfg.pool, cfg.threads, spread=cfg.spread, background=cfg.background)
+    return CorePool(cfg.pool, spread=cfg.spread, background=cfg.background)
 
 
 def default_resources_ok(cfg) -> bool:
@@ -339,7 +339,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
     def _check_pool(self):
         """核池小到永遠派不出工作（例如實體核模式但池裡沒有兄弟執行緒）：不能靜悄悄，寫進最近錯誤。"""
         if hasattr(self.pool, "units"):
-            n = len(self.pool.units)
+            n = len(self.pool.segment_units("main"))
             ex = getattr(self.pool, "excluded", [])
         else:
             n, ex = len(self.pool.all), []
@@ -709,20 +709,23 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
     def _own_pgids(self):
         return {getattr(r.handle, "pgid", None) for r in self.jobs.values()} - {None}
 
-    def _acquire(self, n: int, threads: Optional[str] = None) -> List[int]:
+    def _acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
         if self._bad is None:
             self._bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
         added = self._bad - self.pool.busy
         self.pool.busy |= added
         try:
-            return self.pool.acquire(n, threads) if (threads and hasattr(self.pool, "units")) else self.pool.acquire(n)
+            return self.pool.acquire(n, threads, segment)
         finally:
             self.pool.busy -= added
 
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None) -> bool:
-        cores = self._acquire(ncores, "one" if kind in self.cfg.one_thread_kinds else None)
+        seg = None
+        if self.cfg.background:      # 有設獨立核段：背景效能迴圈只用它，閘門、自測不進去
+            seg = "bg" if kind in self.cfg.background_kinds else "main"
+        cores = self._acquire(ncores, "one" if kind in self.cfg.one_thread_kinds else None, seg)
         if not cores:
             return False
         ctx = self.repo.worktree(sha)

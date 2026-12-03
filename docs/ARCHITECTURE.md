@@ -84,7 +84,7 @@ docs/           DESIGN（設計）、ARCHITECTURE（本檔）
 | --- | --- |
 | git | remote、main、branch_patterns |
 | paths | state_dir、work_dir |
-| cores | pool（如 `"0-7"`）、selftest_cores、batch_cores、reserve_for_selftest |
+| cores | pool（如 `"0-7"`）、selftest_cores、batch_cores、reserve_for_selftest、spread（配核輪流、攤到整個核池；預設關＝最低編號先）、background（背景效能迴圈專用的核段，必須在 pool 內；設了之後 background_kinds 預設 baseline／loopprobe 只用它，其餘工作只用 pool 去掉它的部分）、kill_orphans |
 | limits | selftest_timeout_s、batch_timeout_s、batch_max、points、double_fail_halt、min_free_mem_mb、min_free_disk_mb |
 | policy | require_approval、order（`parallel` 不分先後／`review_first` 先審後測） |
 | commands | test（必要）、classify（選配） |

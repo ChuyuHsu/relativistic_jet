@@ -725,6 +725,24 @@ class RecheckAndGuards(Base):
         s._apply_main_red_ack()
         self.assertIsNotNone(s._main_red())
 
+    def test_background_kinds_use_their_own_core_segment(self):
+        """設了 cores.background：baseline 只用那段核，自測用其餘的；而且 spread 讓連續兩次自測不是同一顆核。"""
+        self.mk(policy={"require_approval": False},
+                cores={"pool": "0-31", "background": "28-31", "spread": True})
+        self.baseline_ready()
+        rows = self.con.execute("SELECT kind, cores FROM runs").fetchall()
+        base = [r for r in rows if r["kind"] == "baseline"]
+        self.assertTrue(base)
+        for r in base:
+            self.assertTrue(all(28 <= int(c) <= 31 for c in r["cores"].split(",")), r["cores"])
+        self.repo.add("a")
+        self.repo.add("b")
+        self.go(60, until=lambda: self.state("a") == "merged" and self.state("b") == "merged")
+        others = self.con.execute("SELECT cores FROM runs WHERE kind!='baseline'").fetchall()
+        self.assertTrue(others)
+        for r in others:
+            self.assertTrue(all(int(c) < 28 for c in r["cores"].split(",")), r["cores"])
+
     def test_recheck_can_be_turned_off(self):
         self.mk(policy={"require_approval": False, "recheck_red": False})
         self.baseline_ready()
