@@ -44,6 +44,30 @@ class SourceMixin:
         self._src_err_last = None
         self._entries = {e["branch"]: e for e in entries}
         store.sync_tracked(self.con, entries)
+        self._apply_main_red_ack()
+
+    def _apply_main_red_ack(self):
+        """看板的 POST /api/main-red-ack（總指揮解除「main 自己紅、不推批次」）：清單帶 main_red_ack{id,at,actor}，
+        每個 id 只套一次（記在 meta main_red_ack_seen，重啟不重套）。只在 ack 比「main 紅」的宣告晚才算數，
+        舊的 ack 不能解除後來才發現的新紅。效果等同 jet main-red-ack（誰、何時留在 audit）。"""
+        ack = getattr(getattr(self.source, "drops", None), "main_red_ack", None) if self.source is not None else None
+        if not ack:
+            return
+        seen = store.get_meta(self.con, "main_red_ack_seen")
+        if seen == str(ack["id"]):
+            return
+        store.set_meta(self.con, "main_red_ack_seen", str(ack["id"]))
+        raw = store.get_meta(self.con, "main_red")
+        try:
+            d = json.loads(raw) if raw else None
+        except ValueError:
+            d = None
+        if not d or d.get("acked") or d.get("main") != self.main or ack["at"] < d.get("at", 0):
+            return
+        d["acked"] = True
+        store.set_meta(self.con, "main_red", json.dumps(d, ensure_ascii=False))
+        store.audit(self.con, ack["actor"], "main-red-ack", {"via": "board", "id": ack["id"]})
+        store.add_info_event(self.con, "main_red_acked", None, f"{ack['actor']} 在看板解除了 main 自己紅的擋（不推批次）")
 
     def _repull(self) -> bool:
         """推 main 前重拉一次清單（每輪最多一次）。一定要成功才能推：失敗就這輪不推，過一會兒再試。"""

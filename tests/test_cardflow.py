@@ -797,6 +797,12 @@ class DropCheckFlowTest(CF):
         with self.assertRaises(SourceError):
             parse_payload({"entries": [], "drop_checks": [{"card": "C"}]})
 
+    def test_payload_main_red_ack(self):
+        _, d = parse_payload({"cards": [], "drop_checks": [], "main_red_ack": {"id": 7, "at": 5, "actor": "boss"}})
+        self.assertEqual(d.main_red_ack, {"id": 7, "at": 5, "actor": "boss"})
+        _, d = parse_payload({"cards": [], "drop_checks": [], "main_red_ack": {"id": "x"}})
+        self.assertIsNone(d.main_red_ack)
+
     def test_emits_once_and_again_when_result_changes(self):
         self.repo.drop_res["x"] = self.res()
         self.drops = [{"card": "C1", "branch": "x", "superseded_by_branch": "y"}]

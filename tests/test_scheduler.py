@@ -693,6 +693,38 @@ class RecheckAndGuards(Base):
         self.assertTrue(any(r["action"] == "main-red-ack" and r["actor"] == "tester"
                             for r in self.con.execute("SELECT * FROM audit")))
 
+    def test_recheck_runs_on_clean_main_not_on_branch_stack(self):
+        """乾淨 main 複驗：複驗工作用的提交就是 main 本身，不是疊著分支的版本。"""
+        self.mk(policy={"require_approval": False})
+        self.baseline_ready()
+        self.repo.main_red = {"X"}
+        self.repo.add("a")
+        self.go(30, until=lambda: self.state("a") in ("queued", "rejected"))
+        rows = self.con.execute("SELECT commit_sha, base_sha FROM runs WHERE kind='recheck'").fetchall()
+        self.assertTrue(rows)
+        for r in rows:
+            self.assertEqual(r["commit_sha"], "m0")
+
+    def test_board_main_red_ack_applies_once_and_ignores_stale(self):
+        """看板的 main-red-ack：新的 id 才套用、只套一次；比紅的宣告還早的 ack 不能解除新紅。"""
+        from types import SimpleNamespace as NS
+        self.mk(policy={"require_approval": False})
+        s = self.s
+        s._declare_main_red({"X"}, "a")
+        at = json.loads(store.get_meta(self.con, "main_red"))["at"]
+        s.source = NS(drops=NS(main_red_ack={"id": 5, "at": at - 100, "actor": "boss"}))
+        s._apply_main_red_ack()
+        self.assertIsNotNone(s._main_red())                      # 舊 ack：不算
+        s.source = NS(drops=NS(main_red_ack={"id": 6, "at": at + 5, "actor": "boss"}))
+        s._apply_main_red_ack()
+        self.assertIsNone(s._main_red())
+        self.assertTrue(any(r["action"] == "main-red-ack" and r["actor"] == "boss"
+                            for r in self.con.execute("SELECT * FROM audit")))
+        self.assertTrue(self.events_of("main_red_acked"))
+        s._declare_main_red({"Y"}, "a")                          # 之後又紅：同一個 id 不會再解除
+        s._apply_main_red_ack()
+        self.assertIsNotNone(s._main_red())
+
     def test_recheck_can_be_turned_off(self):
         self.mk(policy={"require_approval": False, "recheck_red": False})
         self.baseline_ready()
