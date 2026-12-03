@@ -84,7 +84,7 @@ docs/           DESIGN（設計）、ARCHITECTURE（本檔）
 | --- | --- |
 | git | remote、main、branch_patterns |
 | paths | state_dir、work_dir |
-| cores | pool（如 `"0-7"`）、selftest_cores、batch_cores、reserve_for_selftest、spread（配核輪流、攤到整個核池；預設關＝最低編號先）、background（背景效能迴圈專用的核段，必須在 pool 內；設了之後 background_kinds 預設 baseline／loopprobe 只用它，其餘工作只用 pool 去掉它的部分）、kill_orphans |
+| cores | pool（如 `"0-7"`）、selftest_cores、batch_cores、reserve_for_selftest、spread（配核輪流、攤到整個核池；預設關＝最低編號先）、background（背景效能迴圈專用的核段，必須在 pool 內；設了之後 background_kinds 預設 baseline／loopprobe 只用它，其餘工作只用 pool 去掉它的部分）、kill_orphans、forbidden（絕不能碰的核；pool 與它重疊就拒絕載入設定，serve 起不來、check-config 報錯）；`python3 -m jet.cli cores <jet.json>` 印出 pool／background／main／forbidden，其他地方要核段一律用它，不要各抄一份 |
 | limits | selftest_timeout_s、batch_timeout_s、batch_max、points、double_fail_halt、min_free_mem_mb、min_free_disk_mb |
 | policy | require_approval、order（`parallel` 不分先後／`review_first` 先審後測） |
 | commands | test（必要）、classify（選配） |

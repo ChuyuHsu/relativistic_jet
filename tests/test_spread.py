@@ -73,6 +73,19 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual((c.spread, c.background), (True, [30, 31, 32, 33, 34, 35]))
             self.assertEqual(c.background_kinds, ("baseline", "loopprobe"))
 
+    def test_forbidden_overlap_refuses(self):
+        import json, tempfile, os
+        base = {"git": {"remote": "x"}, "cores": {"pool": "4-35", "forbidden": "0-3,30-31"},
+                "commands": {"test": ["t"]}}
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "jet.json")
+            json.dump(base, open(f, "w"))
+            with self.assertRaises(config.ConfigError):
+                config.load(f)
+            base["cores"]["forbidden"] = "0-3,36-51"
+            json.dump(base, open(f, "w"))
+            self.assertEqual(config.load(f).forbidden[:4], [0, 1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

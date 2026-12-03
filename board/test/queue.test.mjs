@@ -836,6 +836,8 @@ test('流程模式與背景循環：workflow_status 回報、/api/workflow 讀�
   await hook(e, [{ id: 'w1', kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'running', last_result: 'green', main_sha: 'abc' } }]);
   let w = await (await call(e, 'GET', '/api/workflow')).json();
   assert.equal(w.mode, 'direct_merge'); assert.equal(w.loop.state, 'running'); assert.deepEqual(w.open_hotfix, []);
+  // 跑的時候 last_result 一律 null（上一輪別的 commit 的結果不能當現在的），上一輪放 previous_result，並帶 running_sha
+  assert.equal(w.loop.last_result, null); assert.equal(w.loop.previous_result, 'green'); assert.equal(w.loop.running_sha, 'abc');
   await claim(e, 'cul', 'thcul');
   const red = { id: 'r1', kind: 'loop_culprit', main_sha: 'deadbeefcafe1234', culprit_card: 'cul', culprit_commit: '1234567abcdef', failed_items: [{ item: 'unit_x' }], detail: 'bisect 找到' };
   const r1 = await (await hook(e, [red])).json();

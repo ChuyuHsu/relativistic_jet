@@ -145,8 +145,8 @@ function redDraw(w){
   const st=x=>S[x]||x,lp=w.loop||{};
   if(!w.main_red&&!L.length){
     if(w.mode!=='direct_merge')return panel('','沒有背景測試','<div class="m">目前是閘門批測模式，main 的紅綠看批測結果。</div>');
-    if(lp.last_result==='green'||lp.state==='green')return panel('ok','main 全綠',`<div class="m">背景測試最後一次通過${lp.last_run_at?'：'+fmt(lp.last_run_at):''}${lp.main_sha?'（'+esc(String(lp.main_sha).slice(0,8))+'）':''}</div>`);
-    return panel('wait','尚未收到背景測試結果',`<div class="m">背景測試${lp.state==='running'?'正在跑第一輪':'還沒有完成的結果'}${lp.last_run_at?'（開始 '+fmt(lp.last_run_at)+'）':''}，跑完才知道 main 紅綠。</div>`);
+    if(lp.state==='green'||(lp.state!=='running'&&lp.last_result==='green'))return panel('ok','main 全綠',`<div class="m">背景測試最後一次通過${lp.last_run_at?'：'+fmt(lp.last_run_at):''}${lp.main_sha?'（'+esc(String(lp.main_sha).slice(0,8))+'）':''}</div>`);
+    return panel('wait','尚未收到背景測試結果',`<div class="m">背景測試${lp.state==='running'?'正在測 '+(lp.running_sha?esc(String(lp.running_sha).slice(0,8)):'最新 main')+'，上一輪'+(lp.previous_result==='green'?'（別的 commit）綠':lp.previous_result==='red'?'（別的 commit）紅':'沒有結果')+'':'還沒有完成的結果'}，跑完才知道 main 紅綠。</div>`);
   }
   panel('bad',`main 紅項 ${L.length||'？'} 個${w.triage&&w.triage.status==='pending'?'<span class="m">（等總指揮讀 diff 判斷嫌疑）</span>':''}`,
     L.length?L.map(r=>`<div class="it"><b>${esc(r.item)}</b>${r.summary?`<span class="m"> ${esc(r.summary)}</span>`:''}<br><span class="m">${r.fixers.length?'修理中：'+r.fixers.map(f=>`${esc(f.id)}（${esc(st(f.stage))}${f.owner?'・'+esc(f.owner):''}）`).join('、'):(r.suspects.length?'嫌疑分支：'+r.suspects.map(esc).join('、')+'（驗證中）':'還沒有人在修')}</span></div>`).join(''):'<div class="m">紅項明細還沒回報</div>');
@@ -177,7 +177,7 @@ function wfDraw(w){
   if(!w.mode){wf.className='pill';wf.lastChild.textContent='未設定流程';return}
   const dm=w.mode==='direct_merge',hot=(w.open_hotfix||[]).length;
   const red=w.main_red||(w.red_items||[]).length;
-  const cls=red?'pr':(L.state==='green'||L.last_result==='green'?'pg':(dm?'pa':''));
+  const cls=red?'pr':(L.state==='green'||(L.state!=='running'&&L.last_result==='green')?'pg':(dm?'pa':''));
   wf.className='pill '+cls;
   wf.title=(dm?'直接合併：自測綠就合 main，背景循環對 main 跑完整測試':'閘門批測：攢批測過才合 main')+(L.last_run_at?'｜上次 '+fmt(L.last_run_at):'');
   wf.lastChild.textContent=(dm?'直接合併':'閘門批測')+(dm?'・'+(st[L.state]||L.state||'未知'):'')+(hot?'・急修 '+hot:'');
