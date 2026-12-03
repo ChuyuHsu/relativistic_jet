@@ -145,9 +145,15 @@ async function desired(req, env) {
         const sc = c.superseded_by ? by.get(c.superseded_by) : null;
         return { card: c.id, branch: c.branch || branchFor(env, c.id), superseded_by_branch: sc ? (sc.branch || branchFor(env, sc.id)) : null, dropping_at: c.dropping_at };   // dropping_at 請原樣帶回事件，用來認是哪一次放棄
       });
-      const tri = await getTriage(env.DB);   // 總指揮判斷出的嫌疑分支：排隊器只驗證一次（與 cards、drop_checks 同層）
+      const metaRows = (await env.DB.prepare("SELECT key,value FROM meta WHERE key IN ('triage','main_red_ack')").all()).results;   // 一次讀：紅燈判斷與解除 main 紅的指令
+      const metaOf = k => { try { const r = metaRows.find(x => x.key === k); return r ? JSON.parse(r.value) : null; } catch { return null; } };   // 壞值當沒有
+      const tri = metaOf('triage');   // 總指揮判斷出的嫌疑分支：排隊器只驗證一次（與 cards、drop_checks 同層）
       const loop_suspect = tri && tri.status === 'answered' && tri.verdict === 'suspects' && tri.suspects && tri.suspects.length ? { main_sha: tri.main_sha, branch: tri.suspects[0].branch } : null;
-      return json(loop_suspect ? { cards: out, drop_checks, loop_suspect } : { cards: out, drop_checks });
+      const main_red_ack = metaOf('main_red_ack');   // 總指揮解除「main 自己紅」的指令：排隊器每個 id 只套一次
+      const res = { cards: out, drop_checks };
+      if (loop_suspect) res.loop_suspect = loop_suspect;
+      if (main_red_ack) res.main_red_ack = main_red_ack;
+      return json(res);
     }
     return json(out);
   } catch (err) { if (isQuota(err)) throw err; return json({ error: '看板內部錯誤' }, 500); }
@@ -360,6 +366,17 @@ async function handleInner(req, env, ctx, gated = false) {
     const lowest_fps = [...fa.values()].map(a => ({ item: a.item, runs: a.runs, avg: r1(a.sum / a.runs), min: a.min, last: a.last })).sort((a, b) => a.avg - b.avg).slice(0, 15);
     const most_draw_calls = [...da.values()].map(a => ({ item: a.item, runs: a.runs, avg: r1(a.sum / a.runs), max: a.max, last: a.last })).sort((a, b) => b.avg - a.avg).slice(0, 15);
     return json({ runs, slowest, lowest_fps, most_draw_calls });
+  }
+  if (path === '/api/main-red-ack' && req.method === 'POST') {   // 總指揮解除排隊器「main 自己紅、不推批次」的擋（等同在排隊器那台下 jet main-red-ack）；排隊器下次拉清單時套用
+    const t = now();
+    const mr = await db.prepare("SELECT value FROM meta WHERE key='main_red'").first();
+    let cur = null; try { cur = mr ? JSON.parse(mr.value) : null; } catch { /* 壞值當沒有 */ }
+    const prev = await db.prepare("SELECT value FROM meta WHERE key='main_red_ack'").first();
+    let pj = null; try { pj = prev ? JSON.parse(prev.value) : null; } catch { /* 壞值當沒有 */ }
+    const ack = { id: Math.max(t, ((pj && pj.id) || 0) + 1), at: t, actor, main_sha: cur && cur.main_sha ? String(cur.main_sha).slice(0, 40) : null, note: body.note ? String(body.note).slice(0, 300) : null };
+    await db.prepare("INSERT INTO meta(key,value,updated_at) VALUES('main_red_ack',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind(JSON.stringify(ack), t).run();
+    await db.prepare("DELETE FROM meta WHERE key='main_red'").run();   // 看板上的紅燈提示一併收掉；排隊器若又判紅會再回報
+    return json({ ok: true, ack });
   }
   if (path === '/api/triage' && req.method === 'POST') {   // 總指揮讀完 diff 回報嫌疑分支（或看不出來）
     const tri = await getTriage(db);

@@ -1248,3 +1248,18 @@ test('idle_blocked：開發機沒有可測的卡 → 叫醒審查串與擋路卡
   assert.equal(r4.applied, 0);
   assert.equal(r4.stale, 1);
 });
+
+test('main-red-ack：總指揮解除紅燈；清單（with=drop_checks）帶 main_red_ack，id 每次遞增；要有 actor 與寫入權杖', async () => {
+  const e = mkenv();
+  await hook(e, [{ id: 'k1', kind: 'loop_red', main_sha: 'deadbeefcafe1234', failed_items: [{ item: 'godot_bgm' }] }]);
+  assert.ok((await (await call(e, 'GET', '/api/workflow')).json()).main_red);
+  assert.equal((await call(e, 'POST', '/api/main-red-ack', { actor: '' })).status, 400);                              // 沒 actor
+  assert.equal((await call(e, 'POST', '/api/main-red-ack', { actor: 'cmd' }, 'h')).status, 401);           // 排隊器權杖不能寫
+  const r = await (await call(e, 'POST', '/api/main-red-ack', { actor: 'cmd', note: '誤判' })).json();
+  assert.equal(r.ok, true); assert.equal(r.ack.main_sha, 'deadbeefcafe1234');
+  assert.equal((await (await call(e, 'GET', '/api/workflow')).json()).main_red, null);
+  const d = await (await call(e, 'GET', '/api/queue/desired?with=drop_checks', undefined, 'h')).json();
+  assert.equal(d.main_red_ack.id, r.ack.id); assert.equal(d.main_red_ack.actor, 'cmd');
+  const r2 = await (await call(e, 'POST', '/api/main-red-ack', { actor: 'cmd' })).json();
+  assert.ok(r2.ack.id > r.ack.id);
+});
