@@ -71,6 +71,7 @@ class Config:
     spread: bool = False              # 配核輪流（不再每次從最低編號開始），把測試攤到整個核池
     background: List[int] = field(default_factory=list)   # 背景效能迴圈（background_kinds）專用的獨立核段；空＝不分段。必須在 pool 裡
     background_kinds: tuple = ("baseline", "loopprobe")
+    forbidden: List[int] = field(default_factory=list)   # 核池絕不能碰的核（例如給人用的核、別的開發線的核段）；pool 和它重疊就拒絕載入設定
     kill_orphans: bool = False        # 定期掃到孤兒測試行程（原主人已不在、還占著核）時是否自動殺；預設只回報事件
     job_env: tuple = ()               # 排隊器啟動時加進自己環境變數的 (名, 值) 清單（來自設定檔 env；例：TMPDIR 指到大碟，測試的暫存／log 就不寫在系統碟）
     main_red_ignore: tuple = ()       # 項目名符合其中一個正規式的，乾淨 main 上也紅時只記錄、不算「main 自己紅」（不擋批次）；預設空＝全部都算
@@ -143,6 +144,10 @@ def parse(d: dict) -> Config:
         bg = parse_cores(str(cores.get("background") or ""))
     except ValueError as e:
         raise ConfigError(str(e))
+    try:
+        forb = parse_cores(str(cores.get("forbidden") or ""))
+    except ValueError as e:
+        raise ConfigError(str(e))
     cfg = Config(
         remote=_need(git, "remote", str),
         main_branch=git.get("main", "main"),
@@ -193,6 +198,7 @@ def parse(d: dict) -> Config:
         kill_orphans=bool(cores.get("kill_orphans", False)),
         spread=bool(cores.get("spread", False)),
         background=bg,
+        forbidden=forb,
         background_kinds=tuple(str(x) for x in (cores.get("background_kinds") or ("baseline", "loopprobe"))),
         workflow_mode=str((d.get("workflow") or {}).get("mode", "gate_batch")),
         loop_enabled=bool(((d.get("workflow") or {}).get("loop") or {}).get("enabled", True)),
@@ -304,6 +310,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("cores.one_thread_kinds 只能列 selftest／recheck／point／probe／pretry／baseline／loopprobe／nightly")
     if any(k not in ("selftest", "recheck", "point", "probe", "pretry", "baseline", "loopprobe", "nightly") for k in c.background_kinds):
         raise ConfigError("cores.background_kinds 只能列 selftest／recheck／point／probe／pretry／baseline／loopprobe／nightly")
+    if set(c.forbidden) & set(c.pool):
+        raise ConfigError(f"cores.pool 和 cores.forbidden 重疊（排隊器不能碰這些核）：{sorted(set(c.forbidden) & set(c.pool))}")
     if c.background and not set(c.background) <= set(c.pool):
         raise ConfigError("cores.background 的核必須都在 cores.pool 裡")
     if c.core_unit not in ("logical", "physical") or c.threads not in ("all", "one"):

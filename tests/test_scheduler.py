@@ -946,12 +946,16 @@ class DirectMerge(Base):
         rows = self.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id").fetchall()
         self.assertEqual(len(rows), n0 + 1)                    # 只多一筆（green → running）
         last = _j.loads(rows[-1][0])["loop"]
-        self.assertEqual((last["state"], last["last_result"], last["last_run_at"]), ("running", "green", 111.0))
+        # 跑的時候 last_* 是 null（上一輪別的 commit 的結果不能當現在的），搬到 previous_*，並帶 running_sha
+        self.assertEqual((last["state"], last["last_result"], last["last_run_at"]), ("running", None, None))
+        self.assertEqual((last["previous_result"], last["previous_run_at"]), ("green", 111.0))
+        self.assertIn("running_sha", last)
+        self.assertEqual(s._wf_prev()["last_result"], "green")      # 內部還原：結束後（idle／green）仍沿用最近結果
         # 紅的結果也沿用（含紅項）
         s._wf_status("red", main_sha="bbb", last_run_at=222.0, last_result="red", failed_items=["t1"])
         s._loop_step()
         last = _j.loads(self.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id DESC LIMIT 1").fetchone()[0])["loop"]
-        self.assertEqual((last["state"], last["last_result"], last["failed_items"]), ("running", "red", ["t1"]))
+        self.assertEqual((last["state"], last["last_result"], last["previous_result"], last["failed_items"]), ("running", None, "red", ["t1"]))
 
     def test_loop_perf_item_times(self):
         import os as _os

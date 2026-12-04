@@ -353,6 +353,26 @@ def cmd_check_config(args):
     return 0
 
 
+def cmd_cores(args):
+    """印出排隊器設定裡的核池（唯一來源）：其他文件、工具要核段時用這個，不要各自抄一份。"""
+    try:
+        cfg = config.load(args.path)
+    except (config.ConfigError, OSError) as e:
+        print(f"設定檔有問題：{e}", file=sys.stderr)
+        return 1
+    def rng(xs):
+        xs = sorted(xs); out = []
+        for x in xs:
+            if out and out[-1][1] == x - 1: out[-1][1] = x
+            else: out.append([x, x])
+        return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+    print(f"pool={rng(cfg.pool)}")
+    print(f"background={rng(cfg.background)}")
+    print(f"main={rng(set(cfg.pool) - set(cfg.background))}")
+    print(f"forbidden={rng(cfg.forbidden)}")
+    return 0
+
+
 def cmd_init_keys(args):
     cfg = config.load(_cfg_path(args))
     if not cfg.read_key_file or not cfg.write_key_file:
@@ -484,6 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("resolve", cmd_resolve, "把待辦事件標成已處理"); sp.add_argument("id", type=int)
 
     add("serve", cmd_serve, "啟動排隊器主行程")
+    sp = sub.add_parser("cores", help="印出設定檔裡的核池（pool／background／main／forbidden）"); sp.add_argument("path"); sp.set_defaults(fn=cmd_cores)
     sp = sub.add_parser("check-config", help="檢查設定檔格式"); sp.add_argument("path"); sp.set_defaults(fn=cmd_check_config)
     sp = add("init-keys", cmd_init_keys, "產生讀、寫鑰匙檔"); sp.add_argument("--force", action="store_true")
     add("backup", cmd_backup, "立刻做一份備份（唯讀快照）")

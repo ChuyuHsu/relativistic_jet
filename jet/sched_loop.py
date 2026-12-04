@@ -211,6 +211,12 @@ class LoopMixin:
         loop = {"state": state, "last_run_at": kw.get("last_run_at"), "last_result": kw.get("last_result"),
                 "main_sha": kw.get("main_sha", self.main), "failed_items": kw.get("failed_items", []),
                 "next_run_at": kw.get("next_run_at")}
+        if state == "running":
+            # 跑的時候 last_result／last_run_at 是「上一輪、別的 commit」的結果，不能當現在 main 的結果給人看（看板、通知、總指揮曾因此誤報 main 綠）：
+            # 搬到 previous_*，last_* 回 null，並帶 running_sha 標明現在在測哪個 commit
+            loop.update(previous_result=loop["last_result"], previous_run_at=loop["last_run_at"],
+                        previous_sha=kw.get("previous_sha"), running_sha=loop["main_sha"],
+                        last_result=None, last_run_at=None)
         d = {"mode": self.cfg.workflow_mode, "loop": loop}
         key = json.dumps(d, sort_keys=True, ensure_ascii=False)
         if store.get_meta(self.con, "wf_status") != key:
@@ -235,9 +241,13 @@ class LoopMixin:
     def _wf_prev(self):
         """上一筆 workflow_status 的 loop 部分（沒有或壞掉回空 dict）。"""
         try:
-            return (json.loads(store.get_meta(self.con, "wf_status") or "{}").get("loop") or {})
+            loop = dict(json.loads(store.get_meta(self.con, "wf_status") or "{}").get("loop") or {})
         except (ValueError, AttributeError):
             return {}
+        if loop.get("state") == "running":      # 跑的時候 last_* 被搬去 previous_*（見 _wf_status）：還原成「最近一次完成的結果」
+            loop["last_result"] = loop.get("previous_result")
+            loop["last_run_at"] = loop.get("previous_run_at")
+        return loop
 
     def _loop_cfg(self):
         cores = self.cfg.loop_cores or self.cfg.batch_cores
@@ -275,7 +285,8 @@ class LoopMixin:
             prev = self._wf_prev()
             self._wf_status("bisecting" if store.get_meta(self.con, "loop_bisect") else "running",
                             last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
-                            failed_items=prev.get("failed_items", []), main_sha=self.main)
+                            failed_items=prev.get("failed_items", []), main_sha=self.main,
+                            previous_sha=prev.get("previous_sha") if prev.get("state") == "running" else prev.get("main_sha"))
             return
         if self._nightly_starving():
             return                            # 每日完整層等核太久：不啟動新的背景探測／基準，讓已在跑的跑完、核空出來

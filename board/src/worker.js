@@ -210,7 +210,12 @@ async function handleInner(req, env, ctx, gated = false) {
         fixers: hotRows.filter(c => item && new RegExp(`(^|[^A-Za-z0-9_.-])${item.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_.-])`).test(String(c.body || ''))).map(c => ({ id: c.id, stage: stageOf(c), owner: c.owner, owner_thread: c.owner_thread })),
         suspects: triage && triage.suspects ? triage.suspects.map(s => s.branch) : [] };
     });
-    return json({ mode: wf?.mode ?? null, loop: wf?.loop ?? null, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
+    // 防呆：舊版排隊器在 running 時還帶著上一輪的 last_*，這裡統一搬到 previous_*（running 時 last_result 一律是 null）
+    let loop = wf?.loop ?? null;
+    if (loop && loop.state === 'running' && !('previous_result' in loop)) {
+      loop = { ...loop, previous_result: loop.last_result ?? null, previous_run_at: loop.last_run_at ?? null, running_sha: loop.main_sha ?? null, last_result: null, last_run_at: null };
+    }
+    return json({ mode: wf?.mode ?? null, loop, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
   }
   let m;
   if (req.method === 'GET' && path === '/api/cards') {

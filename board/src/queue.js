@@ -99,7 +99,7 @@ export async function handleHook(req, env, ctx) {
         if (!['gate_batch', 'direct_merge'].includes(e.mode)) { stale++; hl(e, 'workflow_status 的 mode 要是 gate_batch 或 direct_merge'); return; }
         const val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null }).slice(0, 4000);
         q("INSERT INTO meta(key,value,updated_at) VALUES('workflow',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", val, T);
-        if (e.loop && (e.loop.state === 'green' || e.loop.last_result === 'green')) q("DELETE FROM meta WHERE key='main_red'");
+        if (e.loop && (e.loop.state === 'green')) q("DELETE FROM meta WHERE key='main_red'");
         applied++; return;
       }
       if (kind === 'loop_perf') {   // 背景測試一輪的效能量測：{main_sha, perf:{kind, wall_s, cores, cpu_util, items, top:[{item,secs}]}}；留最近 200 輪，給優化參考
