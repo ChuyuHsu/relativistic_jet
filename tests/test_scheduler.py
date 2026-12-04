@@ -924,6 +924,38 @@ class DirectMerge(Base):
         base = [p for p in perf if p["kind"] == "baseline"]
         self.assertEqual([p["result"] for p in base], ["green"] * 3)
 
+    def _single_suspect(self):
+        import json as _j
+        from types import SimpleNamespace as NS
+        s = self.mk(workflow={"mode": "direct_merge"})
+        self.repo.add("a")
+        s.repo.commits_between = lambda a, b: ["c1"]                 # 最後綠到現在紅只差一個提交
+        s._known_red = lambda layer, sha: set()
+        store.set_meta(self.con, "loop_green", "c0")
+        s._loop_result("c1", NS(status="fail", failed_items=["t1"]), {})
+        return s, _j.loads(store.get_meta(self.con, "loop_bisect") or "null")
+
+    def test_single_suspect_is_retested_before_naming(self):
+        """只剩單一嫌疑提交：先進重測（不直接點名、不開急修）；重測仍紅才點名。"""
+        from types import SimpleNamespace as NS
+        s, st = self._single_suspect()
+        self.assertEqual((st["cands"], st["hi"], st.get("hi_ok")), (["c1"], 0, None))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM events WHERE kind='loop_culprit'").fetchone()[0], 0)
+        s._on_loopprobe(NS(head_sha="c1"), NS(status="fail", failed_items=["t1"]))      # 重測仍紅
+        st = __import__("json").loads(store.get_meta(self.con, "loop_bisect"))
+        self.assertTrue(st["hi_ok"])
+        s._loop_conclude(st)                                                           # 照 _loop_step 的下一步：定案
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM events WHERE kind='loop_culprit'").fetchone()[0], 1)
+
+    def test_single_suspect_retest_green_is_flaky_not_hotfix(self):
+        from types import SimpleNamespace as NS
+        s, st = self._single_suspect()
+        s._on_loopprobe(NS(head_sha="c1"), NS(status="pass", failed_items=[]))          # 重測綠＝偶發
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM events WHERE kind='loop_culprit'").fetchone()[0], 0)
+        self.assertEqual(store.get_meta(self.con, "loop_bisect"), "")
+        ev = self.con.execute("SELECT detail FROM events WHERE kind='loop_green' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("抖動", ev)
+
     def test_loop_streak_rules(self):
         """連續綠規則：pass 才加一；有已知紅不加並歸零；timeout 歸零；infra／cancelled 不動。"""
         from types import SimpleNamespace as NS

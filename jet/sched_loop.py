@@ -395,7 +395,10 @@ class LoopMixin:
                     "detail": f"請先看代碼找嫌疑分支（{len(cands)} 個提交），{self.cfg.loop_triage_wait_s} 秒內回報，逾時改二分"}, force=True)
             store.set_meta(c, "loop_bisect", json.dumps(st))
         elif len(cands) == 1:
-            self._loop_conclude({"items": sorted(new_red), "cands": cands, "lo": -1, "hi": 0})
+            # 只剩單一嫌疑提交也先對它自己重測一次紅項（和二分收尾同一條路：_loop_step 的 hi_ok 重測），再紅才點名、沒再紅＝抖動不開急修；
+            # 一次的紅可能是偶發（機器忙、逾時類），不能單憑它就把一個提交釘成兇手
+            store.set_meta(c, "loop_bisect", json.dumps({"items": sorted(new_red), "cands": cands, "lo": -1, "hi": 0,
+                                                          "phase": "bisect", "queue": [], "red_sha": sha}))
 
     def _loop_suspect_idx(self, st):
         """看板在清單裡回報的嫌疑分支（要對上這次紅的 main）→ 它在候選提交裡的位置；沒有或對不上回 None。"""
