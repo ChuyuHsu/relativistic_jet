@@ -23,6 +23,7 @@
 
 - `bisect`（預設）：背景測試出現新紅項就直接二分。
 - `code_first`：先發 `loop_triage` 事件（`main_sha`、`green_sha`、`commits`［每個提交的 sha、分支、標題］、`failed_items`［項目＋失敗訊息原文］、`deadline_at`），等對方回報「嫌疑分支」；收到只驗證一次（嫌疑提交與它前一個提交各跑一次紅項），兩者符合（嫌疑紅、前一個綠）就直接發 `loop_culprit`，不符合才縮小範圍續二分；`triage_wait_s`（預設 900）內沒回報就改二分。
+- **連續綠與重跑**（`workflow.loop.rerun_green_until: N`，預設 0＝關）：對同一個 main 綠了就停；設 N 後，連續整輪全綠不足 N 輪就自動再派一輪 baseline（同 sha 重跑也各算一輪），湊滿停；main 前進則照常測新版並延續計數；紅、抖動結案、逾時／infra 都歸零。每輪 baseline 的結果隨 `loop_perf` 事件送看板（`perf.result`：green｜red｜error；探測為空），`GET /api/perf` 回每輪 `result` 並算 `streak_green`（由新到舊數連續綠的 baseline 輪數）。看板庫要先跑 `migrate_020.sql`（`board/deploy.sh` 會補）。
 
 回報方式：清單回應（`/api/queue/desired`）的頂層物件加 `loop_suspect: {"main_sha": "<紅的那個 main>", "branch": "<嫌疑分支>"}`；`main_sha` 要對上 `loop_triage` 事件的 `main_sha`（前 12 碼相符），不符就忽略。
 

@@ -61,6 +61,7 @@ class Config:
     loop_cores: int = 0               # 背景 loop 每個工作用的核數；0＝同 cores.batch_cores
     loop_triage: str = "bisect"      # 背景測試紅了先怎麼找兇手：bisect＝直接二分；code_first＝先發 loop_triage 事件等看板回嫌疑分支（只驗證一次），逾時才二分
     loop_triage_wait_s: int = 900
+    loop_rerun_green_until: int = 0      # 同一個 main 連續整輪綠不足 N 輪就再派一輪（湊滿停）；0＝關（綠了就停）
     loop_probe_parallel: int = 1      # 背景二分同時開幾個探測（1＝一次一個；2～3 讓二分更快、機器更滿）
     loop_timeout_s: int = 0           # 0＝同 limits 的批測逾時
     nightly_at: str = ""              # 每日完整層時刻 "HH:MM"（本機時間）；空＝不跑。到點對 main 最新版跑 full 層一次，紅了只記錄、不擋 main、不二分
@@ -205,6 +206,7 @@ def parse(d: dict) -> Config:
         loop_cores=int(((d.get("workflow") or {}).get("loop") or {}).get("cores", 0)),
         loop_triage=str(((d.get("workflow") or {}).get("loop") or {}).get("triage", "bisect")),
         loop_triage_wait_s=int(((d.get("workflow") or {}).get("loop") or {}).get("triage_wait_s", 900)),
+        loop_rerun_green_until=int(((d.get("workflow") or {}).get("loop") or {}).get("rerun_green_until", 0)),
         loop_probe_parallel=int(((d.get("workflow") or {}).get("loop") or {}).get("probe_parallel", 1)),
         loop_timeout_s=int(((d.get("workflow") or {}).get("loop") or {}).get("timeout_s", 0)),
         nightly_at=_nightly_at((((d.get("workflow") or {}).get("nightly") or {}).get("at", ""))),
@@ -283,6 +285,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("policy.flaky_retry 必須是 true 或 false")
     if c.workflow_mode not in ("gate_batch", "direct_merge"):
         raise ConfigError("workflow.mode 只能是 gate_batch 或 direct_merge")
+    if not 0 <= c.loop_rerun_green_until <= 20:
+        raise ConfigError("workflow.loop.rerun_green_until 要是 0～20 的整數（0＝關）")
     if c.loop_triage not in ("bisect", "code_first"):
         raise ConfigError("workflow.loop.triage 只能是 bisect 或 code_first")
     import re as _re

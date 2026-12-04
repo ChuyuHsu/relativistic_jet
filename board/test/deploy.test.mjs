@@ -41,7 +41,7 @@ test('舊資料庫沒有 schema_version：沒給 --baseline 就拒絕（不動�
 test('--baseline N：只補跑比 N 新的 migration（依序），每支後記版本，最後部署；再跑一次什麼都不補', () => {
   // 用真的 schema.sql 的前身不好重現；這裡用全新資料庫跑完 schema 後把版本改回 17 模擬「少了 018、019」
   const f = tmp(); run(f, ['--init']);
-  const d = new DatabaseSync(f); d.exec("UPDATE meta SET value='17' WHERE key='schema_version'; DROP TABLE thread_redirect; DROP TABLE nightly"); d.close();
+  const d = new DatabaseSync(f); d.exec("UPDATE meta SET value='17' WHERE key='schema_version'; DROP TABLE thread_redirect; DROP TABLE nightly; ALTER TABLE loop_perf DROP COLUMN result"); d.close();
   const r = run(f); assert.equal(r.status, 0, r.stderr + r.stdout);
   const files = r.calls.split('\n').filter(x => x.startsWith('file ')).map(x => x.slice(5));
   assert.deepEqual(files, migs.filter(m => Number(m.match(/\d+/)[0]) > 17));

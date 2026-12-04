@@ -340,6 +340,9 @@ class LoopMixin:
                 inflight.add(sha)
             return
         main = self.main
+        if (store.get_meta(self.con, "loop_tested") == main and store.get_meta(self.con, "loop_green") == main
+                and self.cfg.loop_rerun_green_until and self._loop_streak() < self.cfg.loop_rerun_green_until):
+            store.set_meta(self.con, "loop_tested", "")          # 同一個 main 綠了但連續綠還不夠：再跑一輪（湊滿 N 輪停）
         if store.get_meta(self.con, "loop_tested") != main:
             self._launch("baseline", "gate", main, cores, to, base_sha=main)
         else:
@@ -347,6 +350,13 @@ class LoopMixin:
             self._wf_status("green" if store.get_meta(self.con, "loop_green") == main else "idle", main_sha=main,
                             last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
                             failed_items=prev.get("failed_items", []))
+
+    def _loop_streak(self):
+        """連續整輪全綠的輪數（紅、抖動判定、出錯都歸零；同一個 sha 重跑也各算一輪）。"""
+        try:
+            return int(store.get_meta(self.con, "loop_streak") or 0)
+        except ValueError:
+            return 0
 
     def _loop_result(self, sha, res, summ=None):
         """對最新 main 的一次 gate 結果：沒有新紅就記為綠；有新紅就從上次綠的 main 到這個 sha 二分找兇手。"""
@@ -356,9 +366,11 @@ class LoopMixin:
         if res.status == "pass" or not new_red:
             store.set_meta(c, "loop_green", sha)
             store.set_meta(c, "loop_bisect", "")
+            store.set_meta(c, "loop_streak", str(self._loop_streak() + 1))
             store.emit(c, "loop_green", None, {"main_sha": sha, "detail": "背景測試：主線沒有新紅項"}, force=True)
             self._wf_status("green", main_sha=sha, last_run_at=self.clock(), last_result="green")
             return
+        store.set_meta(c, "loop_streak", "0")
         green = store.get_meta(c, "loop_green")
         cands = self.repo.commits_between(green, sha) if green and hasattr(self.repo, "commits_between") else []
         cands = self._drop_docs_commits(cands)
@@ -439,6 +451,7 @@ class LoopMixin:
                                            "detail": f"背景測試：{','.join(st['items'])[:300]} 在 {sha[:9]} 重測沒再紅，判為抖動（不點名）"}, force=True)
         store.set_meta(c, "loop_bisect", "")
         store.set_meta(c, "loop_green", sha)
+        store.set_meta(c, "loop_streak", "0")                    # 抖動結案不算乾淨的一輪綠
         self._wf_status("green", main_sha=sha, last_run_at=self.clock(), last_result="green")
 
     def _loop_conclude(self, st):

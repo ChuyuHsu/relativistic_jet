@@ -874,8 +874,16 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         util = None
         if res.cpu_s and wall and (len(j.cores) or j.units):
             util = round(res.cpu_s / (wall * (len(j.cores) or j.units)), 2)
+        result = None                    # 只有 baseline（對 main 整輪 gate）算綠紅；探測不算；逾時、infra 等出錯算 error（連續綠歸零）
+        if j.kind == "baseline":
+            if res.status == "pass":
+                result = "green"
+            elif res.status == "fail":
+                result = "red" if set(res.failed_items) - self._known_red("gate", j.head_sha) else "green"
+            else:
+                result = "error"
         store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "perf": {
-            "kind": j.kind, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
+            "kind": j.kind, "result": result, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
             "items": n, "top": top, "metrics": metrics}, "detail": f"背景測試耗時 {round(wall or 0)} 秒，{n} 項"}, force=True)
 
     ARTIFACT_MAX = 5 << 20           # 單檔上限；大的只留尾巴

@@ -934,7 +934,7 @@ test('/api/workflow：main 紅項與誰在修（急修卡、嫌疑分支）', as
 
 test('背景測試效能：loop_perf 存下、/api/perf 回各輪與最慢項目排行', async () => {
   const e = mkenv();
-  assert.deepEqual(await (await call(e, 'GET', '/api/perf')).json(), { runs: [], slowest: [], lowest_fps: [], most_draw_calls: [] });
+  assert.deepEqual(await (await call(e, 'GET', '/api/perf')).json(), { runs: [], slowest: [], lowest_fps: [], most_draw_calls: [], streak_green: 0 });
   assert.equal((await (await hook(e, [{ id: 'p0', kind: 'loop_perf', main_sha: 'a', perf: {} }])).json()).stale, 1);
   await hook(e, [{ id: 'p1', kind: 'loop_perf', main_sha: 'aaa', perf: { kind: 'full', wall_s: 600, cores: 16, cpu_util: 0.5, items: 100, top: [{ item: 'slow_a', secs: 100 }, { item: 'slow_b', secs: 50 }] } }]);
   await hook(e, [{ id: 'p2', kind: 'loop_perf', main_sha: 'bbb', perf: { kind: 'full', wall_s: 500, cores: 16, cpu_util: 40, items: 100, top: [{ item_id: 'slow_a', secs: 60 }, { item: 'slow_c', secs: 70 }] } }]);
@@ -1264,4 +1264,20 @@ test('main-red-ack：總指揮解除紅燈；清單（with=drop_checks）帶 mai
   assert.equal(d.main_red_ack.id, r.ack.id); assert.equal(d.main_red_ack.actor, 'cmd');
   const r2 = await (await call(e, 'POST', '/api/main-red-ack', { actor: 'cmd' })).json();
   assert.ok(r2.ack.id > r.ack.id);
+});
+
+test('背景閘門連續綠：loop_perf 的 result 存下，/api/perf 回 result 與 streak_green（只數 baseline、紅或出錯歸零、探測不算）', async () => {
+  const e = mkenv();
+  const run = (id, kind, result, sha) => hook(e, [{ id, kind: 'loop_perf', main_sha: sha, perf: { kind, result, wall_s: 10 } }]);
+  await run('s0', 'baseline', 'red', 'a');
+  await run('s1', 'baseline', 'green', 'b');
+  await run('s2', 'loopprobe', null, 'b');          // 探測不算也不打斷
+  await run('s3', 'baseline', 'green', 'b');         // 同 sha 重跑算一輪
+  await run('s4', 'baseline', 'green', 'c');
+  let p = await (await call(e, 'GET', '/api/perf')).json();
+  assert.equal(p.streak_green, 3);
+  assert.equal(p.runs[0].result, 'green'); assert.equal(p.runs[0].kind, 'baseline');
+  await run('s5', 'baseline', 'error', 'c');          // 逾時／infra：歸零
+  p = await (await call(e, 'GET', '/api/perf')).json();
+  assert.equal(p.streak_green, 0);
 });
