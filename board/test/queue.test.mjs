@@ -1266,7 +1266,7 @@ test('main-red-ack：總指揮解除紅燈；清單（with=drop_checks）帶 mai
   assert.ok(r2.ack.id > r.ack.id);
 });
 
-test('背景閘門連續綠：loop_perf 的 result 存下，/api/perf 回 result 與 streak_green（只數 baseline、紅或出錯歸零、探測不算）', async () => {
+test('背景閘門連續綠：loop_perf 的 result 存下，/api/perf 回 result 與 streak_green（只數 baseline、紅與已知紅歸零、result 空的略過、探測不算）', async () => {
   const e = mkenv();
   const run = (id, kind, result, sha) => hook(e, [{ id, kind: 'loop_perf', main_sha: sha, perf: { kind, result, wall_s: 10 } }]);
   await run('s0', 'baseline', 'red', 'a');
@@ -1277,7 +1277,14 @@ test('背景閘門連續綠：loop_perf 的 result 存下，/api/perf 回 result
   let p = await (await call(e, 'GET', '/api/perf')).json();
   assert.equal(p.streak_green, 3);
   assert.equal(p.runs[0].result, 'green'); assert.equal(p.runs[0].kind, 'baseline');
-  await run('s5', 'baseline', 'error', 'c');          // 逾時／infra：歸零
+  await run('s4b', 'baseline', null, 'c');           // infra／換版砍掉的一輪：不算也不斷
+  p = await (await call(e, 'GET', '/api/perf')).json();
+  assert.equal(p.streak_green, 3);
+  await run('s5', 'baseline', 'known_red', 'c');      // 沒新紅但有已知紅：不算綠、歸零
+  p = await (await call(e, 'GET', '/api/perf')).json();
+  assert.equal(p.streak_green, 0);
+  await run('s6', 'baseline', 'green', 'c');
+  await run('s7', 'baseline', 'red', 'c');            // 紅（含逾時）：歸零
   p = await (await call(e, 'GET', '/api/perf')).json();
   assert.equal(p.streak_green, 0);
 });

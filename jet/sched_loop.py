@@ -366,7 +366,8 @@ class LoopMixin:
         if res.status == "pass" or not new_red:
             store.set_meta(c, "loop_green", sha)
             store.set_meta(c, "loop_bisect", "")
-            store.set_meta(c, "loop_streak", str(self._loop_streak() + 1))
+            # 連續綠只算零失敗項的整輪（status pass）；沒有新紅但有已知紅的不算綠、斷連續
+            store.set_meta(c, "loop_streak", str(self._loop_streak() + 1 if res.status == "pass" else 0))
             store.emit(c, "loop_green", None, {"main_sha": sha, "detail": "背景測試：主線沒有新紅項"}, force=True)
             self._wf_status("green", main_sha=sha, last_run_at=self.clock(), last_result="green")
             return

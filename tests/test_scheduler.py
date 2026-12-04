@@ -924,6 +924,29 @@ class DirectMerge(Base):
         base = [p for p in perf if p["kind"] == "baseline"]
         self.assertEqual([p["result"] for p in base], ["green"] * 3)
 
+    def test_loop_streak_rules(self):
+        """連續綠規則：pass 才加一；有已知紅不加並歸零；timeout 歸零；infra／cancelled 不動。"""
+        from types import SimpleNamespace as NS
+        s = self.mk(workflow={"mode": "direct_merge", "loop": {"rerun_green_until": 3}})
+        self.repo.add("a")
+        sha = self.repo.main
+        s._known_red = lambda layer, sha: {"k"}
+        s._infra_retry = lambda kind: None
+        st = lambda: store.get_meta(self.con, "loop_streak")
+        for _ in range(2):
+            s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        self.assertEqual(st(), "2")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="infra", failed_items=[]))      # infra 夾在中間：不動
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="cancelled", failed_items=[]))  # 換版砍掉的一輪：不動
+        self.assertEqual(st(), "2")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        self.assertEqual(st(), "3")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="fail", failed_items=["k"]))   # 只有已知紅：不算綠、歸零
+        self.assertEqual(st(), "0")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="timeout", failed_items=[]))   # 逾時：歸零
+        self.assertEqual(st(), "0")
+
     def test_loop_default_stops_after_one_green(self):
         s = self.mk(workflow={"mode": "direct_merge"})
         self.repo.add("a")

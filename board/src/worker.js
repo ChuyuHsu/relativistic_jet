@@ -370,9 +370,9 @@ async function handleInner(req, env, ctx, gated = false) {
     const r1 = x => Math.round(x * 10) / 10;
     const lowest_fps = [...fa.values()].map(a => ({ item: a.item, runs: a.runs, avg: r1(a.sum / a.runs), min: a.min, last: a.last })).sort((a, b) => a.avg - b.avg).slice(0, 15);
     const most_draw_calls = [...da.values()].map(a => ({ item: a.item, runs: a.runs, avg: r1(a.sum / a.runs), max: a.max, last: a.last })).sort((a, b) => b.avg - a.avg).slice(0, 15);
-    // 連續整輪全綠：只看 baseline（對 main 的整輪 gate），由新到舊數到第一個非綠為止（同 sha 重跑各算一輪；探測不算；舊資料沒有 result 視為斷）
+    // 連續整輪全綠：只看 baseline（對 main 的整輪 gate），由新到舊數到第一個非綠為止（同 sha 重跑各算一輪；探測不算；result 為空的（infra、換版砍掉的、舊資料）略過不斷；red／known_red 歸零）
     let streak_green = 0;
-    for (const r of runs) { if (r.kind !== 'baseline') continue; if (r.result !== 'green') break; streak_green++; }
+    for (const r of runs) { if (r.kind !== 'baseline' || r.result == null) continue; if (r.result !== 'green') break; streak_green++; }
     return json({ runs, slowest, lowest_fps, most_draw_calls, streak_green });
   }
   if (path === '/api/main-red-ack' && req.method === 'POST') {   // 總指揮解除排隊器「main 自己紅、不推批次」的擋（等同在排隊器那台下 jet main-red-ack）；排隊器下次拉清單時套用

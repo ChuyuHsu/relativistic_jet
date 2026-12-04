@@ -874,14 +874,16 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         util = None
         if res.cpu_s and wall and (len(j.cores) or j.units):
             util = round(res.cpu_s / (wall * (len(j.cores) or j.units)), 2)
-        result = None                    # 只有 baseline（對 main 整輪 gate）算綠紅；探測不算；逾時、infra 等出錯算 error（連續綠歸零）
+        # 只有 baseline（對 main 整輪 gate）記結果，探測不記：pass→green（零失敗項）；fail 且有新紅→red；fail 但全是已知紅→known_red（不算綠、斷連續）；
+        # timeout→red（歸零）；infra 等其他→不記（None，不算一輪也不斷連續；cancelled 上面已略過）
+        result = None
         if j.kind == "baseline":
             if res.status == "pass":
                 result = "green"
             elif res.status == "fail":
-                result = "red" if set(res.failed_items) - self._known_red("gate", j.head_sha) else "green"
-            else:
-                result = "error"
+                result = "red" if set(res.failed_items) - self._known_red("gate", j.head_sha) else "known_red"
+            elif res.status == "timeout":
+                result = "red"
         store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "perf": {
             "kind": j.kind, "result": result, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
             "items": n, "top": top, "metrics": metrics}, "detail": f"背景測試耗時 {round(wall or 0)} 秒，{n} 項"}, force=True)
@@ -1044,6 +1046,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
 
     def _on_baseline(self, j, res):
         if res.status in ("infra", "timeout", "cancelled"):
+            if res.status == "timeout":                       # 逾時算紅：連續綠歸零；infra／cancelled（含換版砍掉的）不算一輪、不斷連續
+                store.set_meta(self.con, "loop_streak", "0")
             self._infra_retry("baseline")
             return
         if self.cfg.workflow_mode == "direct_merge":
