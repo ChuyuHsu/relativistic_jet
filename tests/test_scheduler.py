@@ -911,6 +911,51 @@ class DirectMerge(Base):
         st = self.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id DESC LIMIT 1").fetchone()
         self.assertIn('"mode": "direct_merge"', st[0])
 
+    def test_loop_rerun_green_until_n(self):
+        """rerun_green_until=3：同一個 main 綠了自動再跑，湊滿 3 輪整輪綠才停；loop_perf 每輪帶 result=green。"""
+        import json as _j
+        s = self.mk(workflow={"mode": "direct_merge", "loop": {"rerun_green_until": 3}})
+        self.repo.add("a")
+        self.go(4)
+        self.go(80, until=lambda: store.get_meta(self.con, "loop_streak") == "3")
+        self.go(20)                                              # 湊滿後不再派
+        self.assertEqual(store.get_meta(self.con, "loop_streak"), "3")
+        perf = [_j.loads(r[0])["perf"] for r in self.con.execute("SELECT detail FROM events WHERE kind='loop_perf' ORDER BY id")]
+        base = [p for p in perf if p["kind"] == "baseline"]
+        self.assertEqual([p["result"] for p in base], ["green"] * 3)
+
+    def test_loop_streak_rules(self):
+        """連續綠規則：pass 才加一；有已知紅不加並歸零；timeout 歸零；infra／cancelled 不動。"""
+        from types import SimpleNamespace as NS
+        s = self.mk(workflow={"mode": "direct_merge", "loop": {"rerun_green_until": 3}})
+        self.repo.add("a")
+        sha = self.repo.main
+        s._known_red = lambda layer, sha: {"k"}
+        s._infra_retry = lambda kind: None
+        st = lambda: store.get_meta(self.con, "loop_streak")
+        for _ in range(2):
+            s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        self.assertEqual(st(), "2")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="infra", failed_items=[]))      # infra 夾在中間：不動
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="cancelled", failed_items=[]))  # 換版砍掉的一輪：不動
+        self.assertEqual(st(), "2")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        self.assertEqual(st(), "3")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="fail", failed_items=["k"]))   # 只有已知紅：不算綠、歸零
+        self.assertEqual(st(), "0")
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="pass", failed_items=[]))
+        s._on_baseline(NS(run_id=None, head_sha=sha), NS(status="timeout", failed_items=[]))   # 逾時：歸零
+        self.assertEqual(st(), "0")
+
+    def test_loop_default_stops_after_one_green(self):
+        s = self.mk(workflow={"mode": "direct_merge"})
+        self.repo.add("a")
+        self.go(4)
+        self.go(60, until=lambda: store.get_meta(self.con, "loop_tested") == self.repo.main)
+        self.go(30)
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='loop_green'").fetchone()[0]
+        self.assertEqual(n, 1)                                   # 預設關：同一 main 綠了就停
+
     def test_triage_code_first_then_verify(self):
         import json as _j
         from types import SimpleNamespace as NS

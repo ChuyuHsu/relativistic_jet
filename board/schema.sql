@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS hook_log (n INTEGER PRIMARY KEY AUTOINCREMENT, at INT
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
 
-CREATE TABLE IF NOT EXISTS loop_perf (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, main_sha TEXT, kind TEXT, wall_s REAL, cores INTEGER, cpu_util REAL, items INTEGER, top TEXT, metrics TEXT);
+CREATE TABLE IF NOT EXISTS loop_perf (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, main_sha TEXT, kind TEXT, wall_s REAL, cores INTEGER, cpu_util REAL, items INTEGER, top TEXT, metrics TEXT, result TEXT);
 -- 省讀取量（D1 免費額度每日 500 萬 rows_read）：沒有索引的查詢每次都掃全表
 CREATE INDEX IF NOT EXISTS outbox_unsent ON outbox(n) WHERE sent_at IS NULL;
 CREATE INDEX IF NOT EXISTS cards_dropping ON cards(dropping_at) WHERE dropping_at IS NOT NULL;
@@ -77,4 +77,4 @@ CREATE TABLE IF NOT EXISTS thread_redirect (from_thread TEXT PRIMARY KEY, to_thr
 CREATE TABLE IF NOT EXISTS nightly (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, main_sha TEXT, started_at INTEGER, finished_at INTEGER, total INTEGER, red TEXT, timeouts TEXT);
 CREATE TRIGGER IF NOT EXISTS rev_nightly_i AFTER INSERT ON nightly BEGIN UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='rev'; END;
 -- schema 版本（BD-08）：全新資料庫跑 schema.sql 後直接是最新；舊資料庫靠 deploy.sh 逐支補 migration。數字要等於最大的 migrate_NNN（有測試守著）
-INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','19',0);
+INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','20',0);
