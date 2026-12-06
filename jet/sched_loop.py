@@ -445,6 +445,8 @@ class LoopMixin:
             if j.kind == "loopprobe":
                 try:
                     self.executor.cancel(j.handle)
+                except Exception as e:                      # 停探測失敗不能擋住重置本身（探測會自己結束，結果會被丟掉）
+                    log.warning("重置二分：停探測 #%s 失敗：%r", rid, e)
                 finally:
                     self._release_job(rid, "cancelled")
         store.audit(self.con, actor, "loop-reset", how)
