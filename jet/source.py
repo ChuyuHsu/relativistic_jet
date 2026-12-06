@@ -60,6 +60,7 @@ class Drops(list):
     """放棄查核請求清單；form 記清單本體是 array 還是 object（診斷：網址沒帶 with 對方就回 array）。"""
     form = "array"
     suspect = None      # 看板回報的背景測試嫌疑：{"main_sha": ..., "branch": ...}（workflow.loop.triage=code_first 用）
+    loop_reset = None    # 看板上「結束進行中的背景二分、對最新 main 重跑 gate」的指令：{"id": 整數, "at": 秒, "actor": 字串}；每個 id 只套一次
     main_red_ack = None  # 看板上總指揮解除「main 自己紅」的指令：{"id": 整數, "at": 秒, "actor": 字串}；每個 id 只套一次
 
 
@@ -95,6 +96,10 @@ def parse_payload(data):
         if isinstance(ls, dict) and isinstance(ls.get("main_sha"), str) and isinstance(ls.get("branch"), str) \
                 and ls["main_sha"] and ls["branch"]:
             drops.suspect = {"main_sha": ls["main_sha"], "branch": ls["branch"]}
+        lr = data.get("loop_reset")
+        if isinstance(lr, dict) and isinstance(lr.get("id"), int) and not isinstance(lr.get("id"), bool):
+            drops.loop_reset = {"id": lr["id"], "at": lr.get("at") if isinstance(lr.get("at"), (int, float)) else 0,
+                                "actor": str(lr.get("actor") or "board")[:60]}
         ack = data.get("main_red_ack")
         if isinstance(ack, dict) and isinstance(ack.get("id"), int) and not isinstance(ack.get("id"), bool):
             drops.main_red_ack = {"id": ack["id"], "at": ack.get("at") if isinstance(ack.get("at"), (int, float)) else 0,

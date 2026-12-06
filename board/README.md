@@ -46,6 +46,8 @@ curl -X POST $B/api/import -H "authorization: Bearer $TOKEN" -d '{"cards":[{"id"
 
 - **清理與額度防呆（BD-04）**：`hook_seen`（排隊器事件去重）記 `at`，每 10 分鐘的整理刪 7 天前的（7 天內重送仍去重）；資料庫額度（讀取／寫入列數）用完時，所有端點回 **503 `{"error":"d1_quota"}`**（帶 `retry-after`），不再讓 Cloudflare 回 1101。升級要跑 `migrate_017.sql`。
 
+**`POST /api/loop-reset`（寫入權杖＋actor，可帶 note）**：結束排隊器進行中的背景二分、對最新 main 重跑 gate，等同在開發機下 `jet loop-reset`，但不用碰開發機（開發機的自動模式分類器會擋這類指令）。看板存成 meta `loop_reset{id,at,actor,note}`，排隊器拉清單（`with=drop_checks`）時帶回，每個 id 只套一次；套用時清二分狀態與 `loop_tested`、停掉還在跑的探測，留 audit 與 `loop_reset` 事件；沒有進行中的二分就不動。
+
 **`GET /api/workflow` 的 `loop`：`state=running`（背景測試跑一輪中）時 `last_result`／`last_run_at` 一律是 null（上一輪是別的 commit，不能當現在 main 的結果），上一輪的結果放 `previous_result`／`previous_run_at`，正在測的 commit 是 `running_sha`。看板網頁與通知都照這個讀。**
 
 **升級與部署一律用 `board/deploy.sh`**（`bash deploy.sh`）：讀 `meta.schema_version`，依序補跑還沒跑過的 `migrate_NNN.sql`（每支跑完記版本）→ `wrangler deploy` → 印出 Version ID → 打一次 `/api/workflow` 驗證（要設 `BOARD_URL`、`READ_TOKEN`，沒設會明講跳過）。**查詢失敗或輸出解析不了一律非零退出，不寫入、不部署**（絕不把正式庫誤判成空的）；全新空資料庫要明確加 `--init` 才會跑 `schema.sql` 建表，沒加就拒絕；第一次用在「手動跑過 migration、還沒有 schema_version」的舊資料庫時，要用 `--baseline <N>` 指定它現在跑到第幾支（例如 `--baseline 14`），不帶會拒絕，採用 baseline 時會立刻寫進 `meta`；`--dry-run` 只列出會跑哪些、不寫。**目前正式庫的實況要由部署串確認後才決定 baseline**：前幾批是手動跑的（015、016，接著 018），017 還沒跑，所以版本不是單純一個數字——第一次用 `deploy.sh` 前，部署串先手動補跑 017 與 019，再用 `--baseline 19`。新增 migration 時 `schema.sql` 末尾的 `schema_version` 要同步改成最大編號（有測試守著）。測試：`cd board && npm test`（Node 22，不需安裝套件）。

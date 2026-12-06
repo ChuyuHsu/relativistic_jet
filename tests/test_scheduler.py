@@ -725,6 +725,31 @@ class RecheckAndGuards(Base):
         s._apply_main_red_ack()
         self.assertIsNotNone(s._main_red())
 
+    def test_board_loop_reset_clears_bisect_once_and_cancels_probe(self):
+        """看板的 loop-reset：有進行中的二分才動（清二分與 loop_tested、停掉探測）、每個 id 只套一次；沒有二分不動。"""
+        from types import SimpleNamespace as NS
+        self.mk(policy={"require_approval": False})
+        s = self.s
+        s.source = NS(drops=NS(loop_reset={"id": 1, "at": 1, "actor": "boss"}))
+        s._apply_loop_reset()                                    # 沒有二分：不動，但記下 id
+        self.assertEqual(store.get_meta(self.con, "loop_reset_seen"), "1")
+        self.assertFalse(self.events_of("loop_reset"))
+        cancelled = []
+        s.executor = NS(cancel=lambda h: cancelled.append(h))
+        s.jobs = {7: NS(kind="loopprobe", handle="h7")}
+        s._release_job = lambda rid, st: s.jobs.pop(rid, None)
+        store.set_meta(self.con, "loop_bisect", json.dumps({"items": ["t"], "cands": ["a", "b"], "lo": -1, "hi": 1}))
+        store.set_meta(self.con, "loop_tested", "x")
+        s.source = NS(drops=NS(loop_reset={"id": 1, "at": 1, "actor": "boss"}))
+        s._apply_loop_reset()                                    # 同一個 id：不再套
+        self.assertTrue(store.get_meta(self.con, "loop_bisect"))
+        s.source = NS(drops=NS(loop_reset={"id": 2, "at": 2, "actor": "boss"}))
+        s._apply_loop_reset()
+        self.assertEqual((store.get_meta(self.con, "loop_bisect"), store.get_meta(self.con, "loop_tested")), ("", ""))
+        self.assertEqual(cancelled, ["h7"])
+        self.assertTrue(any(r["action"] == "loop-reset" and r["actor"] == "boss" for r in self.con.execute("SELECT * FROM audit")))
+        self.assertTrue(self.events_of("loop_reset"))
+
     def test_background_kinds_use_their_own_core_segment(self):
         """設了 cores.background：baseline 只用那段核，自測用其餘的；而且 spread 讓連續兩次自測不是同一顆核。"""
         self.mk(policy={"require_approval": False},

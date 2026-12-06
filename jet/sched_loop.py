@@ -435,6 +435,24 @@ class LoopMixin:
         store.set_meta(self.con, "loop_bisect", json.dumps(st))
         self._cancel_stale_probes(st)
 
+    def _loop_reset(self, actor, how):
+        """結束進行中的背景二分：清二分狀態與 loop_tested（下一輪對最新 main 重跑 gate），停掉還在跑的探測。沒有二分就不動。回傳有沒有重置。"""
+        if not store.get_meta(self.con, "loop_bisect"):
+            return False
+        store.set_meta(self.con, "loop_bisect", "")
+        store.set_meta(self.con, "loop_tested", "")
+        for rid, j in list(self.jobs.items()):
+            if j.kind == "loopprobe":
+                try:
+                    self.executor.cancel(j.handle)
+                except Exception as e:                      # 停探測失敗不能擋住重置本身（探測會自己結束，結果會被丟掉）
+                    log.warning("重置二分：停探測 #%s 失敗：%r", rid, e)
+                finally:
+                    self._release_job(rid, "cancelled")
+        store.audit(self.con, actor, "loop-reset", how)
+        store.add_info_event(self.con, "loop_reset", None, f"{actor} 結束了背景二分，下一輪對最新 main 重跑閘門確認")
+        return True
+
     def _cancel_stale_probes(self, st):
         """另一個探測讓區間縮小了：落在 (lo, hi] 之外的探測不用跑了，停掉把核還給別人（只有 probe_parallel>1 才會有）。"""
         for rid, j in list(self.jobs.items()):
