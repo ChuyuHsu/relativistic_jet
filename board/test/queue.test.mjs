@@ -1288,3 +1288,15 @@ test('背景閘門連續綠：loop_perf 的 result 存下，/api/perf 回 result
   p = await (await call(e, 'GET', '/api/perf')).json();
   assert.equal(p.streak_green, 0);
 });
+
+test('loop-reset：看板發出重置二分的指令；清單（with=drop_checks）帶 loop_reset，id 每次遞增；要有 actor 與寫入權杖', async () => {
+  const e = mkenv();
+  assert.equal((await call(e, 'POST', '/api/loop-reset', { actor: '' })).status, 400);
+  assert.equal((await call(e, 'POST', '/api/loop-reset', { actor: 'cmd' }, 'h')).status, 401);
+  const r = await (await call(e, 'POST', '/api/loop-reset', { actor: 'cmd', note: '偶發' })).json();
+  assert.equal(r.ok, true); assert.equal(r.loop_reset.actor, 'cmd');
+  const d = await (await call(e, 'GET', '/api/queue/desired?with=drop_checks', undefined, 'h')).json();
+  assert.equal(d.loop_reset.id, r.loop_reset.id);
+  const r2 = await (await call(e, 'POST', '/api/loop-reset', { actor: 'cmd' })).json();
+  assert.ok(r2.loop_reset.id > r.loop_reset.id);
+});

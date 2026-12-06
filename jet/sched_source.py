@@ -45,6 +45,7 @@ class SourceMixin:
         self._entries = {e["branch"]: e for e in entries}
         store.sync_tracked(self.con, entries)
         self._apply_main_red_ack()
+        self._apply_loop_reset()
 
     def _apply_main_red_ack(self):
         """看板的 POST /api/main-red-ack（總指揮解除「main 自己紅、不推批次」）：清單帶 main_red_ack{id,at,actor}，
@@ -68,6 +69,16 @@ class SourceMixin:
         store.set_meta(self.con, "main_red", json.dumps(d, ensure_ascii=False))
         store.audit(self.con, ack["actor"], "main-red-ack", {"via": "board", "id": ack["id"]})
         store.add_info_event(self.con, "main_red_acked", None, f"{ack['actor']} 在看板解除了 main 自己紅的擋（不推批次）")
+
+    def _apply_loop_reset(self):
+        """看板的 POST /api/loop-reset（不用在開發機下指令）：清單帶 loop_reset{id,at,actor}，每個 id 只套一次（meta loop_reset_seen，重啟不重套）。
+        效果等同 jet loop-reset 並多做兩件事：讓下一輪對最新 main 重跑 gate（清 loop_tested）、停掉還在跑的探測把核還出來。
+        沒有進行中的二分就什麼都不做（只記下這個 id）。"""
+        lr = getattr(getattr(self.source, "drops", None), "loop_reset", None) if self.source is not None else None
+        if not lr or store.get_meta(self.con, "loop_reset_seen") == str(lr["id"]):
+            return
+        store.set_meta(self.con, "loop_reset_seen", str(lr["id"]))
+        self._loop_reset(lr["actor"], {"via": "board", "id": lr["id"]})
 
     def _repull(self) -> bool:
         """推 main 前重拉一次清單（每輪最多一次）。一定要成功才能推：失敗就這輪不推，過一會兒再試。"""

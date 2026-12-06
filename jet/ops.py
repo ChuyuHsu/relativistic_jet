@@ -351,11 +351,12 @@ def op_main_red_ack(con, now, actor, args):
 
 def op_loop_reset(con, now, actor, args):
     """結束進行中的背景二分（探測不用再跑）：清掉 loop_bisect，下一輪對最新 main 重跑一次 gate（baseline）；
-    loop_green／loop_tested 不動（新的 baseline 綠了就會更新）。誰、何時留在 audit。"""
+    loop_green 不動；loop_tested 清空（不清的話 main 沒前進時下一輪不會重跑）。誰、何時留在 audit。"""
     raw = store.get_meta(con, "loop_bisect")
     if not raw:
         raise OpError("目前沒有進行中的二分")
     store.set_meta(con, "loop_bisect", "")
+    store.set_meta(con, "loop_tested", "")
     return {"loop_bisect_cleared": True}
 
 
