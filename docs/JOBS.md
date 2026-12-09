@@ -1,0 +1,79 @@
+# 測試單（jet jobs）
+
+讓沒辦法登入跑測試機器的人（例如雲端的開發 agent）自己把一次測試丟給排隊器、自己拿結果。程式 `jet/jetjobs.py`，測試 `tests/test_jetjobs.py`、`board/test/jobs.test.mjs`。
+
+兩種送法，設定擇一：
+
+- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單，照那個分支當下的尖端跑，開跑與跑完各回報一次 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
+- **工作分支**：不設 `url` 時，改輪詢 `jetjob/*` 分支（尖端放 `job.json`），結果寫進 `ci/results` 分支、跑完刪工作分支。說明在本文後半。
+
+## 看板送單
+
+```sh
+curl -X POST $BOARD/api/jobs -H "authorization: Bearer $TOKEN" -d '{
+  "actor": "worker-1", "branch": "dev/my-card", "notify_thread": "<串號，選填>",
+  "cmd": "python3 tools/x.py --flag", "cores": 2, "est_s": 600, "max_s": 1200,
+  "capture": ["RESULT", "FAIL"], "tail": 80, "artifacts": ["tmp/report.json"], "note": "一行說明"}'
+# → {"id":"J…","status":"queued"}
+curl -H "authorization: Bearer $READ_TOKEN" $BOARD/api/jobs/J…        # status：queued→running→pass｜fail｜timeout｜invalid｜infra｜cancelled
+curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{"actor":"worker-1"}'   # 開跑前取消
+```
+
+`result`：`exit_code`、`reason`、`seconds`、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
+
+## 工作分支送法（不設 url 時）
+
+推一條 `jetjob/<名>` 分支到排隊器管的 repo。分支尖端就是要測的程式碼，根目錄放 `job.json`：
+
+```json
+{
+  "cmd": "python3 tools/x.py --flag",
+  "cores": 2,
+  "est_s": 600,
+  "max_s": 1200,
+  "prio": "normal",
+  "capture": ["RESULT", "FAIL"],
+  "tail": 80,
+  "artifacts": ["tmp/report.json"],
+  "env": {"FOO": "1"},
+  "commit": null,
+  "note": "一行說明"
+}
+```
+
+| 欄位 | 必填 | 說明 |
+|-|-|-|
+| cmd | 是 | 字串（用 `bash -c` 跑）或字串陣列。工作目錄是那個提交的乾淨 worktree |
+| cores | 是 | 幾顆實體核（同資源池租約） |
+| est_s | 是 | 預估秒數 |
+| max_s | 否 | 最長秒數，預設預估兩倍；到了整個行程群組先 TERM 再 KILL，結果記 `timeout` |
+| prio | 否 | `urgent`／`selftest`／`normal`／`background` |
+| capture | 否 | log 裡含這些字的行原樣抄進結果（最多 400 行），預設 `RESULT VERDICT FAIL "SCRIPT ERROR" PRESSURE_STAT` |
+| tail | 否 | log 最後幾行（最多 400，預設 80） |
+| artifacts | 否 | 跑完要帶回的小檔（worktree 內相對路徑 glob；單檔 ≤ `jobs.max_artifact_kb`） |
+| env | 否 | 額外環境變數。另外一定有 `JET_CORES`（租到的邏輯核）、`JET_NCORES`、`JET_JOB` |
+| commit | 否 | 改測別的提交（要在 repo 裡），不給就測分支尖端 |
+
+## 結果
+
+排隊器跑完會：
+
+1. 把結果寫進結果分支（預設 `ci/results`）：`jetjob/<分支名>/<sha 前 12 碼>/result.json`、`log_tail.txt`、`artifacts/...`，另覆寫 `jetjob/<分支名>/latest.json`。
+2. 刪掉那條 `jetjob/<名>` 分支（推了新提交就不刪，會接著跑新的）。
+
+`result.json` 欄位：`status`（pass／fail／timeout／invalid／infra／interrupted）、`exit_code`、`reason`、`seconds`、`cores`、`captured`、`tail`、`artifacts`、`log_on_host`（完整 log 在跑測試的機器上的路徑）。
+
+讀結果：
+
+```sh
+git fetch origin ci/results
+git show origin/ci/results:jetjob/jetjob/<名>/latest.json
+```
+
+## 行為細節
+
+- 同一條分支推新提交＝再跑一次；舊提交還在排隊就取消（`superseded`）。
+- `job.json` 不對：不跑，結果記 `invalid` 附原因，分支刪掉。
+- 排隊器換版重啟時正在跑的工作會被中斷（`interrupted`），分支不刪，新版起來後重跑。
+- 核由資源池分配（`docs/LEASES.md`），和其他工作共用同一個池、同一套優先序。
+- 能推分支的人就能在測試機器上跑指令：只給信得過的人推權限。

@@ -1,0 +1,211 @@
+"""測試工作分支 jetjob/*：輪詢、租核跑、結果寫回結果分支、刪工作分支、逾時、設定錯、推新提交取消舊的。"""
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+
+from jet import config, db, leases
+from jet.gitops import GitRepo
+from jet.scheduler import Scheduler
+from tests.fakes import FakeExecutor
+from tests.test_gitops import sh
+
+
+class JobBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="jet_jj_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.remote = os.path.join(self.tmp, "remote.git")
+        sh(self.tmp, "init", "--bare", "-q", "-b", "main", self.remote)
+        self.dev = os.path.join(self.tmp, "dev")
+        sh(self.tmp, "clone", "-q", self.remote, self.dev)
+        sh(self.dev, "checkout", "-q", "-b", "main")
+        self.write("run.py", "import os,sys\nprint('hello')\nprint('RESULT ok cores=' + os.environ['JET_NCORES'])\n"
+                             "open('out.json','w').write('{\"v\": 1}')\nsys.exit(int(os.environ.get('RC','0')))\n")
+        self.commit("初始")
+        sh(self.dev, "push", "-q", "origin", "main")
+        d = {"git": {"remote": self.remote}, "paths": {"state_dir": os.path.join(self.tmp, "st"),
+                                                         "work_dir": os.path.join(self.tmp, "work")},
+             "cores": {"pool": "92-95", "selftest_cores": 1, "batch_cores": 1},
+             "commands": {"test": ["t"]}, "limits": {"batch_max": 2, "lease_grace_s": 1},
+             "workflow": {"mode": "direct_merge", "loop": {"enabled": False}}, "jobs": {"enabled": True}}
+        self.cfg = config.parse(d)
+        os.makedirs(self.cfg.state_dir, exist_ok=True)
+        self.con = db.connect(os.path.join(self.tmp, "a.sqlite"))
+        self.addCleanup(self.con.close)
+        self.repo = GitRepo(self.remote, self.cfg.work_dir)
+        self.s = Scheduler(self.cfg, self.con, self.repo, FakeExecutor(self.repo), clock=time.time,
+                           foreign_busy=lambda cores, pgids: set())
+
+    def write(self, name, text):
+        with open(os.path.join(self.dev, name), "w") as f:
+            f.write(text)
+
+    def commit(self, msg):
+        sh(self.dev, "add", "-A")
+        sh(self.dev, "commit", "-q", "-m", msg)
+
+    def push_job(self, name, spec, base="main"):
+        sh(self.dev, "checkout", "-q", base)
+        sh(self.dev, "checkout", "-q", "-B", name)
+        self.write("job.json", json.dumps(spec))
+        self.commit("job")
+        sh(self.dev, "push", "-q", "-f", "origin", name)
+        sh(self.dev, "checkout", "-q", base)
+        return sh(self.dev, "rev-parse", name)
+
+    def step(self, n=1):
+        for _ in range(n):
+            self.repo.fetch()
+            self.s.leases.step()
+            self.s.jetjobs.step()
+
+    def run_until_done(self, secs=30):
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            self.step()
+            r = self.con.execute("SELECT status FROM jetjobs ORDER BY id DESC LIMIT 1").fetchone()
+            if r and r[0] not in ("queued", "running"):
+                return r[0]
+            time.sleep(0.2)
+        self.fail("工作沒跑完")
+
+    def result(self, name, sha):
+        sh(self.dev, "fetch", "-q", "origin", "ci/results")
+        return json.loads(sh(self.dev, "show", f"origin/ci/results:jetjob/{name}/{sha[:12]}/result.json"))
+
+    def remote_has(self, name):
+        return bool(sh(self.tmp, "--git-dir", self.remote, "branch", "--list", name))
+
+
+class JobTest(JobBase):
+    def test_pass_writes_results_and_deletes_branch(self):
+        sha = self.push_job("jetjob/a", {"cmd": ["python3", "run.py"], "cores": 2, "est_s": 10,
+                                         "artifacts": ["out.json"]})
+        self.assertEqual(self.run_until_done(), "pass")
+        res = self.result("jetjob/a", sha)
+        self.assertEqual((res["status"], res["exit_code"]), ("pass", 0))
+        self.assertEqual(res["captured"], ["RESULT ok cores=2"])
+        self.assertIn("hello", res["tail"])
+        self.assertEqual(res["artifacts"], ["artifacts/out.json"])
+        art = sh(self.dev, "show", f"origin/ci/results:jetjob/jetjob/a/{sha[:12]}/artifacts/out.json")
+        self.assertEqual(json.loads(art), {"v": 1})
+        latest = json.loads(sh(self.dev, "show", "origin/ci/results:jetjob/jetjob/a/latest.json"))
+        self.assertEqual(latest["sha"], sha)
+        self.assertFalse(self.remote_has("jetjob/a"))
+        self.step()
+        self.assertFalse(self.s.pool.busy)                       # 核還回去了
+
+    def test_fail_and_string_cmd_and_env(self):
+        sha = self.push_job("jetjob/b", {"cmd": "python3 run.py", "cores": 1, "est_s": 10, "env": {"RC": "3"}})
+        self.assertEqual(self.run_until_done(), "fail")
+        self.assertEqual(self.result("jetjob/b", sha)["exit_code"], 3)
+
+    def test_timeout(self):
+        sha = self.push_job("jetjob/c", {"cmd": ["sleep", "60"], "cores": 1, "est_s": 1, "max_s": 1})
+        self.assertEqual(self.run_until_done(20), "timeout")
+        self.assertEqual(self.result("jetjob/c", sha)["status"], "timeout")
+
+    def test_invalid_spec(self):
+        sha = self.push_job("jetjob/d", {"cores": 1, "est_s": 10})
+        self.assertEqual(self.run_until_done(), "invalid")
+        self.assertIn("cmd", self.result("jetjob/d", sha)["reason"])
+
+    def test_two_results_accumulate(self):
+        s1 = self.push_job("jetjob/e1", {"cmd": "true", "cores": 1, "est_s": 5})
+        s2 = self.push_job("jetjob/e2", {"cmd": "true", "cores": 1, "est_s": 5})
+        for _ in range(100):
+            self.step()
+            if not self.con.execute("SELECT 1 FROM jetjobs WHERE status IN ('queued','running')").fetchone():
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.result("jetjob/e1", s1)["status"], "pass")
+        self.assertEqual(self.result("jetjob/e2", s2)["status"], "pass")
+
+    def test_new_push_supersedes_queued(self):
+        hog = self.con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,status,requested_at) "
+                               "VALUES('hog',4,99,99,0,'waiting',0)").lastrowid
+        self.step()                                               # hog 佔滿 4 顆
+        self.push_job("jetjob/f", {"cmd": "true", "cores": 1, "est_s": 5})
+        self.step()
+        s2 = self.push_job("jetjob/f", {"cmd": "echo RESULT second", "cores": 1, "est_s": 5})
+        self.step()
+        st = [r[0] for r in self.con.execute("SELECT status FROM jetjobs ORDER BY id")]
+        self.assertEqual(st, ["superseded", "queued"])
+        leases.release(self.con, time.time(), {"id": hog})
+        self.assertEqual(self.run_until_done(), "pass")
+        self.assertEqual(self.result("jetjob/f", s2)["captured"], ["RESULT second"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class FakeBoard:
+    def __init__(self):
+        self.jobs, self.reports, self.fail = [], [], False
+        self.cancelled = set()
+
+    def __call__(self, cfg, method, path, body=None, timeout=20):
+        if self.fail:
+            raise OSError("連不上")
+        if method == "GET" and path == "/api/queue/jobs":
+            return {"jobs": [j for j in self.jobs if j["id"] not in {r["id"] for r in self.reports}]}
+        if method == "POST" and path == "/hooks/jobs":
+            self.reports.append(body)
+            return {"ok": True, "status": "cancelled"} if body["id"] in self.cancelled else {"ok": True}
+        raise AssertionError(path)
+
+
+class BoardJobTest(JobBase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.jobs_url, self.cfg.jobs_poll_s = "http://board", 0
+        self.b = FakeBoard()
+        self.s.jetjobs.board = self.b
+        sh(self.dev, "checkout", "-q", "-b", "dev/x")
+        self.write("extra.txt", "x")
+        self.commit("開發")
+        sh(self.dev, "push", "-q", "origin", "dev/x")
+        self.dev_sha = sh(self.dev, "rev-parse", "HEAD")
+        sh(self.dev, "checkout", "-q", "main")
+
+    def test_board_job_runs_on_dev_branch_and_reports(self):
+        self.b.jobs.append({"id": "J1", "branch": "dev/x", "spec": {"cmd": "python3 run.py && ls extra.txt", "cores": 1,
+                                                                   "est_s": 10, "artifacts": ["out.json"]}})
+        self.assertEqual(self.run_until_done(), "pass")
+        st = [r["status"] for r in self.b.reports]
+        self.assertEqual(st, ["running", "pass"])
+        fin = self.b.reports[-1]
+        self.assertEqual(fin["ran_sha"], self.dev_sha)
+        self.assertEqual(fin["result"]["captured"], ["RESULT ok cores=1"])
+        self.assertEqual(json.loads(fin["result"]["artifacts"]["out.json"]["text"]), {"v": 1})
+        self.assertTrue(self.remote_has("dev/x"))                   # 開發分支絕不刪
+        self.assertFalse(self.remote_has("ci/results"))              # 看板模式不寫 git
+
+    def test_unknown_branch_invalid(self):
+        self.b.jobs.append({"id": "J2", "branch": "dev/nope", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.assertEqual(self.run_until_done(), "invalid")
+        self.assertEqual(self.b.reports[-1]["status"], "invalid")
+
+    def test_report_retried_when_board_down(self):
+        self.b.jobs.append({"id": "J3", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.step()
+        self.b.fail = True
+        for _ in range(50):
+            self.step()
+            if self.con.execute("SELECT status FROM jetjobs").fetchone()[0] == "pass":
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(self.con.execute("SELECT report FROM jetjobs").fetchone()[0])
+        self.b.fail = False
+        self.step()
+        self.assertEqual(self.b.reports[-1]["status"], "pass")
+        self.assertIsNone(self.con.execute("SELECT report FROM jetjobs").fetchone()[0])
+
+    def test_cancelled_before_start(self):
+        self.b.cancelled.add("J4")
+        self.b.jobs.append({"id": "J4", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 5}})
+        self.assertEqual(self.run_until_done(), "cancelled")
