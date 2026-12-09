@@ -41,6 +41,10 @@ class Config:
     baseline_history: int = 5
     min_free_mem_mb: int = 0
     min_free_disk_mb: int = 0
+    lease_max_s: int = 7200           # 租約最長秒數上限
+    lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
+    lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
+    lease_aging_s: int = 900          # 等超過這麼久升一級優先序；0＝不升
     require_approval: bool = True
     test_cmd: List[str] = field(default_factory=list)
     classify_cmd: Optional[List[str]] = None
@@ -178,6 +182,10 @@ def parse(d: dict) -> Config:
         baseline_history=lim.get("baseline_history", 5),
         min_free_mem_mb=lim.get("min_free_mem_mb", 0),
         min_free_disk_mb=lim.get("min_free_disk_mb", 0),
+        lease_max_s=int(lim.get("lease_max_s", 7200)),
+        lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
+        lease_grace_s=int(lim.get("lease_grace_s", 30)),
+        lease_aging_s=int(lim.get("lease_aging_s", 900)),
         require_approval=pol.get("require_approval", True),
         test_cmd=_need(cmds, "test", list),
         classify_cmd=cmds.get("classify"),

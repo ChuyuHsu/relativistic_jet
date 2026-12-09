@@ -101,6 +101,16 @@ CREATE TABLE IF NOT EXISTS shas(       -- 看過的每個提交對應的內容�
   branch TEXT NOT NULL, sha TEXT NOT NULL, content_id TEXT NOT NULL,
   PRIMARY KEY(branch, sha)
 );
+CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告要幾顆核、跑多久
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner TEXT NOT NULL, units INTEGER NOT NULL, est_s REAL NOT NULL, max_s REAL NOT NULL,
+  prio INTEGER NOT NULL, note TEXT,
+  status TEXT NOT NULL,              -- waiting|granted|released|expired|lost|cancelled
+  cores TEXT, pgid INTEGER,
+  requested_at REAL NOT NULL, granted_at REAL, deadline REAL, heartbeat_at REAL,
+  ended_at REAL, end_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
 CREATE TABLE IF NOT EXISTS audit(      -- 所有寫入操作留紀錄
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at REAL NOT NULL, actor TEXT, action TEXT NOT NULL, args TEXT

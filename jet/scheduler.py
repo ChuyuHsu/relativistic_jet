@@ -70,6 +70,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self.resources_ok = resources_ok or (lambda: default_resources_ok(cfg))
         self.foreign_busy = foreign_busy
         self.pool = make_pool(cfg)
+        from .leases import LeaseBook
+        self.leases = LeaseBook(self)             # 資源池租約（外部工作宣告核數與時間）
         self.jobs: Dict[int, Running] = {}
         self.batch: Optional[ActiveBatch] = None
         self.main: str = ""
@@ -445,6 +447,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         if self.source is not None:
             self._apply_source_approvals()
         self._collect()
+        self.leases.step()
+        self._put("leases", self.leases.info())
         self._start_rechecks()
         self._reap_orphans()
         self._enforce_review_first()
@@ -722,6 +726,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None) -> bool:
+        if self.leases.blocks(kind):    # 資源池：有更優先的租約在排頭等核，先讓它
+            return False
         seg = None
         if self.cfg.background:      # 有設獨立核段：背景效能迴圈只用它，閘門、自測不進去
             seg = "bg" if kind in self.cfg.background_kinds else "main"

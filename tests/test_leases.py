@@ -1,0 +1,267 @@
+"""資源池租約：宣告核數與時間、排隊、配核、回收、逾時、排頭保留、換版接管。"""
+import os
+import tempfile
+import unittest
+
+from jet import config, db, leases, ops, store
+from jet.scheduler import Scheduler
+from tests.fakes import FakeRepo, FakeExecutor
+
+
+class LeaseBase(unittest.TestCase):
+    def mk(self, pool="0-7", **lim):
+        self.t = tempfile.TemporaryDirectory()
+        self.addCleanup(self.t.cleanup)
+        limits = {"batch_max": 4, "lease_heartbeat_s": 100, "lease_grace_s": 5, "lease_aging_s": 0}
+        limits.update(lim)
+        d = {"git": {"remote": "x"}, "paths": {"state_dir": os.path.join(self.t.name, "st")},
+             "cores": {"pool": pool, "selftest_cores": 2, "batch_cores": 2, "reserve_for_selftest": 8},
+             "commands": {"test": ["t"]}, "limits": limits,
+             "workflow": {"mode": "direct_merge", "loop": {"enabled": False}}, "policy": {"order": "review_first"}}
+        self.cfg = config.parse(d)
+        self.path = os.path.join(self.t.name, "a.sqlite")
+        self.con = db.connect(self.path)
+        self.addCleanup(self.con.close)
+        self.now = 1000.0
+        self.repo = FakeRepo()
+        self.ex = FakeExecutor(self.repo, delay=50)
+        self.s = self._sched()
+        return self.s
+
+    def _sched(self):
+        return Scheduler(self.cfg, self.con, self.repo, self.ex, clock=lambda: self.now,
+                         foreign_busy=lambda cores, pgids: set())
+
+    def op(self, action, **args):
+        return ops.apply(self.con, action, args, "t", self.now)
+
+    def lease(self, lid):
+        return leases.query(self.con, lid)
+
+
+class RequestTest(LeaseBase):
+    def test_validation(self):
+        self.mk()
+        for bad in ({}, {"owner": "a"}, {"owner": "a", "cores": 0, "est_s": 5},
+                    {"owner": "a", "cores": 1, "est_s": 5, "prio": "vip"}):
+            with self.assertRaises(ops.OpError):
+                self.op("lease", **bad)
+
+    def test_grant_release(self):
+        self.mk()
+        r = self.op("lease", owner="S1", cores=3, est_s=60)
+        self.assertEqual(r["status"], "waiting")
+        self.s.tick()
+        L = self.lease(r["id"])
+        self.assertEqual(L["status"], "granted")
+        self.assertEqual(len(L["cores"]), 3)
+        self.assertEqual(L["deadline"], self.now + 120)          # max_s 預設預估的兩倍
+        self.assertTrue(set(L["cores"]) <= self.s.pool.busy)
+        self.op("lease-release", id=r["id"])
+        self.s.tick()
+        self.assertFalse(set(L["cores"]) & self.s.pool.busy)
+        self.assertEqual(self.lease(r["id"])["status"], "released")
+
+    def test_never_shares_cores_and_queues(self):
+        self.mk()
+        a = self.op("lease", owner="a", cores=5, est_s=60)["id"]
+        b = self.op("lease", owner="b", cores=5, est_s=60)["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(a)["status"], "granted")
+        self.assertEqual(self.lease(b)["status"], "waiting")      # 只剩 3 顆
+        self.op("lease-release", id=a)
+        self.s.tick()
+        self.assertEqual(self.lease(b)["status"], "granted")
+
+    def test_priority_order(self):
+        self.mk()
+        hog = self.op("lease", owner="hog", cores=8, est_s=60)["id"]
+        self.s.tick()
+        n = self.op("lease", owner="n", cores=4, est_s=60, prio="normal")["id"]
+        self.now += 1
+        u = self.op("lease", owner="u", cores=4, est_s=60, prio="urgent")["id"]
+        self.op("lease-release", id=hog)
+        self.s.tick()
+        self.assertEqual(self.lease(u)["status"], "granted")       # 晚到但較優先
+        self.assertEqual(self.lease(n)["status"], "granted")       # 還剩 4 顆，也給
+
+    def test_head_of_line_blocks_lower(self):
+        self.mk()
+        hog = self.op("lease", owner="hog", cores=6, est_s=60)["id"]
+        self.s.tick()
+        big = self.op("lease", owner="big", cores=4, est_s=60, prio="urgent")["id"]
+        small = self.op("lease", owner="small", cores=1, est_s=60, prio="background")["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(big)["status"], "waiting")
+        self.assertEqual(self.lease(small)["status"], "waiting")   # 有 2 顆空，但不准插到排頭前
+        self.op("lease-release", id=hog)
+        self.s.tick()
+        self.assertEqual(self.lease(big)["status"], "granted")
+
+    def test_aging(self):
+        self.mk(lease_aging_s=100)
+        hog = self.op("lease", owner="hog", cores=8, est_s=6000, max_s=6000)["id"]
+        self.s.tick()
+        old = self.op("lease", owner="old", cores=8, est_s=60, prio="background")["id"]
+        self.now += 250                                             # background 3 → 等 250 秒升兩級 → 1
+        new = self.op("lease", owner="new", cores=8, est_s=60, prio="normal")["id"]
+        self.op("lease-release", id=hog)
+        self.s.tick()
+        self.assertEqual(self.lease(old)["status"], "granted")
+        self.assertEqual(self.lease(new)["status"], "waiting")
+
+    def test_too_big_is_cancelled(self):
+        self.mk()
+        r = self.op("lease", owner="x", cores=99, est_s=60)["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(r)["status"], "cancelled")
+
+
+class ReclaimTest(LeaseBase):
+    def test_heartbeat_lost(self):
+        self.mk()
+        r = self.op("lease", owner="a", cores=2, est_s=1000)["id"]
+        self.s.tick()
+        self.now += 50
+        self.op("lease-heartbeat", id=r)
+        self.now += 90
+        self.s.tick()
+        self.assertEqual(self.lease(r)["status"], "granted")
+        self.now += 20                                              # 心跳後 110 秒 > 100
+        self.s.tick()
+        self.assertEqual(self.lease(r)["status"], "lost")
+        self.assertFalse(self.s.pool.busy)
+
+    def test_expire_kills_group(self):
+        self.mk(lease_heartbeat_s=0)
+        killed = []
+        leases._kill_group = lambda pg, sig: killed.append((pg, sig))
+        self.addCleanup(lambda: setattr(leases, "_kill_group", ORIG_KILL))
+        r = self.op("lease", owner="a", cores=2, est_s=10, max_s=10)["id"]
+        self.s.tick()
+        self.op("lease-heartbeat", id=r, pgid=4242)
+        self.now += 11
+        self.s.tick()
+        self.assertEqual([k[0] for k in killed], [4242])            # 先 SIGTERM
+        self.assertEqual(self.lease(r)["status"], "granted")        # 寬限期內核還占著
+        self.now += 6
+        self.s.tick()
+        self.assertEqual(len(killed), 2)                            # 再 SIGKILL
+        self.assertEqual(self.lease(r)["status"], "expired")
+        self.assertFalse(self.s.pool.busy)
+
+    def test_max_capped_by_config(self):
+        self.mk(lease_max_s=100)
+        r = self.op("lease", owner="a", cores=1, est_s=500)["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(r)["deadline"], self.now + 100)
+
+    def test_restart_keeps_granted(self):
+        self.mk()
+        r = self.op("lease", owner="a", cores=3, est_s=600)["id"]
+        self.s.tick()
+        cores = self.lease(r)["cores"]
+        self.s = self._sched()                                       # 換版：新的排隊器
+        self.s.tick()
+        self.assertEqual(self.lease(r)["status"], "granted")
+        self.assertTrue(set(cores) <= self.s.pool.busy)
+
+
+class InteropTest(LeaseBase):
+    """和排隊器自己的工作共用同一個池。"""
+
+    def _selftests_running(self):
+        return [j for j in self.s.jobs.values() if j.kind == "selftest"]
+
+    def test_selftest_and_lease_share_pool(self):
+        self.mk()
+        r = self.op("lease", owner="n", cores=6, est_s=600)["id"]
+        self.s.tick()
+        for n in "ab":
+            self.repo.add(n)
+        self.s.tick()
+        for n in "ab":
+            store.approve(self.con, n, "t")
+        self.s.tick()
+        self.s.tick()
+        run = self._selftests_running()
+        self.assertEqual(len(run), 1)                                # 剩 2 顆只夠一個自測
+        L = set(self.lease(r)["cores"])
+        self.assertFalse(L & set(run[0].cores))
+
+    def test_urgent_lease_holds_back_selftests(self):
+        self.mk()
+        names = "abcdefgh"
+        for n in names:
+            self.repo.add(n)
+        self.s.tick()
+        for n in names:
+            store.approve(self.con, n, "t")
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(len(self._selftests_running()), 4)          # 8 顆全被自測占滿，還有 4 張在排
+        for j in self._selftests_running():                          # a 先做完、b 再做完：中間只空出 2 顆
+            j.handle.left = {"a": 5, "b": 15}.get(j.branch, 40)
+        u = self.op("lease", owner="fix", cores=4, est_s=60, prio="urgent")["id"]
+        started = set()
+        for _ in range(300):
+            self.s.tick()
+            self.now += 1
+            if self.lease(u)["status"] == "granted":
+                break
+            started |= {j.branch for j in self._selftests_running()}
+        self.assertEqual(self.lease(u)["status"], "granted")         # 自測做完就先給它，不被新自測搶走
+        self.assertTrue(started <= set("abcd"), started)             # 等待期間沒有新自測插隊
+
+    def test_normal_lease_does_not_block_selftest(self):
+        self.mk()
+        hog = self.op("lease", owner="hog", cores=6, est_s=600)["id"]
+        self.s.tick()
+        self.op("lease", owner="n", cores=4, est_s=60, prio="normal")
+        self.repo.add("a")
+        self.s.tick()
+        store.approve(self.con, "a", "t")
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(len(self._selftests_running()), 1)          # 普通租約等核，不擋自測
+        self.assertTrue(self.s.leases.block_prio is not None)
+
+
+ORIG_KILL = leases._kill_group
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class CliRunTest(unittest.TestCase):
+    """端到端：HTTP 介面＋主迴圈＋`jet lease run`：排隊、拿核、釘核跑指令、結束歸還。"""
+
+    def test_lease_run(self):
+        import json as _json
+        from jet import cli
+        from tests.ops_helpers import Running, make_env
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = make_env(tmp.name)
+        cfgd = env["cfg"]
+        cfgd["cores"] = {"pool": "92-95"}                   # 測試只用自己的核段
+        with open(env["config"], "w", encoding="utf-8") as f:
+            _json.dump(cfgd, f)
+        os.makedirs(env["state"], exist_ok=True)
+
+        def factory(cfg, con, wq):
+            repo = FakeRepo()
+            return Scheduler(cfg, con, repo, FakeExecutor(repo), foreign_busy=lambda cores, pgids: set())
+
+        out = os.path.join(tmp.name, "aff.txt")
+        with Running(env, factory) as r:
+            rc = cli.main(["lease", "run", "--url", r.url, "--write-key-file", env["wk"], "--owner", "t",
+                           "--cores", "2", "--est", "5", "--", "python3", "-c",
+                           f"import os;open({out!r},'w').write(','.join(map(str,sorted(os.sched_getaffinity(0)))))"])
+            self.assertEqual(rc, 0)
+            aff = [int(x) for x in open(out).read().split(",")]
+            self.assertEqual(len(aff), 2)
+            self.assertTrue(set(aff) <= {92, 93, 94, 95})
+            from jet.client import Client
+            rows = Client(r.url, write_key=env["write_key"]).get("/leases?all=1")
+            self.assertEqual(rows[0]["status"], "released")

@@ -1,0 +1,203 @@
+"""資源池租約（docs/LEASES.md）：任何工作先宣告要幾顆核、預估跑多久，排隊器維護核池與請求佇列。
+
+- 寫入（ops 呼叫，HTTP 執行緒經寫入佇列進主行程）：request／heartbeat／release 只改資料庫。
+- 主迴圈每輪呼叫 step(sched)：收回逾時與失聯的租約、照（優先序, 送出時間）配核。
+- 排頭保留：排最前面但核不夠的租約，擋住比它低優先的新工作（blocks()），不中途殺人搶核。
+"""
+import os
+import signal
+import time
+from typing import Any, Dict, List, Optional
+
+PRIOS = {"urgent": 0, "selftest": 1, "normal": 2, "background": 3}
+PRIO_NAMES = {v: k for k, v in PRIOS.items()}
+HARD_MAX_S = 86400
+ACTIVE = ("waiting", "granted")
+
+# 排隊器自己的工作對應的優先序（沒列到的當 selftest）
+KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
+             "nightly": 3, "baseline": 3, "loopprobe": 3}
+
+
+class LeaseError(Exception):
+    def __init__(self, message: str, code: int = 400):
+        super().__init__(message)
+        self.code = code
+
+
+def _num(args, key, default=None, lo=None):
+    v = args.get(key, default)
+    if v is None:
+        raise LeaseError(f"缺 {key}")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise LeaseError(f"{key} 必須是數字")
+    if lo is not None and v < lo:
+        raise LeaseError(f"{key} 必須 ≥ {lo}")
+    return v
+
+
+def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
+    owner = str(args.get("owner") or "").strip()
+    if not owner or len(owner) > 64:
+        raise LeaseError("owner 必填（64 字內）")
+    units = int(_num(args, "cores", lo=1))
+    est = float(_num(args, "est_s", lo=1))
+    mx = float(_num(args, "max_s", est * 2, lo=1))
+    mx = min(max(mx, est), HARD_MAX_S)
+    prio = args.get("prio", "normal")
+    if prio not in PRIOS:
+        raise LeaseError(f"prio 只能是 {'／'.join(PRIOS)}")
+    note = str(args.get("note") or "")[:200]
+    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at) "
+                      "VALUES(?,?,?,?,?,?,'waiting',?)", (owner, units, est, mx, PRIOS[prio], note, now))
+    return {"id": cur.lastrowid, "status": "waiting"}
+
+
+def _need(con, args):
+    try:
+        lid = int(args.get("id"))
+    except (TypeError, ValueError):
+        raise LeaseError("id 必填")
+    row = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+    if row is None:
+        raise LeaseError("沒有這個租約", 404)
+    return row
+
+
+def heartbeat(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
+    row = _need(con, args)
+    if row["status"] not in ACTIVE:
+        raise LeaseError(f"租約已結束（{row['status']}）", 409)
+    pgid = args.get("pgid")
+    if pgid is not None and (isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 1):
+        raise LeaseError("pgid 不對")
+    con.execute("UPDATE leases SET heartbeat_at=?, pgid=COALESCE(?, pgid) WHERE id=?", (now, pgid, row["id"]))
+    return describe(con.execute("SELECT * FROM leases WHERE id=?", (row["id"],)).fetchone(), now)
+
+
+def release(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
+    """歸還（已核准）或取消（等待中）。核的實際釋放在下一輪 step。"""
+    row = _need(con, args)
+    if row["status"] == "waiting":
+        _end(con, row["id"], "cancelled", now, "取消")
+    elif row["status"] == "granted":
+        _end(con, row["id"], "released", now, "歸還")
+    return {"id": row["id"], "status": con.execute("SELECT status FROM leases WHERE id=?", (row["id"],)).fetchone()[0]}
+
+
+def _end(con, lid, status, now, reason):
+    con.execute("UPDATE leases SET status=?, ended_at=?, end_reason=? WHERE id=? AND status IN ('waiting','granted')",
+                (status, now, reason, lid))
+
+
+def describe(row, now: Optional[float] = None) -> Dict[str, Any]:
+    d = {k: row[k] for k in row.keys()}
+    d["prio"] = PRIO_NAMES.get(row["prio"], row["prio"])
+    d["cores"] = [int(x) for x in row["cores"].split(",")] if row["cores"] else []
+    return d
+
+
+def query(con, lid: Optional[int] = None, active_only: bool = True) -> Any:
+    if lid is not None:
+        row = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+        if row is None:
+            raise LeaseError("沒有這個租約", 404)
+        return describe(row)
+    sql = "SELECT * FROM leases" + (" WHERE status IN ('waiting','granted')" if active_only else "") + " ORDER BY id DESC LIMIT 200"
+    return [describe(r) for r in con.execute(sql)]
+
+
+# ---------- 主迴圈 ----------
+def _eff_prio(row, now, aging_s) -> int:
+    p = row["prio"]
+    if aging_s and row["status"] == "waiting":
+        p -= int((now - row["requested_at"]) // aging_s)
+    return max(p, 0)
+
+
+def _kill_group(pgid: int, sig) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
+class LeaseBook:
+    """主行程裡的租約狀態：哪些租約占著哪些核（記憶體），配合資料庫。"""
+
+    def __init__(self, sched):
+        self.s = sched
+        self.held: Dict[int, List[int]] = {}      # 租約 id → 占著的邏輯核
+        self.term_sent: Dict[int, float] = {}     # 逾時已送 SIGTERM 的時間
+        self.block_prio: Optional[int] = None     # 排頭租約的有效優先序（核不夠時），比它低的新工作不派
+        self._recovered = False
+
+    def _recover(self):
+        """換版重啟：已核准的租約把核重新記成占用。"""
+        self._recovered = True
+        for r in self.s.con.execute("SELECT * FROM leases WHERE status='granted'"):
+            cores = [int(x) for x in (r["cores"] or "").split(",") if x]
+            if cores and self.s.pool.reserve(cores):
+                self.held[r["id"]] = cores
+            else:
+                _end(self.s.con, r["id"], "lost", self.s.clock(), "換版後核已被占用，收回")
+
+    def step(self) -> None:
+        s, con, cfg = self.s, self.s.con, self.s.cfg
+        now = s.clock()
+        if not self._recovered:
+            self._recover()
+        # 1. 結束了的租約：放核；拿到核的檢查逾時與心跳
+        rows = {}
+        if self.held:
+            q = "SELECT * FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
+            rows = {r["id"]: r for r in con.execute(q, tuple(self.held))}
+        for lid in list(self.held):
+            r = rows.get(lid)
+            if r is None or r["status"] != "granted":
+                s.pool.release(self.held.pop(lid))
+                self.term_sent.pop(lid, None)
+                continue
+            hb = r["heartbeat_at"] or r["granted_at"]
+            if r["deadline"] is not None and now >= r["deadline"]:
+                if r["pgid"]:
+                    t = self.term_sent.get(lid)
+                    if t is None:
+                        _kill_group(r["pgid"], signal.SIGTERM)
+                        self.term_sent[lid] = now
+                        continue
+                    if now - t < cfg.lease_grace_s:
+                        continue
+                    _kill_group(r["pgid"], signal.SIGKILL)
+                _end(con, lid, "expired", now, f"超過最長 {int(r['max_s'])} 秒")
+                s.pool.release(self.held.pop(lid))
+                self.term_sent.pop(lid, None)
+            elif cfg.lease_heartbeat_s and now - hb > cfg.lease_heartbeat_s:
+                _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
+                s.pool.release(self.held.pop(lid))
+        # 2. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
+        self.block_prio = None
+        waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
+        waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
+        total = len(s.pool.segment_units("main")) if hasattr(s.pool, "segment_units") else len(s.pool.all)
+        for r in waiting:
+            if r["units"] > total:
+                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
+                continue
+            seg = "main" if cfg.background else None
+            cores = s._acquire(r["units"], None, seg)
+            if not cores:
+                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
+                break
+            mx = min(r["max_s"], cfg.lease_max_s)
+            con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
+                        (",".join(map(str, cores)), now, now + mx, now, r["id"]))
+            self.held[r["id"]] = cores
+
+    def blocks(self, kind: str) -> bool:
+        """排隊器自己的新工作要不要讓：有更優先的租約在排頭等核。"""
+        return self.block_prio is not None and self.block_prio < KIND_PRIO.get(kind, 1)
+
+    def info(self) -> Dict[str, Any]:
+        return {"held": {str(k): v for k, v in self.held.items()},
+                "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None}
