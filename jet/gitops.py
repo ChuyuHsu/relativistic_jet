@@ -499,6 +499,52 @@ class GitRepo:
         self._git("worktree", "prune", check=False)
         return n
 
+    # ---- 測試工作分支（jetjob）----
+    def list_refs(self, pattern: str) -> Dict[str, str]:
+        """符合樣式的遠端分支 → sha（不受 branch_patterns 限制）。"""
+        out = self._out("for-each-ref", "--format=%(refname:strip=3) %(objectname)", "refs/remotes/origin")
+        res: Dict[str, str] = {}
+        for line in out.splitlines():
+            name, _, sha = line.partition(" ")
+            if name and fnmatch.fnmatchcase(name, pattern):
+                res[name] = sha
+        return res
+
+    def show_file(self, sha: str, path: str, limit: int = 1 << 20) -> Optional[str]:
+        r = self._git("show", f"{sha}:{path}", check=False)
+        if r.returncode != 0 or len(r.stdout) > limit:
+            return None
+        return r.stdout
+
+    def write_files(self, branch: str, files: Dict[str, bytes], message: str, tries: int = 4) -> str:
+        """把檔案加進（或覆蓋到）某個分支、推上去；分支不存在就新開。不 force：被搶先就重抓重做。回傳新提交。"""
+        import tempfile
+        if branch == self.main:
+            raise GitError("不准寫 main")
+        last = None
+        for _ in range(tries):
+            self._git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
+            parent = self._git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False).stdout.strip() or None
+            with tempfile.TemporaryDirectory() as td:
+                env = {"GIT_INDEX_FILE": os.path.join(td, "index")}
+                if parent:
+                    self._git("read-tree", parent, env=env)
+                for i, (path, data) in enumerate(sorted(files.items())):
+                    fp = os.path.join(td, f"b{i}")
+                    with open(fp, "wb") as f:
+                        f.write(data)
+                    blob = self._out("hash-object", "-w", fp)
+                    self._git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+                tree = self._out("write-tree", env=env)
+            args = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
+            sha = self._out(*args, env=dict(_IDENT))
+            r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{branch}", check=False)
+            if r.returncode == 0:
+                self._git("update-ref", f"refs/remotes/origin/{branch}", sha)
+                return sha
+            last = r.stderr.strip()[:300]
+        raise GitError(f"寫 {branch} 失敗：{last}")
+
     # ---- 唯二的寫入 ----
     def _remote_sha(self, branch: str) -> Optional[str]:
         out = self._out("ls-remote", "origin", f"refs/heads/{branch}")

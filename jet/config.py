@@ -41,6 +41,11 @@ class Config:
     baseline_history: int = 5
     min_free_mem_mb: int = 0
     min_free_disk_mb: int = 0
+    jobs_enabled: bool = False        # 輪詢 jetjob/* 測試工作分支
+    jobs_pattern: str = "jetjob/*"
+    jobs_results_branch: str = "ci/results"
+    jobs_results_prefix: str = "jetjob/"
+    jobs_max_artifact_kb: int = 512
     lease_max_s: int = 7200           # 租約最長秒數上限
     lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
@@ -183,6 +188,11 @@ def parse(d: dict) -> Config:
         min_free_mem_mb=lim.get("min_free_mem_mb", 0),
         min_free_disk_mb=lim.get("min_free_disk_mb", 0),
         lease_max_s=int(lim.get("lease_max_s", 7200)),
+        jobs_enabled=bool((d.get("jobs") or {}).get("enabled", False)),
+        jobs_pattern=str((d.get("jobs") or {}).get("pattern", "jetjob/*")),
+        jobs_results_branch=str((d.get("jobs") or {}).get("results_branch", "ci/results")),
+        jobs_results_prefix=str((d.get("jobs") or {}).get("results_prefix", "jetjob/")),
+        jobs_max_artifact_kb=int((d.get("jobs") or {}).get("max_artifact_kb", 512)),
         lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),

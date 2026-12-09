@@ -112,6 +112,14 @@ CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告�
   cpu_s REAL, util REAL              -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
 );
 CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
+CREATE TABLE IF NOT EXISTS jetjobs(    -- 測試工作分支（jetjob/*）每個提交一筆
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, sha TEXT NOT NULL, target_sha TEXT, spec TEXT,
+  status TEXT NOT NULL,              -- queued|running|pass|fail|timeout|infra|invalid|interrupted|superseded
+  lease_id INTEGER, pgid INTEGER, cores TEXT, workdir TEXT, log_path TEXT,
+  queued_at REAL, started_at REAL, finished_at REAL, exit_code INTEGER, result_sha TEXT, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS jetjobs_status ON jetjobs(status);
 CREATE TABLE IF NOT EXISTS audit(      -- 所有寫入操作留紀錄
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at REAL NOT NULL, actor TEXT, action TEXT NOT NULL, args TEXT

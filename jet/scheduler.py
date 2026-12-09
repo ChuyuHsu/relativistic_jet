@@ -72,6 +72,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self.pool = make_pool(cfg)
         from .leases import LeaseBook
         self.leases = LeaseBook(self)             # 資源池租約（外部工作宣告核數與時間）
+        from .jetjobs import JobRunner
+        self.jetjobs = JobRunner(self)            # 測試工作分支 jetjob/*（設定 jobs.enabled）
         self.jobs: Dict[int, Running] = {}
         self.batch: Optional[ActiveBatch] = None
         self.main: str = ""
@@ -449,6 +451,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self._collect()
         self.leases.step()
         self._put("leases", self.leases.info())
+        self.jetjobs.step()
         self._start_rechecks()
         self._reap_orphans()
         self._enforce_review_first()
@@ -505,6 +508,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
     def shutdown(self):
         """立刻停機前：殺掉所有測試行程群組、釋放核。批與狀態留給下次啟動的 recover 接續。"""
         self._cls_close()
+        self.jetjobs.shutdown()
         for rid, j in list(self.jobs.items()):
             try:
                 self.executor.cancel(j.handle)

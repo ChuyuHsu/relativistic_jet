@@ -1,0 +1,305 @@
+"""測試工作分支（docs/JOBS.md）：遠端推 `jetjob/<名>` 分支（尖端有 job.json），排隊器輪詢到就向資源池租核、
+在那個提交的 worktree 跑指定指令，跑完把結果（結束碼、log 尾巴、指定關鍵字的行、小檔案）寫進結果分支，再刪掉工作分支。
+同一條工作分支推新提交＝再跑一次。不需要登入開發機、不經人轉手。
+"""
+import fnmatch
+import glob
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import time
+from typing import Any, Dict, List, Optional
+
+from . import leases as L
+
+log = logging.getLogger("jet")
+
+SPEC_FILE = "job.json"
+DEFAULT_CAPTURE = ["RESULT", "VERDICT", "FAIL", "SCRIPT ERROR", "PRESSURE_STAT"]
+MAX_CAPTURE_LINES = 400
+MAX_TAIL = 400
+NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+
+
+class SpecError(Exception):
+    pass
+
+
+def parse_spec(text: Optional[str], cfg) -> Dict[str, Any]:
+    if text is None:
+        raise SpecError(f"尖端沒有 {SPEC_FILE}（或太大）")
+    try:
+        d = json.loads(text)
+    except ValueError as e:
+        raise SpecError(f"{SPEC_FILE} 不是合法 JSON：{e}")
+    if not isinstance(d, dict):
+        raise SpecError(f"{SPEC_FILE} 必須是物件")
+    cmd = d.get("cmd")
+    if isinstance(cmd, str):
+        cmd = ["bash", "-c", cmd]
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        raise SpecError("cmd 必填：字串（用 bash -c 跑）或字串陣列")
+    out: Dict[str, Any] = {"cmd": cmd}
+    for k, lo in (("cores", 1), ("est_s", 1)):
+        v = d.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < lo:
+            raise SpecError(f"{k} 必填，數字 ≥ {lo}")
+        out[k] = v
+    out["cores"] = int(out["cores"])
+    mx = d.get("max_s", out["est_s"] * 2)
+    if isinstance(mx, bool) or not isinstance(mx, (int, float)) or mx < 1:
+        raise SpecError("max_s 必須是數字")
+    out["max_s"] = float(min(max(mx, out["est_s"]), cfg.lease_max_s))
+    prio = d.get("prio", "normal")
+    if prio not in L.PRIOS:
+        raise SpecError(f"prio 只能是 {'／'.join(L.PRIOS)}")
+    out["prio"] = prio
+    commit = d.get("commit")
+    if commit is not None and not (isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", commit)):
+        raise SpecError("commit 必須是提交 sha")
+    out["commit"] = commit
+    cap = d.get("capture", DEFAULT_CAPTURE)
+    if not (isinstance(cap, list) and all(isinstance(x, str) and x for x in cap)):
+        raise SpecError("capture 必須是字串陣列")
+    out["capture"] = cap[:50]
+    tail = d.get("tail", 80)
+    out["tail"] = max(0, min(int(tail) if isinstance(tail, (int, float)) and not isinstance(tail, bool) else 80, MAX_TAIL))
+    arts = d.get("artifacts", [])
+    if not (isinstance(arts, list) and all(isinstance(x, str) for x in arts)):
+        raise SpecError("artifacts 必須是字串陣列（相對路徑的 glob）")
+    out["artifacts"] = arts[:20]
+    env = d.get("env", {})
+    if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+        raise SpecError("env 必須是字串對字串")
+    out["env"] = env
+    out["note"] = str(d.get("note") or "")[:200]
+    return out
+
+
+class JobRunner:
+    def __init__(self, sched):
+        self.s = sched
+        self.procs: Dict[int, subprocess.Popen] = {}
+        self.ctx: Dict[int, Any] = {}
+        self.logs: Dict[int, Any] = {}
+        self._recovered = False
+
+    @property
+    def cfg(self):
+        return self.s.cfg
+
+    # ---------- 主迴圈 ----------
+    def step(self) -> None:
+        if not self.cfg.jobs_enabled:
+            return
+        con = self.s.con
+        if not self._recovered:
+            self._recover()
+        self._scan()
+        for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
+            try:
+                if r["status"] == "queued":
+                    self._maybe_start(r)
+                else:
+                    self._poll(r)
+            except Exception as e:
+                log.exception("測試工作 %s 出錯", r["name"])
+                self._finish(r, "infra", None, f"排隊器內部錯誤：{type(e).__name__}: {str(e)[:200]}")
+
+    def _recover(self):
+        """換版重啟：上一代開的工作（不是我們的子行程）殺掉、記成中斷，結果照寫，工作分支留著不刪就會再跑一次。"""
+        self._recovered = True
+        for r in list(self.s.con.execute("SELECT * FROM jetjobs WHERE status='running'")):
+            if r["pgid"]:
+                try:
+                    os.killpg(r["pgid"], signal.SIGKILL)
+                except OSError:
+                    pass
+            if r["workdir"]:
+                try:
+                    self.s.repo.adopt_worktree(r["workdir"]).__exit__(None, None, None)
+                except Exception:
+                    pass
+            if r["lease_id"]:
+                L._end(self.s.con, r["lease_id"], "released", self.s.clock(), "換版中斷")
+            self.s.con.execute("UPDATE jetjobs SET status='interrupted', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
+
+    def _scan(self):
+        con, repo = self.s.con, self.s.repo
+        refs = repo.list_refs(self.cfg.jobs_pattern)
+        for name, sha in refs.items():
+            seen = con.execute("SELECT status FROM jetjobs WHERE name=? AND sha=? ORDER BY id DESC LIMIT 1",
+                               (name, sha)).fetchone()
+            if seen is not None and seen["status"] != "interrupted":
+                continue
+            if not NAME_RE.match(name):
+                continue
+            try:
+                spec = parse_spec(repo.show_file(sha, SPEC_FILE), self.cfg)
+                target = sha
+                if spec["commit"]:
+                    target = repo._out("rev-parse", "--verify", "-q", spec["commit"] + "^{commit}")
+            except Exception as e:
+                cur = con.execute("INSERT INTO jetjobs(name,sha,status,queued_at,spec) VALUES(?,?,'queued',?,?)",
+                                  (name, sha, self.s.clock(), "{}"))
+                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (cur.lastrowid,)).fetchone()
+                self._finish(row, "invalid", None, f"工作設定不對：{e}")
+                continue
+            lease = L.request(con, self.s.clock(), {"owner": f"jetjob:{name}"[:64], "cores": spec["cores"],
+                                                     "est_s": spec["est_s"], "max_s": spec["max_s"],
+                                                     "prio": spec["prio"], "note": spec["note"]})
+            con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id) VALUES(?,?,?,'queued',?,?,?)",
+                        (name, sha, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"]))
+        # 工作分支被推新提交或被刪：還在排的舊版本取消
+        for r in list(con.execute("SELECT * FROM jetjobs WHERE status='queued'")):
+            if refs.get(r["name"]) != r["sha"]:
+                if r["lease_id"]:
+                    L._end(con, r["lease_id"], "cancelled", self.s.clock(), "工作分支已更新或刪除")
+                con.execute("UPDATE jetjobs SET status='superseded', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
+
+    def _maybe_start(self, r):
+        con = self.s.con
+        lease = con.execute("SELECT * FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
+        if lease is None or lease["status"] in ("cancelled", "expired", "lost", "released"):
+            self._finish(r, "infra", None, f"租約沒拿到核：{lease['end_reason'] if lease else '不見了'}")
+            return
+        if lease["status"] != "granted":
+            return
+        spec = json.loads(r["spec"])
+        cores = [int(x) for x in lease["cores"].split(",")]
+        ctx = self.s.repo.worktree(r["target_sha"])
+        wd = ctx.__enter__()
+        d = os.path.join(self.cfg.state_dir, "jetjobs", str(r["id"]))
+        os.makedirs(d, exist_ok=True)
+        log_p = os.path.join(d, "output.log")
+        lf = open(log_p, "wb")
+        env = dict(os.environ)
+        env.update(dict(self.cfg.job_env))
+        env.update(spec["env"])
+        env.update({"JET_CORES": ",".join(map(str, cores)), "JET_NCORES": str(len(cores)),
+                    "JET_JOB": r["name"], "JET_JOB_ID": str(r["id"])})
+        cs = set(cores)
+        try:
+            proc = subprocess.Popen(spec["cmd"], cwd=wd, env=env, stdout=lf, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True,
+                                    preexec_fn=lambda: os.sched_setaffinity(0, cs))
+        except Exception as e:
+            lf.close()
+            ctx.__exit__(None, None, None)
+            self._finish(r, "infra", None, f"指令開不起來：{e}")
+            return
+        self.procs[r["id"]], self.ctx[r["id"]], self.logs[r["id"]] = proc, ctx, lf
+        now = self.s.clock()
+        con.execute("UPDATE leases SET pgid=?, heartbeat_at=? WHERE id=?", (proc.pid, now, r["lease_id"]))
+        con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
+                    (now, proc.pid, wd, log_p, lease["cores"], r["id"]))
+
+    def _poll(self, r):
+        con = self.s.con
+        proc = self.procs.get(r["id"])
+        if proc is None:
+            self._finish(r, "interrupted", None, "排隊器沒有這個行程（換版？）")
+            return
+        con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'", (self.s.clock(), r["lease_id"]))
+        rc = proc.poll()
+        if rc is None:
+            return
+        lease = con.execute("SELECT status, deadline FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
+        timed_out = lease is not None and (lease["status"] == "expired" or
+                                           (lease["deadline"] is not None and self.s.clock() >= lease["deadline"]))
+        self._finish(r, "timeout" if timed_out else ("pass" if rc == 0 else "fail"), rc,
+                     "超過最長時間被收回" if timed_out else None)
+
+    # ---------- 收尾 ----------
+    def _finish(self, r, status: str, rc: Optional[int], why: Optional[str]) -> None:
+        con, now = self.s.con, self.s.clock()
+        rid = r["id"]
+        lf = self.logs.pop(rid, None)
+        if lf:
+            lf.close()
+        self.procs.pop(rid, None)
+        spec = json.loads(r["spec"] or "{}")
+        log_p = r["log_path"]
+        files: Dict[str, bytes] = {}
+        tail, caps = [], []
+        if log_p and os.path.isfile(log_p):
+            tail, caps = _scan_log(log_p, spec.get("tail", 80), spec.get("capture", DEFAULT_CAPTURE))
+        ctx = self.ctx.pop(rid, None)
+        wd = r["workdir"]
+        if wd and ctx is not None:
+            files.update(_artifacts(wd, spec.get("artifacts", []), self.cfg.jobs_max_artifact_kb))
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+        if r["lease_id"]:
+            L._end(con, r["lease_id"], "released", now, "工作結束")
+        started = r["started_at"]
+        res = {"name": r["name"], "sha": r["sha"], "target_sha": r["target_sha"], "status": status, "exit_code": rc,
+               "reason": why, "cores": r["cores"], "queued_at": r["queued_at"], "started_at": started, "finished_at": now,
+               "seconds": round(now - started, 1) if started else None, "captured": caps, "tail": tail,
+               "artifacts": sorted(files), "cmd": spec.get("cmd"), "log_on_host": log_p}
+        base = f"{self.cfg.jobs_results_prefix}{r['name']}/{r['sha'][:12]}"
+        out = {f"{base}/{k}": v for k, v in files.items()}
+        body = json.dumps(res, ensure_ascii=False, indent=2).encode("utf-8")
+        out[f"{base}/result.json"] = body
+        out[f"{base}/log_tail.txt"] = "\n".join(tail).encode("utf-8")
+        out[f"{self.cfg.jobs_results_prefix}{r['name']}/latest.json"] = body
+        pushed = None
+        try:
+            pushed = self.s.repo.write_files(self.cfg.jobs_results_branch, out,
+                                             f"jetjob {r['name']} {r['sha'][:12]}：{status}")
+        except Exception as e:
+            log.warning("寫測試工作結果失敗：%r", e)
+        con.execute("UPDATE jetjobs SET status=?, exit_code=?, finished_at=?, result_sha=?, reason=? WHERE id=?",
+                    (status, rc, now, pushed, why, rid))
+        if pushed and status != "interrupted":
+            try:
+                self.s.repo.delete_branch(r["name"], r["sha"])      # 有新提交就不刪（會再跑新的）
+            except Exception as e:
+                log.info("工作分支 %s 沒刪：%s", r["name"], e)
+
+    def shutdown(self):
+        for rid, p in list(self.procs.items()):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _scan_log(path: str, tail_n: int, capture: List[str]):
+    from collections import deque
+    tail: "deque[str]" = deque(maxlen=max(tail_n, 0) or 1)
+    caps: List[str] = []
+    with open(path, "rb") as f:
+        for raw in f:
+            line = raw.decode("utf-8", "replace").rstrip("\n")[:2000]
+            if tail_n:
+                tail.append(line)
+            if len(caps) < MAX_CAPTURE_LINES and any(c in line for c in capture):
+                caps.append(line)
+    return (list(tail) if tail_n else []), caps
+
+
+def _artifacts(wd: str, pats: List[str], max_kb: int) -> Dict[str, bytes]:
+    out: Dict[str, bytes] = {}
+    root = os.path.realpath(wd)
+    total = 0
+    for pat in pats:
+        if os.path.isabs(pat) or ".." in pat.split("/"):
+            continue
+        for p in sorted(glob.glob(os.path.join(wd, pat), recursive=True))[:50]:
+            real = os.path.realpath(p)
+            if not real.startswith(root + os.sep) or not os.path.isfile(real):
+                continue
+            size = os.path.getsize(real)
+            if size > max_kb * 1024 or total + size > max_kb * 1024 * 4:
+                continue
+            rel = os.path.relpath(real, root)
+            with open(real, "rb") as f:
+                out["artifacts/" + rel] = f.read()
+            total += size
+    return out
