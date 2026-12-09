@@ -12,6 +12,7 @@
 """
 import hmac
 import json
+import time
 import os
 import re
 import threading
@@ -22,8 +23,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import ops
 from .page import PAGE_HTML
 
-READ_ROUTES = ["/status", "/branches", "/branches/<name>", "/merged", "/todo", "/metrics", "/"]
-WRITE_ROUTES = ["/approve", "/revoke", "/priority", "/set-parent", "/adhoc-run", "/pause", "/resume", "/resolve", "/stop", "/resume-docs", "/main-red-ack", "/loop-reset"]
+READ_ROUTES = ["/status", "/branches", "/branches/<name>", "/merged", "/todo", "/metrics", "/leases", "/leases/<id>", "/leases/stats", "/"]
+WRITE_ROUTES = ["/lease", "/lease-heartbeat", "/lease-release", "/approve", "/revoke", "/priority", "/set-parent", "/adhoc-run", "/pause", "/resume", "/resolve", "/stop", "/resume-docs", "/main-red-ack", "/loop-reset"]
 
 MAX_BODY = 64 * 1024          # 請求內容上限，擋掉亂塞
 WRITE_WAIT_S = 10.0           # 等主行程處理的時間；超過就回 202，命令仍在佇列裡
@@ -162,6 +163,18 @@ class ApiServer:
                         return self._json(200, ops.query_todo(con))
                     if path == "/metrics":
                         return self._json(200, ops.query_metrics(con))
+                    if path == "/leases/stats":
+                        from . import leases as _L
+                        days = (q.get("days") or ["7"])[0]
+                        return self._json(200, _L.stats(con, time.time() - 86400 * (float(days) if days.replace(".", "", 1).isdigit() else 7)))
+                    if path == "/leases" or re.match(r"^/leases/\d+$", path):
+                        from . import leases as _L
+                        try:
+                            if path == "/leases":
+                                return self._json(200, _L.query(con, active_only=(q.get("all") or ["0"])[0] != "1"))
+                            return self._json(200, _L.query(con, int(path.rsplit("/", 1)[1])))
+                        except _L.LeaseError as e:
+                            return self._err(e.code, str(e))
                     return self._err(404, "沒有這個路徑")
                 except ops.OpError as e:
                     return self._err(e.code, str(e))

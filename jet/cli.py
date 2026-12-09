@@ -464,6 +464,107 @@ def cmd_supervise(args):
             pass
 
 
+def _lease_body(args) -> dict:
+    b = {"owner": args.owner, "cores": args.cores, "est_s": args.est, "prio": args.prio}
+    if args.max is not None:
+        b["max_s"] = args.max
+    if args.note:
+        b["note"] = args.note
+    return b
+
+
+def _lease_wait(c, lid: int, wait_s: float, poll: float = 2.0) -> dict:
+    t0 = time.time()
+    while True:
+        r = c.get(f"/leases/{lid}")
+        if r["status"] != "waiting":
+            return r
+        if wait_s and time.time() - t0 > wait_s:
+            c.post("/lease-release", {"id": lid})
+            raise ClientError(f"等了 {int(wait_s)} 秒還沒排到核，已取消租約 #{lid}")
+        time.sleep(poll)
+
+
+def cmd_lease(args):
+    c = _client(args, need_write=args.action in ("request", "release", "run"))
+    if args.action == "release" and args.id is None:
+        raise ClientError("release 要給 --id")
+    if args.action == "list":
+        rows = c.get("/leases" + ("?all=1" if args.all else ""))
+        pct = lambda u: "-" if u is None else f"{int(u * 100)}%" + ("⚠" if u < 0.3 else "")
+        return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"], str(r["units"]),
+                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
+                                         for r in rows],
+                                        ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"]))
+    if args.action == "stats":
+        rows = c.get(f"/leases/stats?days={args.days}")
+        return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}",
+                                          "-" if r["util"] is None else f"{int(r['util'] * 100)}%", str(r["low"])] for r in rows],
+                                        ["owner", "張數", "平均實體核", "平均用量", "用不到三成"]))
+    if args.action == "release":
+        return _out(args, c.post("/lease-release", {"id": args.id}), f"租約 #{args.id} 已歸還")
+    r = c.post("/lease", _lease_body(args))
+    lid = r["id"]
+    if args.action == "request" and not args.wait:
+        return _out(args, r, f"租約 #{lid} 排隊中")
+    try:
+        r = _lease_wait(c, lid, args.wait_s)
+    except KeyboardInterrupt:
+        c.post("/lease-release", {"id": lid})
+        raise
+    if r["status"] != "granted":
+        raise ClientError(f"租約 #{lid} 沒拿到核：{r['status']}（{r.get('end_reason') or ''}）")
+    cores = ",".join(map(str, r["cores"]))
+    if args.action == "request":
+        return _out(args, r, f"#{lid} {cores}")
+    return _lease_run(c, lid, r["cores"], args.command)
+
+
+def _lease_run(c, lid: int, cores, command) -> int:
+    """拿到核後跑指令：自成行程群組、釘在租到的核上、定時心跳、結束歸還。"""
+    import signal
+    import subprocess
+    cmd = list(command)
+    if not cmd:
+        c.post("/lease-release", {"id": lid})
+        raise ClientError("沒給要跑的指令（jet lease run ... -- <指令>）")
+    import resource
+    cs = set(cores)
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=lambda: os.sched_setaffinity(0, cs))
+    rc = None
+    try:
+        try:
+            c.post("/lease-heartbeat", {"id": lid, "pgid": proc.pid})
+        except ClientError:
+            pass
+        while rc is None:
+            try:
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    c.post("/lease-heartbeat", {"id": lid})
+                except ClientError as e:
+                    if e.status == 409:            # 租約被收回（逾時或失聯）：排隊器會殺群組，這邊也停
+                        os.killpg(proc.pid, signal.SIGTERM)
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        rc = 130
+    finally:
+        body = {"id": lid}
+        if rc is not None and rc != 130:
+            ru = resource.getrusage(resource.RUSAGE_CHILDREN)        # 指令（含它收掉的子行程）實際用掉的 CPU 秒數
+            body["cpu_s"] = round((ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 2)
+        try:
+            c.post("/lease-release", body)
+        except ClientError:
+            pass
+    return rc
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="jet", description="合併佇列加測試調度器")
     common = argparse.ArgumentParser(add_help=False)
@@ -503,6 +604,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("resume", cmd_resume, "恢復派工；給 --branch 就是恢復那條暫停的分支"); sp.add_argument("--branch")
     sp = add("resolve", cmd_resolve, "把待辦事件標成已處理"); sp.add_argument("id", type=int)
 
+    sp = add("lease", cmd_lease, "資源池租約：request／run／release／list／stats")
+    sp.add_argument("action", choices=["request", "run", "release", "list", "stats"])
+    sp.add_argument("--days", type=float, default=7, help="stats：看最近幾天")
+    sp.add_argument("--id", type=int, help="release 用的租約編號")
+    sp.add_argument("--owner", default=os.environ.get("USER", "cli")); sp.add_argument("--cores", type=int, default=1, help="實體核數")
+    sp.add_argument("--est", type=float, default=600, help="預估秒數"); sp.add_argument("--max", type=float, help="最長秒數（預設預估的兩倍）")
+    sp.add_argument("--prio", default="normal", choices=["urgent", "selftest", "normal", "background"])
+    sp.add_argument("--note"); sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")
+    sp.add_argument("--wait-s", type=float, default=0, help="最多等幾秒（0＝一直等）"); sp.add_argument("--all", action="store_true", help="list：含已結束的")
     add("serve", cmd_serve, "啟動排隊器主行程")
     sp = sub.add_parser("cores", help="印出設定檔裡的核池（pool／background／main／forbidden）"); sp.add_argument("path"); sp.set_defaults(fn=cmd_cores)
     sp = sub.add_parser("check-config", help="檢查設定檔格式"); sp.add_argument("path"); sp.set_defaults(fn=cmd_check_config)
@@ -522,7 +632,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    tail: List[str] = []
+    if argv[:1] == ["lease"] and "--" in argv:          # jet lease run ... -- <指令>：-- 之後原封不動交給指令
+        i = argv.index("--")
+        argv, tail = argv[:i], argv[i + 1:]
     args = build_parser().parse_args(argv)
+    args.command = tail
     try:
         return int(args.fn(args) or 0)
     except ClientError as e:

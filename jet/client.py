@@ -35,7 +35,8 @@ class Client:
         key = self.read_key or self.write_key
         if not key:
             raise ClientError("沒有讀取鑰匙")
-        req = urllib.request.Request(self.base + path, headers={"X-Jet-Read-Key": key})
+        hdr = "X-Jet-Read-Key" if self.read_key else "X-Jet-Write-Key"     # 只有寫入鑰匙時用寫入標頭讀
+        req = urllib.request.Request(self.base + path, headers={hdr: key})
         return self._do(req)[1]
 
     def post(self, path: str, body: Optional[Dict[str, Any]] = None) -> Any:

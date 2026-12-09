@@ -384,7 +384,19 @@ def op_resolve(con, now, actor, args):
     return {"id": eid, "resolved": True}
 
 
+def _lease(fn):
+    from . import leases as _L
+
+    def op(con, now, actor, args):
+        try:
+            return getattr(_L, fn)(con, now, args)
+        except _L.LeaseError as e:
+            raise OpError(str(e), e.code)
+    return op
+
+
 ACTIONS: Dict[str, Callable] = {
+    "lease": _lease("request"), "lease-heartbeat": _lease("heartbeat"), "lease-release": _lease("release"),
     "approve": op_approve, "revoke": op_revoke, "priority": op_priority,
     "set-parent": op_set_parent, "adhoc-run": op_adhoc_run,
     "pause": op_pause, "resume": op_resume, "resolve": op_resolve, "stop": op_stop,
@@ -392,7 +404,7 @@ ACTIONS: Dict[str, Callable] = {
 }
 
 
-STORE_AUDITED = {"approve", "revoke", "priority", "set-parent", "pause", "resume"}   # store 內已寫 audit
+STORE_AUDITED = {"lease-heartbeat", "approve", "revoke", "priority", "set-parent", "pause", "resume"}   # store 內已寫 audit
 
 
 def apply(con, action: str, args: Dict[str, Any], actor: str, now: Optional[float] = None, pre_commit=None):
