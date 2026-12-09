@@ -46,6 +46,9 @@ class Config:
     jobs_results_branch: str = "ci/results"
     jobs_results_prefix: str = "jetjob/"
     jobs_max_artifact_kb: int = 512
+    jobs_url: str = ""                # 看板網址（有給就從看板領測試單，不看 jetjob/* 分支）
+    jobs_token_file: str = ""
+    jobs_poll_s: int = 30
     lease_max_s: int = 7200           # 租約最長秒數上限
     lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
@@ -193,6 +196,9 @@ def parse(d: dict) -> Config:
         jobs_results_branch=str((d.get("jobs") or {}).get("results_branch", "ci/results")),
         jobs_results_prefix=str((d.get("jobs") or {}).get("results_prefix", "jetjob/")),
         jobs_max_artifact_kb=int((d.get("jobs") or {}).get("max_artifact_kb", 512)),
+        jobs_url=str((d.get("jobs") or {}).get("url", "")).rstrip("/"),
+        jobs_token_file=os.path.expanduser(str((d.get("jobs") or {}).get("token_file", ""))),
+        jobs_poll_s=int((d.get("jobs") or {}).get("poll_seconds", 30)),
         lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),

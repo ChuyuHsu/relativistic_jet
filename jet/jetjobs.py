@@ -79,6 +79,20 @@ def parse_spec(text: Optional[str], cfg) -> Dict[str, Any]:
     return out
 
 
+def _board(cfg, method: str, path: str, body=None, timeout: float = 20):
+    import urllib.request
+    tok = ""
+    if cfg.jobs_token_file:
+        with open(cfg.jobs_token_file, encoding="utf-8") as f:
+            tok = f.read().strip()
+    req = urllib.request.Request(cfg.jobs_url + path, method=method,
+                                 data=None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+                                          "User-Agent": "jet"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "null")
+
+
 class JobRunner:
     def __init__(self, sched):
         self.s = sched
@@ -86,6 +100,8 @@ class JobRunner:
         self.ctx: Dict[int, Any] = {}
         self.logs: Dict[int, Any] = {}
         self._recovered = False
+        self._last_poll = 0.0
+        self.board = _board          # 測試可換
 
     @property
     def cfg(self):
@@ -98,7 +114,13 @@ class JobRunner:
         con = self.s.con
         if not self._recovered:
             self._recover()
-        self._scan()
+        if self.cfg.jobs_url:
+            self._flush_reports()
+            if time.time() - self._last_poll >= self.cfg.jobs_poll_s:
+                self._last_poll = time.time()
+                self._scan_board()
+        else:
+            self._scan()
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
             try:
                 if r["status"] == "queued":
@@ -126,6 +148,14 @@ class JobRunner:
             if r["lease_id"]:
                 L._end(self.s.con, r["lease_id"], "released", self.s.clock(), "換版中斷")
             self.s.con.execute("UPDATE jetjobs SET status='interrupted', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
+            if r["board_id"] and r["spec"]:                  # 看板的單不會再出現在排隊清單：自己重排一次
+                spec = json.loads(r["spec"])
+                lease = L.request(self.s.con, self.s.clock(), {"owner": f"job:{r['board_id']}"[:64], "cores": spec["cores"],
+                                                                "est_s": spec["est_s"], "max_s": spec["max_s"],
+                                                                "prio": spec["prio"], "note": spec.get("note", "")})
+                self.s.con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
+                                   "VALUES(?,?,?,'queued',?,?,?,?)", (r["name"], r["sha"], r["target_sha"], self.s.clock(),
+                                                                      r["spec"], lease["id"], r["board_id"]))
 
     def _scan(self):
         con, repo = self.s.con, self.s.repo
@@ -159,6 +189,59 @@ class JobRunner:
                 if r["lease_id"]:
                     L._end(con, r["lease_id"], "cancelled", self.s.clock(), "工作分支已更新或刪除")
                 con.execute("UPDATE jetjobs SET status='superseded', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
+
+    # ---------- 看板測試單 ----------
+    def _scan_board(self):
+        con, repo = self.s.con, self.s.repo
+        try:
+            jobs = (self.board(self.cfg, "GET", "/api/queue/jobs") or {}).get("jobs") or []
+        except Exception as e:
+            log.warning("領測試單失敗：%s", str(e)[:200])
+            return
+        for j in jobs:
+            bid = str(j.get("id") or "")
+            if not bid or con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'", (bid,)).fetchone():
+                continue
+            branch, commit = j.get("branch"), j.get("commit")
+            name = str(branch or commit or bid)[:100]
+            try:
+                spec = parse_spec(json.dumps(j.get("spec") or {}), self.cfg)
+                if commit:
+                    target = repo._out("rev-parse", "--verify", "-q", commit + "^{commit}")
+                else:
+                    if not (isinstance(branch, str) and NAME_RE.match(branch)):
+                        raise SpecError("branch 格式不對")
+                    repo._git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
+                    target = repo._out("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")
+                if not target:
+                    raise SpecError(f"找不到 {branch or commit}")
+            except Exception as e:
+                cur = con.execute("INSERT INTO jetjobs(name,sha,status,queued_at,spec,board_id) VALUES(?,?,'queued',?,?,?)",
+                                  (name, "", self.s.clock(), "{}", bid))
+                self._finish(con.execute("SELECT * FROM jetjobs WHERE id=?", (cur.lastrowid,)).fetchone(),
+                             "invalid", None, f"測試單不對：{e}")
+                continue
+            lease = L.request(con, self.s.clock(), {"owner": f"job:{bid}"[:64], "cores": spec["cores"],
+                                                     "est_s": spec["est_s"], "max_s": spec["max_s"],
+                                                     "prio": spec["prio"], "note": spec["note"]})
+            con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
+                        "VALUES(?,?,?,'queued',?,?,?,?)",
+                        (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+
+    def _report(self, rid: int, body: Dict[str, Any]) -> Optional[dict]:
+        """送一筆回報給看板；送不出去就存著，下一輪再送（只留最新一筆）。"""
+        try:
+            res = self.board(self.cfg, "POST", "/hooks/jobs", body)
+            self.s.con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            return res
+        except Exception as e:
+            log.warning("回報測試單失敗（稍後重送）：%s", str(e)[:200])
+            self.s.con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
+            return None
+
+    def _flush_reports(self):
+        for r in list(self.s.con.execute("SELECT id, report FROM jetjobs WHERE report IS NOT NULL LIMIT 5")):
+            self._report(r["id"], json.loads(r["report"]))
 
     def _maybe_start(self, r):
         con = self.s.con
@@ -196,6 +279,16 @@ class JobRunner:
         con.execute("UPDATE leases SET pgid=?, heartbeat_at=? WHERE id=?", (proc.pid, now, r["lease_id"]))
         con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
                     (now, proc.pid, wd, log_p, lease["cores"], r["id"]))
+        if r["board_id"]:
+            res = self._report(r["id"], {"id": r["board_id"], "status": "running", "ran_sha": r["target_sha"]})
+            if res and res.get("status") == "cancelled":           # 送單的人取消了
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (r["id"],)).fetchone()
+                self._finish(row, "cancelled", None, "送單的人取消")
 
     def _poll(self, r):
         con = self.s.con
@@ -242,6 +335,14 @@ class JobRunner:
                "reason": why, "cores": r["cores"], "queued_at": r["queued_at"], "started_at": started, "finished_at": now,
                "seconds": round(now - started, 1) if started else None, "captured": caps, "tail": tail,
                "artifacts": sorted(files), "cmd": spec.get("cmd"), "log_on_host": log_p}
+        if r["board_id"]:
+            if status not in ("cancelled", "interrupted"):
+                res["artifacts"] = {k[len("artifacts/"):]: _text_or_b64(v) for k, v in files.items()}
+                res.pop("name", None)
+                self._report(rid, {"id": r["board_id"], "status": status, "ran_sha": r["target_sha"], "result": res})
+            con.execute("UPDATE jetjobs SET status=?, exit_code=?, finished_at=?, reason=? WHERE id=?",
+                        (status, rc, now, why, rid))
+            return
         base = f"{self.cfg.jobs_results_prefix}{r['name']}/{r['sha'][:12]}"
         out = {f"{base}/{k}": v for k, v in files.items()}
         body = json.dumps(res, ensure_ascii=False, indent=2).encode("utf-8")
@@ -268,6 +369,14 @@ class JobRunner:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _text_or_b64(data: bytes) -> Dict[str, str]:
+    try:
+        return {"text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        import base64
+        return {"base64": base64.b64encode(data).decode("ascii")}
 
 
 def _scan_log(path: str, tail_n: int, capture: List[str]):

@@ -3,6 +3,7 @@ import { bearerIs } from './auth.js';
 import { loadRoster, cleanRoster, reviewerThreads, reviewerFor, watchdog } from './watchdog.js';
 import { loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
 import { stageOf, sameCommit, STAGES } from './stage.js';
+import { handleJobs } from './jobs.js';
 // 卡片自己只管前段與結局：open 空、claimed 已認領、merged 已合併、dropped 放棄；放行是卡片上的欄位（approved_*）。
 // 中段（待自測、自測綠、排隊、合入、退回…）是排隊器的分支狀態，由排隊器的事件（/hooks/queue）寫進 phase 與 last_result，
 // 排隊器自己定時來拉 /api/queue/desired 取得該管哪些分支與放行；看板不主動連排隊器。
@@ -181,6 +182,10 @@ async function handleInner(req, env, ctx, gated = false) {
     return revGate(req, env, () => handleInner(req, env, ctx, true));
   }
   if (path === '/hooks/queue') return handleHook(req, env, ctx);
+  if (path === '/hooks/jobs' || path === '/api/queue/jobs' || path.startsWith('/api/jobs')) {   // 測試單（JET-JOBS）
+    const r = await handleJobs(req, env, path, url);
+    if (r) return r;
+  }
   const write = req.method !== 'GET';
   // 排隊器拉清單：HOOK_TOKEN 或 READ_TOKEN；其餘寫入要 TOKEN，讀取要 TOKEN 或 READ_TOKEN
   if (path === '/api/queue/desired') {

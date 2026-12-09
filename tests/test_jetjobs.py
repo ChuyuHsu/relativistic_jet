@@ -141,3 +141,71 @@ class JobTest(JobBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeBoard:
+    def __init__(self):
+        self.jobs, self.reports, self.fail = [], [], False
+        self.cancelled = set()
+
+    def __call__(self, cfg, method, path, body=None, timeout=20):
+        if self.fail:
+            raise OSError("連不上")
+        if method == "GET" and path == "/api/queue/jobs":
+            return {"jobs": [j for j in self.jobs if j["id"] not in {r["id"] for r in self.reports}]}
+        if method == "POST" and path == "/hooks/jobs":
+            self.reports.append(body)
+            return {"ok": True, "status": "cancelled"} if body["id"] in self.cancelled else {"ok": True}
+        raise AssertionError(path)
+
+
+class BoardJobTest(JobBase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.jobs_url, self.cfg.jobs_poll_s = "http://board", 0
+        self.b = FakeBoard()
+        self.s.jetjobs.board = self.b
+        sh(self.dev, "checkout", "-q", "-b", "dev/x")
+        self.write("extra.txt", "x")
+        self.commit("開發")
+        sh(self.dev, "push", "-q", "origin", "dev/x")
+        self.dev_sha = sh(self.dev, "rev-parse", "HEAD")
+        sh(self.dev, "checkout", "-q", "main")
+
+    def test_board_job_runs_on_dev_branch_and_reports(self):
+        self.b.jobs.append({"id": "J1", "branch": "dev/x", "spec": {"cmd": "python3 run.py && ls extra.txt", "cores": 1,
+                                                                   "est_s": 10, "artifacts": ["out.json"]}})
+        self.assertEqual(self.run_until_done(), "pass")
+        st = [r["status"] for r in self.b.reports]
+        self.assertEqual(st, ["running", "pass"])
+        fin = self.b.reports[-1]
+        self.assertEqual(fin["ran_sha"], self.dev_sha)
+        self.assertEqual(fin["result"]["captured"], ["RESULT ok cores=1"])
+        self.assertEqual(json.loads(fin["result"]["artifacts"]["out.json"]["text"]), {"v": 1})
+        self.assertTrue(self.remote_has("dev/x"))                   # 開發分支絕不刪
+        self.assertFalse(self.remote_has("ci/results"))              # 看板模式不寫 git
+
+    def test_unknown_branch_invalid(self):
+        self.b.jobs.append({"id": "J2", "branch": "dev/nope", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.assertEqual(self.run_until_done(), "invalid")
+        self.assertEqual(self.b.reports[-1]["status"], "invalid")
+
+    def test_report_retried_when_board_down(self):
+        self.b.jobs.append({"id": "J3", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.step()
+        self.b.fail = True
+        for _ in range(50):
+            self.step()
+            if self.con.execute("SELECT status FROM jetjobs").fetchone()[0] == "pass":
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(self.con.execute("SELECT report FROM jetjobs").fetchone()[0])
+        self.b.fail = False
+        self.step()
+        self.assertEqual(self.b.reports[-1]["status"], "pass")
+        self.assertIsNone(self.con.execute("SELECT report FROM jetjobs").fetchone()[0])
+
+    def test_cancelled_before_start(self):
+        self.b.cancelled.add("J4")
+        self.b.jobs.append({"id": "J4", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 5}})
+        self.assertEqual(self.run_until_done(), "cancelled")

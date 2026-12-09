@@ -1,8 +1,27 @@
-# 測試工作分支（jetjob）
+# 測試單（jet jobs）
 
-讓沒辦法登入跑測試機器的人（例如雲端的開發 agent）自己把一次測試丟給排隊器、自己拿結果。程式 `jet/jetjobs.py`，測試 `tests/test_jetjobs.py`。設定 `"jobs": {"enabled": true}` 才會開。
+讓沒辦法登入跑測試機器的人（例如雲端的開發 agent）自己把一次測試丟給排隊器、自己拿結果。程式 `jet/jetjobs.py`，測試 `tests/test_jetjobs.py`、`board/test/jobs.test.mjs`。
 
-## 怎麼送
+兩種送法，設定擇一：
+
+- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單，照那個分支當下的尖端跑，開跑與跑完各回報一次 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
+- **工作分支**：不設 `url` 時，改輪詢 `jetjob/*` 分支（尖端放 `job.json`），結果寫進 `ci/results` 分支、跑完刪工作分支。說明在本文後半。
+
+## 看板送單
+
+```sh
+curl -X POST $BOARD/api/jobs -H "authorization: Bearer $TOKEN" -d '{
+  "actor": "worker-1", "branch": "dev/my-card", "notify_thread": "<串號，選填>",
+  "cmd": "python3 tools/x.py --flag", "cores": 2, "est_s": 600, "max_s": 1200,
+  "capture": ["RESULT", "FAIL"], "tail": 80, "artifacts": ["tmp/report.json"], "note": "一行說明"}'
+# → {"id":"J…","status":"queued"}
+curl -H "authorization: Bearer $READ_TOKEN" $BOARD/api/jobs/J…        # status：queued→running→pass｜fail｜timeout｜invalid｜infra｜cancelled
+curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{"actor":"worker-1"}'   # 開跑前取消
+```
+
+`result`：`exit_code`、`reason`、`seconds`、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
+
+## 工作分支送法（不設 url 時）
 
 推一條 `jetjob/<名>` 分支到排隊器管的 repo。分支尖端就是要測的程式碼，根目錄放 `job.json`：
 
