@@ -487,11 +487,20 @@ def _lease_wait(c, lid: int, wait_s: float, poll: float = 2.0) -> dict:
 
 def cmd_lease(args):
     c = _client(args, need_write=args.action in ("request", "release", "run"))
+    if args.action == "release" and args.id is None:
+        raise ClientError("release 要給 --id")
     if args.action == "list":
         rows = c.get("/leases" + ("?all=1" if args.all else ""))
+        pct = lambda u: "-" if u is None else f"{int(u * 100)}%" + ("⚠" if u < 0.3 else "")
         return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"], str(r["units"]),
-                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"]))] for r in rows],
-                                        ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒"]))
+                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
+                                         for r in rows],
+                                        ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"]))
+    if args.action == "stats":
+        rows = c.get(f"/leases/stats?days={args.days}")
+        return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}",
+                                          "-" if r["util"] is None else f"{int(r['util'] * 100)}%", str(r["low"])] for r in rows],
+                                        ["owner", "張數", "平均實體核", "平均用量", "用不到三成"]))
     if args.action == "release":
         return _out(args, c.post("/lease-release", {"id": args.id}), f"租約 #{args.id} 已歸還")
     r = c.post("/lease", _lease_body(args))
@@ -519,7 +528,9 @@ def _lease_run(c, lid: int, cores, command) -> int:
     if not cmd:
         c.post("/lease-release", {"id": lid})
         raise ClientError("沒給要跑的指令（jet lease run ... -- <指令>）")
+    import resource
     cs = set(cores)
+    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=lambda: os.sched_setaffinity(0, cs))
     rc = None
     try:
@@ -543,8 +554,12 @@ def _lease_run(c, lid: int, cores, command) -> int:
             pass
         rc = 130
     finally:
+        body = {"id": lid}
+        if rc is not None and rc != 130:
+            ru = resource.getrusage(resource.RUSAGE_CHILDREN)        # 指令（含它收掉的子行程）實際用掉的 CPU 秒數
+            body["cpu_s"] = round((ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 2)
         try:
-            c.post("/lease-release", {"id": lid})
+            c.post("/lease-release", body)
         except ClientError:
             pass
     return rc
@@ -589,8 +604,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("resume", cmd_resume, "恢復派工；給 --branch 就是恢復那條暫停的分支"); sp.add_argument("--branch")
     sp = add("resolve", cmd_resolve, "把待辦事件標成已處理"); sp.add_argument("id", type=int)
 
-    sp = add("lease", cmd_lease, "資源池租約：request／run／release／list")
-    sp.add_argument("action", choices=["request", "run", "release", "list"])
+    sp = add("lease", cmd_lease, "資源池租約：request／run／release／list／stats")
+    sp.add_argument("action", choices=["request", "run", "release", "list", "stats"])
+    sp.add_argument("--days", type=float, default=7, help="stats：看最近幾天")
     sp.add_argument("--id", type=int, help="release 用的租約編號")
     sp.add_argument("--owner", default=os.environ.get("USER", "cli")); sp.add_argument("--cores", type=int, default=1, help="實體核數")
     sp.add_argument("--est", type=float, default=600, help="預估秒數"); sp.add_argument("--max", type=float, help="最長秒數（預設預估的兩倍）")

@@ -108,7 +108,8 @@ CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告�
   status TEXT NOT NULL,              -- waiting|granted|released|expired|lost|cancelled
   cores TEXT, pgid INTEGER,
   requested_at REAL NOT NULL, granted_at REAL, deadline REAL, heartbeat_at REAL,
-  ended_at REAL, end_reason TEXT
+  ended_at REAL, end_reason TEXT,
+  cpu_s REAL, util REAL              -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
 );
 CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
 CREATE TABLE IF NOT EXISTS audit(      -- 所有寫入操作留紀錄
@@ -147,6 +148,10 @@ def migrate(con: sqlite3.Connection) -> None:
     for col, typ in (("approved_sha", "TEXT"), ("retest", "INTEGER")):
         if col not in cols:
             con.execute(f"ALTER TABLE branches ADD COLUMN {col} {typ}")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(leases)")]
+    for col in ("cpu_s", "util"):
+        if col not in cols:
+            con.execute(f"ALTER TABLE leases ADD COLUMN {col} REAL")
     if con.execute("SELECT 1 FROM meta WHERE key='instance_id'").fetchone() is None:
         import secrets
         con.execute("INSERT INTO meta VALUES('instance_id', ?)", (secrets.token_hex(4),))   # 資料庫建立時產生，事件編號用它當前綴

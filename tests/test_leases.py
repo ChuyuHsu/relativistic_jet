@@ -167,6 +167,58 @@ class ReclaimTest(LeaseBase):
         self.assertTrue(set(cores) <= self.s.pool.busy)
 
 
+class UtilTest(LeaseBase):
+    """用量：歸還時記實際 CPU 用量，太低記一筆資訊事件。"""
+
+    def test_client_reported_low_util(self):
+        self.mk()
+        r = self.op("lease", owner="r1", cores=2, est_s=600)["id"]
+        self.s.tick()
+        n = len(self.lease(r)["cores"])                  # 邏輯核數
+        self.now += 100
+        self.op("lease-release", id=r, cpu_s=100 * n * 0.1)
+        self.s.tick()
+        L = self.lease(r)
+        self.assertAlmostEqual(L["util"], 0.1, places=3)
+        ev = self.con.execute("SELECT detail FROM events WHERE kind='lease_low_util'").fetchall()
+        self.assertEqual(len(ev), 1)
+        self.assertIn("r1", ev[0][0])
+        st = leases.stats(self.con, 0)
+        self.assertEqual((st[0]["owner"], st[0]["n"], st[0]["low"]), ("r1", 1, 1))
+
+    def test_sampled_when_not_reported(self):
+        self.mk(lease_heartbeat_s=0)
+        orig = leases.sample_cpu
+        leases.sample_cpu = lambda pg: 150.0
+        self.addCleanup(lambda: setattr(leases, "sample_cpu", orig))
+        r = self.op("lease", owner="r2", cores=1, est_s=600)["id"]
+        self.s.tick()
+        n = len(self.lease(r)["cores"])
+        self.op("lease-heartbeat", id=r, pgid=777)
+        self.now += 100
+        self.s.tick()
+        self.op("lease-release", id=r)
+        self.s.tick()
+        self.assertAlmostEqual(self.lease(r)["util"], round(min(150.0 / (100 * n), 1.0), 3), places=3)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM events WHERE kind='lease_low_util'").fetchone()[0], 0)
+
+    def test_short_lease_not_flagged(self):
+        self.mk()
+        r = self.op("lease", owner="r3", cores=1, est_s=60)["id"]
+        self.s.tick()
+        self.now += 10
+        self.op("lease-release", id=r, cpu_s=0)
+        self.s.tick()
+        self.assertEqual(self.lease(r)["util"], 0.0)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM events WHERE kind='lease_low_util'").fetchone()[0], 0)
+
+    def test_bad_cpu_rejected(self):
+        self.mk()
+        r = self.op("lease", owner="r", cores=1, est_s=60)["id"]
+        with self.assertRaises(ops.OpError):
+            self.op("lease-release", id=r, cpu_s=-1)
+
+
 class InteropTest(LeaseBase):
     """和排隊器自己的工作共用同一個池。"""
 
@@ -265,3 +317,4 @@ class CliRunTest(unittest.TestCase):
             from jet.client import Client
             rows = Client(r.url, write_key=env["write_key"]).get("/leases?all=1")
             self.assertEqual(rows[0]["status"], "released")
+            self.assertIsNotNone(rows[0]["cpu_s"])                     # run 回報了實際 CPU 秒數

@@ -13,6 +13,8 @@ PRIOS = {"urgent": 0, "selftest": 1, "normal": 2, "background": 3}
 PRIO_NAMES = {v: k for k, v in PRIOS.items()}
 HARD_MAX_S = 86400
 ACTIVE = ("waiting", "granted")
+LOW_UTIL = 0.3          # 用量低於三成算多要了核
+LOW_UTIL_MIN_S = 60     # 跑不到這麼久的不評
 
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
@@ -78,6 +80,11 @@ def heartbeat(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
 def release(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     """歸還（已核准）或取消（等待中）。核的實際釋放在下一輪 step。"""
     row = _need(con, args)
+    cpu = args.get("cpu_s")
+    if cpu is not None:
+        if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or cpu < 0:
+            raise LeaseError("cpu_s 必須是非負數字")
+        con.execute("UPDATE leases SET cpu_s=? WHERE id=? AND status='granted'", (float(cpu), row["id"]))
     if row["status"] == "waiting":
         _end(con, row["id"], "cancelled", now, "取消")
     elif row["status"] == "granted":
@@ -107,12 +114,28 @@ def query(con, lid: Optional[int] = None, active_only: bool = True) -> Any:
     return [describe(r) for r in con.execute(sql)]
 
 
+def stats(con, since: float) -> List[Dict[str, Any]]:
+    """每個 owner 的租約用量：幾張、平均要幾顆實體核、平均用量、低用量張數。"""
+    rows = con.execute(
+        "SELECT owner, COUNT(*) n, AVG(units) units, AVG(util) util, "
+        "SUM(CASE WHEN util IS NOT NULL AND util < ? THEN 1 ELSE 0 END) low, "
+        "SUM(COALESCE(ended_at, granted_at) - granted_at) secs "
+        "FROM leases WHERE granted_at IS NOT NULL AND granted_at >= ? GROUP BY owner ORDER BY owner",
+        (LOW_UTIL, since))
+    return [{k: r[k] for k in r.keys()} for r in rows]
+
+
 # ---------- 主迴圈 ----------
 def _eff_prio(row, now, aging_s) -> int:
     p = row["prio"]
     if aging_s and row["status"] == "waiting":
         p -= int((now - row["requested_at"]) // aging_s)
     return max(p, 0)
+
+
+def sample_cpu(pgid: int) -> float:
+    from .cores import group_cpu_seconds
+    return group_cpu_seconds(pgid)
 
 
 def _kill_group(pgid: int, sig) -> None:
@@ -129,6 +152,7 @@ class LeaseBook:
         self.s = sched
         self.held: Dict[int, List[int]] = {}      # 租約 id → 占著的邏輯核
         self.term_sent: Dict[int, float] = {}     # 逾時已送 SIGTERM 的時間
+        self.cpu: Dict[int, float] = {}           # 租約行程群組最近一次量到的累計 CPU 秒數
         self.block_prio: Optional[int] = None     # 排頭租約的有效優先序（核不夠時），比它低的新工作不派
         self._recovered = False
 
@@ -157,7 +181,16 @@ class LeaseBook:
             if r is None or r["status"] != "granted":
                 s.pool.release(self.held.pop(lid))
                 self.term_sent.pop(lid, None)
+                if r is not None:
+                    self._finalize(lid)
                 continue
+            if r["pgid"]:
+                try:
+                    v = sample_cpu(r["pgid"])
+                    if v:
+                        self.cpu[lid] = max(self.cpu.get(lid, 0.0), v)
+                except Exception:
+                    pass
             hb = r["heartbeat_at"] or r["granted_at"]
             if r["deadline"] is not None and now >= r["deadline"]:
                 if r["pgid"]:
@@ -172,9 +205,11 @@ class LeaseBook:
                 _end(con, lid, "expired", now, f"超過最長 {int(r['max_s'])} 秒")
                 s.pool.release(self.held.pop(lid))
                 self.term_sent.pop(lid, None)
+                self._finalize(lid)
             elif cfg.lease_heartbeat_s and now - hb > cfg.lease_heartbeat_s:
                 _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
                 s.pool.release(self.held.pop(lid))
+                self._finalize(lid)
         # 2. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
         self.block_prio = None
         waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
@@ -193,6 +228,25 @@ class LeaseBook:
             con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
                         (",".join(map(str, cores)), now, now + mx, now, r["id"]))
             self.held[r["id"]] = cores
+
+    def _finalize(self, lid: int) -> None:
+        """租約結束：算用量（客戶端回報的 CPU 秒數優先，沒有就用量到的），太低記一筆。"""
+        con = self.s.con
+        sampled = self.cpu.pop(lid, None)
+        r = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+        if r is None or r["util"] is not None or not r["granted_at"] or not r["cores"]:
+            return
+        cpu = r["cpu_s"] if r["cpu_s"] is not None else sampled
+        if cpu is None:
+            return
+        secs = max((r["ended_at"] or self.s.clock()) - r["granted_at"], 1e-6)
+        n = len(r["cores"].split(","))
+        util = round(min(cpu / (secs * n), 1.0), 3)
+        con.execute("UPDATE leases SET cpu_s=?, util=? WHERE id=?", (cpu, util, lid))
+        if util < LOW_UTIL and secs >= LOW_UTIL_MIN_S:
+            from . import store
+            store.add_info_event(con, "lease_low_util", None,
+                                 f"租約 #{lid}（{r['owner']}）要了 {r['units']} 顆實體核，{int(secs)} 秒只用了 {int(util * 100)}%")
 
     def blocks(self, kind: str) -> bool:
         """排隊器自己的新工作要不要讓：有更優先的租約在排頭等核。"""
