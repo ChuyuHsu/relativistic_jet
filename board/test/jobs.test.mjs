@@ -51,3 +51,23 @@ test('取消', async () => {
   assert.equal(r.status, 'cancelled');
   assert.equal((await call(e, 'POST', `/api/jobs/${id}/cancel`, { actor: 'dev-1' })).status, 409);
 });
+
+test('排隊器的 HOOK_TOKEN 能讀單（看跑到一半的單有沒有被取消）', async () => {
+  const e = env();
+  const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();
+  await call(e, 'POST', '/hooks/jobs', { id, status: 'running' }, 'h');
+  assert.equal((await call(e, 'POST', `/api/jobs/${id}/cancel`, { actor: 'dev-1' })).status, 200);   // 開跑後取消
+  const r = await call(e, 'GET', `/api/jobs/${id}`, undefined, 'h');
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).status, 'cancelled');
+  assert.equal((await call(e, 'GET', '/api/jobs?status=running', undefined, 'h')).status, 200);
+  assert.equal((await call(e, 'GET', `/api/jobs/${id}`, undefined, 'bad')).status, 401);
+});
+
+test('HOOK_TOKEN 只給讀：送單、取消照舊被拒', async () => {
+  const e = env();
+  assert.equal((await call(e, 'POST', '/api/jobs', spec, 'h')).status, 401);
+  const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();
+  assert.equal((await call(e, 'POST', `/api/jobs/${id}/cancel`, { actor: 'x' }, 'h')).status, 401);
+  assert.equal((await call(e, 'GET', `/api/jobs/${id}`, undefined, 'rd')).status, 200);    // 一般讀權杖照常
+});

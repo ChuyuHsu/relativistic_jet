@@ -1,46 +1,106 @@
 """測試單（排隊器自己開的工作）的結束情況：開跑前取消不發核、開跑後取消與逾時走收回那套、排隊器換版後接回。"""
+import json
 import os
 import signal
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from jet import config, cores as jcores, leases
 from jet.scheduler import Scheduler
 from tests.fakes import FakeExecutor
-from tests.test_jetjobs import FakeBoard, JobBase
+from tests.test_jetjobs import JobBase
 from tests.test_lease_endings import _pool4
 
 
-class Board(FakeBoard):
-    """多認得 GET /api/jobs/<單號>（看單子現在的狀態）。"""
+HOOK, READ, WRITE = "hook-secret", "read-secret", "write-secret"
 
-    def __call__(self, cfg, method, path, body=None, timeout=20):
-        if method == "GET" and path.startswith("/api/jobs/"):
-            bid = path.rsplit("/", 1)[1]
-            return {"id": bid, "status": "cancelled" if bid in self.cancelled else "running"}
-        return super().__call__(cfg, method, path, body, timeout)
+
+class Board:
+    """本機假看板：照正式看板的權杖規則（HOOK_TOKEN 能領單、回報、讀單；不能送單、取消），用真的 HTTP 打。"""
+
+    def __init__(self):
+        self.jobs, self.reports, self.cancelled = [], [], set()
+        self.denied = []
+        board = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _tok(self):
+                return (self.headers.get("Authorization") or "").replace("Bearer ", "", 1)
+
+            def _deny(self):
+                board.denied.append((self.command, self.path))
+                self._send(401, {"error": "unauthorized"})
+
+            def do_GET(self):
+                t = self._tok()
+                if self.path == "/api/queue/jobs":
+                    if t not in (HOOK, READ, WRITE):
+                        return self._deny()
+                    done = {r["id"] for r in board.reports}
+                    return self._send(200, {"jobs": [j for j in board.jobs if j["id"] not in done]})
+                if self.path.startswith("/api/jobs/"):
+                    if t not in (WRITE, READ, HOOK):
+                        return self._deny()
+                    bid = self.path.rsplit("/", 1)[1]
+                    return self._send(200, {"id": bid, "status": "cancelled" if bid in board.cancelled else "running"})
+                self._send(404, {})
+
+            def do_POST(self):
+                t = self._tok()
+                body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+                if self.path == "/hooks/jobs":
+                    if t != HOOK:
+                        return self._deny()
+                    board.reports.append(body)
+                    return self._send(200, {"ok": True, "status": "cancelled"} if body["id"] in board.cancelled else {"ok": True})
+                if self.path.startswith("/api/jobs"):
+                    if t != WRITE:
+                        return self._deny()
+                self._send(404, {})
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
 
 
 class JobEndings(JobBase):
     def setUp(self):
         super().setUp()
         pool, _ = _pool4()
+        self.b = Board()
+        self.addCleanup(self.b.close)
+        tokf = os.path.join(self.tmp, "hook_token")
+        with open(tokf, "w") as f:
+            f.write(HOOK + "\n")
         d = {"git": {"remote": self.remote}, "paths": {"state_dir": self.cfg.state_dir, "work_dir": self.cfg.work_dir},
              "cores": {"pool": pool, "selftest_cores": 1, "batch_cores": 1},
              "commands": {"test": ["t"]}, "limits": {"batch_max": 2, "lease_grace_s": 1},
              "workflow": {"mode": "direct_merge", "loop": {"enabled": False}},
-             "jobs": {"enabled": True, "url": "http://board", "poll_seconds": 0}}
+             "jobs": {"enabled": True, "url": self.b.url, "token_file": tokf, "poll_seconds": 0}}
         self.cfg = config.parse(d)
-        self.s = self._sched()
-        self.b = Board()
-        self.s.jetjobs.board = self.b
+        self.s = self._sched()                                  # 用真的 HTTP 打假看板（jetjobs._board）
         self.push_job("dev/x", {"cmd": "true", "cores": 1, "est_s": 5})     # 一條開發分支給測試單用
 
     def _sched(self):
         s = Scheduler(self.cfg, self.con, self.repo, FakeExecutor(self.repo), clock=time.time,
                       foreign_busy=lambda cores, pgids: set())
-        if hasattr(self, "b"):
-            s.jetjobs.board = self.b
         return s
 
     def job(self):
@@ -88,6 +148,7 @@ class JobEndings(JobBase):
             time.sleep(0.1)
         self.assertEqual(self.job()["status"], "cancelled")
         self.assertFalse(jcores.group_members(pg))
+        self.assertEqual(self.b.denied, [])                        # 排隊器沒有任何一個請求被看板拒絕
         self.step()
         self.assertFalse(self.s.pool.busy)
         self.assertNotIn(self.lease_of(j)["status"], ("waiting", "granted"))

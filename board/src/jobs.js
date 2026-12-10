@@ -71,7 +71,8 @@ export async function handleJobs(req, env, path, url) {
   }
   if (!path.startsWith('/api/jobs')) return null;
   const write = req.method !== 'GET';
-  if (!(write ? bearerIs(req, env.TOKEN) : bearerIs(req, env.TOKEN, env.READ_TOKEN))) return json({ error: 'unauthorized' }, 401);
+  // 讀（GET）也收 HOOK_TOKEN：排隊器手上只有這把，要讀跑到一半的單有沒有被取消；HOOK_TOKEN 照舊不能寫
+  if (!(write ? bearerIs(req, env.TOKEN) : bearerIs(req, env.TOKEN, env.READ_TOKEN, env.HOOK_TOKEN))) return json({ error: 'unauthorized' }, 401);
   if (path === '/api/jobs' && req.method === 'GET') {
     const st = url.searchParams.get('status'), lim = Math.min(Number(url.searchParams.get('limit')) || 50, 200);
     const sts = st ? st.split(',').filter(Boolean) : null;
