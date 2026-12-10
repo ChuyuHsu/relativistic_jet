@@ -50,7 +50,7 @@ class Config:
     jobs_token_file: str = ""
     jobs_poll_s: int = 30
     lease_max_s: int = 7200           # 租約最長秒數上限
-    lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
+    lease_heartbeat_s: int = 60       # 這麼久沒心跳就收回（只抓客戶端活著但卡死）；0＝不看心跳；不得小於客戶端心跳間隔的三倍
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
     lease_aging_s: int = 900          # 等超過這麼久升一級優先序；0＝不升
     require_approval: bool = True
@@ -138,6 +138,17 @@ def leftover_extra(cfg) -> tuple:
     return tuple(v for k, v in cfg.job_env if k == "TMPDIR" and v)
 
 
+CLIENT_HEARTBEAT_S = 15     # jet lease run 客戶端心跳間隔；排隊器的失聯門檻不得小於它的三倍
+
+
+def _hb_s(v) -> int:
+    v = int(v)
+    if v < 0 or 0 < v < 3 * CLIENT_HEARTBEAT_S:
+        raise ConfigError(f"limits.lease_heartbeat_s 必須是 0（不看心跳）或 ≥ {3 * CLIENT_HEARTBEAT_S}"
+                          f"（客戶端每 {CLIENT_HEARTBEAT_S} 秒心跳一次，至少要容許漏三次）")
+    return v
+
+
 def parse(d: dict) -> Config:
     if not isinstance(d, dict):
         raise ConfigError("設定檔最外層必須是物件")
@@ -199,7 +210,7 @@ def parse(d: dict) -> Config:
         jobs_url=str((d.get("jobs") or {}).get("url", "")).rstrip("/"),
         jobs_token_file=os.path.expanduser(str((d.get("jobs") or {}).get("token_file", ""))),
         jobs_poll_s=int((d.get("jobs") or {}).get("poll_seconds", 30)),
-        lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
+        lease_heartbeat_s=_hb_s(lim.get("lease_heartbeat_s", 60)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),
         require_approval=pol.get("require_approval", True),

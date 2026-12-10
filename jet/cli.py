@@ -473,9 +473,35 @@ def _lease_body(args) -> dict:
     return b
 
 
+class _Terminated(KeyboardInterrupt):
+    """客戶端收到 SIGTERM：跟 Ctrl+C 一樣收尾（停掉自己那群行程、等它們結束、歸還）。"""
+
+
+def _on_term(signum, frame):
+    raise _Terminated()
+
+
+def _hb(c, body) -> None:
+    try:
+        c.post("/lease-heartbeat", body)
+    except ClientError as e:
+        if e.status == 409:
+            raise
+    except Exception:
+        pass
+
+
 def _lease_wait(c, lid: int, wait_s: float, poll: float = 2.0) -> dict:
+    """等核；等的時候也心跳（報自己的行程號），客戶端不在了排隊器會把它從隊伍拿掉。"""
     t0 = time.time()
+    last_hb = 0.0
     while True:
+        if time.time() - last_hb >= config.CLIENT_HEARTBEAT_S:
+            last_hb = time.time()
+            try:
+                _hb(c, {"id": lid, "client_pid": os.getpid()})
+            except ClientError:
+                pass                                   # 已結束：下面讀狀態就知道
         r = c.get(f"/leases/{lid}")
         if r["status"] != "waiting":
             return r
@@ -492,10 +518,14 @@ def cmd_lease(args):
     if args.action == "list":
         rows = c.get("/leases" + ("?all=1" if args.all else ""))
         pct = lambda u: "-" if u is None else f"{int(u * 100)}%" + ("⚠" if u < 0.3 else "")
-        return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"], str(r["units"]),
-                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
-                                         for r in rows],
-                                        ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"]))
+        stuck = [r for r in rows if r.get("reap") == "stuck"]
+        text = _table([[str(r["id"]), r["owner"], r["status"] + ("（核待查）" if r.get("reap") == "stuck" else
+                                                                 "（收回中）" if r.get("reap") in ("pending", "term") else ""),
+                        r["prio"], str(r["units"]), ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
+                       for r in rows], ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"])
+        for r in stuck:
+            text += f"\n待查的核 {','.join(map(str, r['cores']))}（租約 #{r['id']} {r['owner']}）：{r.get('reap_reason') or ''}"
+        return _out(args, rows, text)
     if args.action == "stats":
         rows = c.get(f"/leases/stats?days={args.days}")
         return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}",
@@ -503,25 +533,65 @@ def cmd_lease(args):
                                         ["owner", "張數", "平均實體核", "平均用量", "用不到三成"]))
     if args.action == "release":
         return _out(args, c.post("/lease-release", {"id": args.id}), f"租約 #{args.id} 已歸還")
-    r = c.post("/lease", _lease_body(args))
-    lid = r["id"]
-    if args.action == "request" and not args.wait:
-        return _out(args, r, f"租約 #{lid} 排隊中")
+    import signal
+    old = signal.signal(signal.SIGTERM, _on_term)
     try:
-        r = _lease_wait(c, lid, args.wait_s)
-    except KeyboardInterrupt:
-        c.post("/lease-release", {"id": lid})
-        raise
-    if r["status"] != "granted":
-        raise ClientError(f"租約 #{lid} 沒拿到核：{r['status']}（{r.get('end_reason') or ''}）")
-    cores = ",".join(map(str, r["cores"]))
-    if args.action == "request":
-        return _out(args, r, f"#{lid} {cores}")
-    return _lease_run(c, lid, r["cores"], args.command)
+        r = c.post("/lease", _lease_body(args))
+        lid = r["id"]
+        if args.action == "request" and not args.wait:
+            return _out(args, r, f"租約 #{lid} 排隊中")
+        try:
+            r = _lease_wait(c, lid, args.wait_s)
+        except KeyboardInterrupt as e:
+            c.post("/lease-release", {"id": lid})
+            if isinstance(e, _Terminated):
+                return 143
+            raise
+        if r["status"] != "granted":
+            raise ClientError(f"租約 #{lid} 沒拿到核：{r['status']}（{r.get('end_reason') or ''}）")
+        cores = ",".join(map(str, r["cores"]))
+        if args.action == "request":
+            return _out(args, r, f"#{lid} {cores}")
+        return _lease_run(c, lid, r["cores"], args.command, r.get("mark"))
+    finally:
+        signal.signal(signal.SIGTERM, old)
 
 
-def _lease_run(c, lid: int, cores, command) -> int:
-    """拿到核後跑指令：自成行程群組、釘在租到的核上、定時心跳、結束歸還。"""
+STOP_GRACE_S = 20      # 客戶端停自己那群行程：先 TERM，這麼久還在就 KILL
+
+
+def _leftovers(proc, pgid: int, mark: Optional[str]) -> List[int]:
+    """這張租約名下還活著的行程：群組（含同工作階段）＋帶租約記號、跑出群組的。"""
+    from . import cores as _cores, leases as _L
+    proc.poll()                                         # 收掉自己的子行程殭屍
+    pids = {p.pid for p in _cores.group_members(pgid)}
+    if mark:
+        pids.update(_L.marker_pids().get(mark, []))
+    pids.discard(os.getpid())
+    return sorted(pids)
+
+
+def _stop_all(proc, pgid: int, mark: Optional[str], grace: float = STOP_GRACE_S) -> None:
+    """停掉租約名下所有行程，等到真的都沒了才回（KILL 後最多再等 5 秒）。"""
+    import signal
+    from . import leases as _L
+    left = _leftovers(proc, pgid, mark)
+    if not left:
+        return
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5.0)):
+        _L._kill_group(pgid, sig)
+        for pid in _leftovers(proc, pgid, mark):
+            _L._kill_pid(pid, sig)
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            if not _leftovers(proc, pgid, mark):
+                return
+            time.sleep(0.1)
+
+
+def _lease_run(c, lid: int, cores, command, mark: Optional[str] = None) -> int:
+    """拿到核後跑指令：自成行程群組、釘在租到的核上、帶租約記號、定時心跳；
+    指令結束（正常、失敗、Ctrl+C、SIGTERM、租約被收回）都先停掉名下剩下的行程、確定都沒了才歸還。"""
     import signal
     import subprocess
     cmd = list(command)
@@ -530,38 +600,42 @@ def _lease_run(c, lid: int, cores, command) -> int:
         raise ClientError("沒給要跑的指令（jet lease run ... -- <指令>）")
     import resource
     cs = set(cores)
+    env = dict(os.environ)
+    if mark:
+        env["JET_LEASE_ID"] = mark
     ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=lambda: os.sched_setaffinity(0, cs))
+    proc = subprocess.Popen(cmd, start_new_session=True, env=env, preexec_fn=lambda: os.sched_setaffinity(0, cs))
     rc = None
     try:
         try:
-            c.post("/lease-heartbeat", {"id": lid, "pgid": proc.pid})
+            _hb(c, {"id": lid, "pgid": proc.pid, "client_pid": os.getpid()})
         except ClientError:
             pass
         while rc is None:
             try:
-                rc = proc.wait(timeout=30)
+                rc = proc.wait(timeout=config.CLIENT_HEARTBEAT_S)
             except subprocess.TimeoutExpired:
                 try:
-                    c.post("/lease-heartbeat", {"id": lid})
-                except ClientError as e:
-                    if e.status == 409:            # 租約被收回（逾時或失聯）：排隊器會殺群組，這邊也停
-                        os.killpg(proc.pid, signal.SIGTERM)
-    except KeyboardInterrupt:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        rc = 130
+                    _hb(c, {"id": lid})
+                except ClientError:                    # 租約已結束或收回中：停掉自己的指令就退出，不重試
+                    print(f"租約 #{lid} 已被收回，停掉指令", file=sys.stderr)
+                    rc = 137
+    except KeyboardInterrupt as e:
+        rc = 143 if isinstance(e, _Terminated) else 130
     finally:
-        body = {"id": lid}
-        if rc is not None and rc != 130:
-            ru = resource.getrusage(resource.RUSAGE_CHILDREN)        # 指令（含它收掉的子行程）實際用掉的 CPU 秒數
-            body["cpu_s"] = round((ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 2)
+        old = signal.signal(signal.SIGTERM, signal.SIG_IGN)   # 收尾中不再被打斷
         try:
-            c.post("/lease-release", body)
-        except ClientError:
-            pass
+            _stop_all(proc, proc.pid, mark)
+            body = {"id": lid}
+            if rc is not None and rc not in (130, 137, 143):
+                ru = resource.getrusage(resource.RUSAGE_CHILDREN)        # 指令（含它收掉的子行程）實際用掉的 CPU 秒數
+                body["cpu_s"] = round((ru.ru_utime + ru.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 2)
+            try:
+                c.post("/lease-release", body)
+            except ClientError:
+                pass
+        finally:
+            signal.signal(signal.SIGTERM, old)
     return rc
 
 

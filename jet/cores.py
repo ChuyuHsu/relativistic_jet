@@ -222,6 +222,7 @@ class ProcInfo:
     sid: int
     flags: int
     cpu: int            # 最後跑在哪一顆核（/proc stat 第 39 欄）
+    start: int = 0      # 開機後第幾個 tick 啟動（/proc stat 第 22 欄）；和 pid 一起認行程
 
 
 def _parse_stat(pid: int, text: str) -> Optional[ProcInfo]:
@@ -229,7 +230,7 @@ def _parse_stat(pid: int, text: str) -> Optional[ProcInfo]:
     try:
         rest = text[text.rindex(")") + 2:].split()
         return ProcInfo(pid=pid, state=rest[0], ppid=int(rest[1]), pgrp=int(rest[2]),
-                        sid=int(rest[3]), flags=int(rest[6]), cpu=int(rest[36]))
+                        sid=int(rest[3]), flags=int(rest[6]), cpu=int(rest[36]), start=int(rest[19]))
     except (ValueError, IndexError):
         return None
 

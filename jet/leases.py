@@ -2,8 +2,12 @@
 
 - 寫入（ops 呼叫，HTTP 執行緒經寫入佇列進主行程）：request／heartbeat／release 只改資料庫。
 - 主迴圈每輪呼叫 step(sched)：收回逾時與失聯的租約、照（優先序, 送出時間）配核。
+- 收回（逾時、沒心跳、客戶端行程不在、群組都結束、重開機）一律走 _begin_reap → _reap_step：
+  驗身（行程號沒被重用）→ SIGTERM → lease_grace_s 後 SIGKILL → 群組真的沒了才放核；
+  兩倍寬限還殺不掉就把核標成待查（不出租），等群組消失才放。每次收回記一行 lease_reap。
 - 排頭保留：排最前面但核不夠的租約，擋住比它低優先的新工作（blocks()），不中途殺人搶核。
 """
+import logging
 import os
 import signal
 import time
@@ -19,6 +23,10 @@ LOW_UTIL_MIN_S = 60     # 跑不到這麼久的不評
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
              "nightly": 3, "baseline": 3, "loopprobe": 3}
+
+
+log = logging.getLogger("jet.leases")
+REAPING = ("pending", "term", "stuck")
 
 
 class LeaseError(Exception):
@@ -52,7 +60,7 @@ def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     note = str(args.get("note") or "")[:200]
     cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at) "
                       "VALUES(?,?,?,?,?,?,'waiting',?)", (owner, units, est, mx, PRIOS[prio], note, now))
-    return {"id": cur.lastrowid, "status": "waiting"}
+    return {"id": cur.lastrowid, "status": "waiting", "mark": mark_of(con, cur.lastrowid)}
 
 
 def _need(con, args):
@@ -70,11 +78,20 @@ def heartbeat(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     row = _need(con, args)
     if row["status"] not in ACTIVE:
         raise LeaseError(f"租約已結束（{row['status']}）", 409)
-    pgid = args.get("pgid")
-    if pgid is not None and (isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 1):
-        raise LeaseError("pgid 不對")
-    con.execute("UPDATE leases SET heartbeat_at=?, pgid=COALESCE(?, pgid) WHERE id=?", (now, pgid, row["id"]))
-    return describe(con.execute("SELECT * FROM leases WHERE id=?", (row["id"],)).fetchone(), now)
+    if row["reap"] in REAPING:
+        raise LeaseError(f"租約收回中（{row['reap_reason']}）", 409)
+    pgid, cpid = args.get("pgid"), args.get("client_pid")
+    for k, v in (("pgid", pgid), ("client_pid", cpid)):
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v <= 1):
+            raise LeaseError(f"{k} 不對")
+    con.execute("UPDATE leases SET heartbeat_at=? WHERE id=?", (now, row["id"]))
+    if pgid is not None and (pgid != row["pgid"] or row["pgid_tag"] is None):
+        con.execute("UPDATE leases SET pgid=?, pgid_tag=? WHERE id=?", (pgid, proc_tag(pgid), row["id"]))
+    if cpid is not None and (cpid != row["client_pid"] or row["client_tag"] is None):
+        con.execute("UPDATE leases SET client_pid=?, client_tag=? WHERE id=?", (cpid, proc_tag(cpid), row["id"]))
+    d = describe(con.execute("SELECT * FROM leases WHERE id=?", (row["id"],)).fetchone(), now)
+    d["mark"] = mark_of(con, row["id"])
+    return d
 
 
 def release(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -87,6 +104,8 @@ def release(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
         con.execute("UPDATE leases SET cpu_s=? WHERE id=? AND status='granted'", (float(cpu), row["id"]))
     if row["status"] == "waiting":
         _end(con, row["id"], "cancelled", now, "取消")
+    elif row["status"] == "granted" and row["reap"] in REAPING:     # 收回中才來歸還：照收回的狀態記
+        _end(con, row["id"], row["reap_status"] or "lost", now, row["reap_reason"] or "收回")
     elif row["status"] == "granted":
         _end(con, row["id"], "released", now, "歸還")
     return {"id": row["id"], "status": con.execute("SELECT status FROM leases WHERE id=?", (row["id"],)).fetchone()[0]}
@@ -109,8 +128,11 @@ def query(con, lid: Optional[int] = None, active_only: bool = True) -> Any:
         row = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
         if row is None:
             raise LeaseError("沒有這個租約", 404)
-        return describe(row)
-    sql = "SELECT * FROM leases" + (" WHERE status IN ('waiting','granted')" if active_only else "") + " ORDER BY id DESC LIMIT 200"
+        d = describe(row)
+        d["mark"] = mark_of(con, lid)
+        return d
+    sql = "SELECT * FROM leases" + (" WHERE status IN ('waiting','granted') OR reap IN ('pending','term','stuck')"
+                                    if active_only else "") + " ORDER BY id DESC LIMIT 200"
     return [describe(r) for r in con.execute(sql)]
 
 
@@ -139,80 +161,393 @@ def sample_cpu(pgid: int) -> float:
 
 
 def _kill_group(pgid: int, sig) -> None:
+    """送訊號給整個群組，連同自己 setpgid 脫離群組、但還在同一個工作階段的子行程。"""
     try:
         os.killpg(pgid, sig)
+    except OSError:
+        pass
+    try:
+        from .cores import group_members
+        for p in group_members(pgid):
+            if p.pgrp != pgid and p.pid > 1:
+                try:
+                    os.kill(p.pid, sig)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def boot_id() -> str:
+    """這次開機的編號；重開機後不同，用來認出「上一次開機的行程號」。"""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return "-"
+
+
+def proc_tag(pid: int) -> Optional[str]:
+    """行程的身分「開機編號:啟動時間（開機後的 tick）」；行程不在或讀不到回 None。"""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        rest = text[text.rindex(")") + 2:].split()
+        if rest[0] in ("Z", "X"):
+            return None
+        return f"{boot_id()}:{rest[19]}"
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _group_alive(pgid: int, procs=None) -> bool:
+    """群組（含同一工作階段）裡還有活行程；殭屍不算。"""
+    from .cores import group_members
+    return bool(group_members(pgid, procs))
+
+
+def ident(pid: int, tag: Optional[str]) -> str:
+    """比對登記時的身分：same＝同一個行程還在；gone＝領頭已經不在（行程號在群組還有人時不會被重用，所以殺群組安全）；
+    reused＝行程號已經是別的行程；other_boot＝登記在上一次開機；unknown＝登記時沒讀到身分。"""
+    if not tag:
+        return "unknown"
+    if tag.split(":", 1)[0] != boot_id():
+        return "other_boot"
+    now = proc_tag(pid)
+    if now is None:
+        return "gone"
+    return "same" if now == tag else "reused"
+
+
+def protected(pgid: Optional[int]) -> bool:
+    """絕不殺：沒登記、pgid ≤ 1、排隊器自己的群組或工作階段。"""
+    if not pgid or pgid <= 1:
+        return True
+    try:
+        return pgid in (os.getpgrp(), os.getpid(), os.getsid(0))
+    except OSError:
+        return True
+
+
+def client_gone(row) -> bool:
+    """登記過客戶端行程、而且確定它已經不在（結束、被殺、重開機、行程號被別人用）。沒登記的不算。"""
+    if not row["client_pid"] or not row["client_tag"]:
+        return False
+    return ident(row["client_pid"], row["client_tag"]) in ("gone", "reused", "other_boot")
+
+
+def begin_reap(con, lid: int, status: str, reason: str) -> None:
+    """標成要收回；下一輪 step 停行程、群組沒了才放核，收完記成 status。已在收回中的不動。"""
+    con.execute("UPDATE leases SET reap='pending', reap_status=?, reap_reason=? WHERE id=? AND reap IS NULL",
+                (status, reason, lid))
+
+
+def boot_time() -> float:
+    """這次開機的時間（牆上時鐘，/proc/stat 的 btime）；讀不到回 0。"""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+MARK = "JET_LEASE_ID"
+
+
+def instance(con) -> str:
+    r = con.execute("SELECT value FROM meta WHERE key='instance_id'").fetchone()
+    return r[0] if r else "-"
+
+
+def mark_of(con, lid: int) -> str:
+    """租約記號的值「資料庫編號:租約號」：不同排隊器（例如測試用的）不會撞號。"""
+    return f"{instance(con)}:{lid}"
+
+
+_MARK_CACHE: Dict[Any, Optional[str]] = {}     # (pid, 啟動時間) → 記號（沒有就 None）：環境變數只在 exec 時定，讀一次就好
+
+
+def marker_pids(procs=None) -> Dict[str, List[int]]:
+    """掃同一個使用者的行程，找環境變數帶租約記號（JET_LEASE_ID=<資料庫編號:租約號>）的：記號 → 活行程。
+    客戶端開指令時放這個記號，指令自己 setsid、放背景、跑出群組的子行程也找得到。殭屍、排隊器自己那一群不算。"""
+    from .cores import scan_procs
+    procs = scan_procs() if procs is None else procs
+    out: Dict[str, List[int]] = {}
+    uid, me = os.getuid(), os.getpid()
+    mine = {os.getpgrp(), os.getsid(0)}
+    key = (MARK + "=").encode()
+    live = set()
+    for p in procs:
+        if p.pid == me or p.state in ("Z", "X") or p.pgrp in mine or p.sid in mine:
+            continue
+        k = (p.pid, p.start)
+        live.add(k)
+        if k not in _MARK_CACHE:
+            val = None
+            try:
+                if os.stat(f"/proc/{p.pid}").st_uid == uid:
+                    with open(f"/proc/{p.pid}/environ", "rb") as f:
+                        env = f.read()
+                    i = env.find(key)
+                    if i >= 0 and (i == 0 or env[i - 1] == 0):
+                        v = env[i + len(key):].split(b"\0", 1)[0].decode("ascii", "replace")
+                        val = v if ":" in v else None
+            except OSError:
+                pass
+            _MARK_CACHE[k] = val
+        if _MARK_CACHE[k]:
+            out.setdefault(_MARK_CACHE[k], []).append(p.pid)
+    for k in [k for k in _MARK_CACHE if k not in live]:
+        del _MARK_CACHE[k]
+    return out
+
+
+def _kill_pid(pid: int, sig) -> None:
+    try:
+        os.kill(pid, sig)
     except OSError:
         pass
 
 
 class LeaseBook:
-    """主行程裡的租約狀態：哪些租約占著哪些核（記憶體），配合資料庫。"""
+    """主行程裡的租約狀態：哪些租約占著哪些核（記憶體），配合資料庫。
+
+    年齡與心跳一律用單調時鐘算（系統時間被調不會誤收）；資料庫裡的牆上時間只在第一次看到時換算一次。"""
 
     def __init__(self, sched):
         self.s = sched
-        self.held: Dict[int, List[int]] = {}      # 租約 id → 占著的邏輯核
-        self.term_sent: Dict[int, float] = {}     # 逾時已送 SIGTERM 的時間
+        self.held: Dict[int, List[int]] = {}      # 租約 id → 占著的邏輯核（含收回中、待查的）
         self.cpu: Dict[int, float] = {}           # 租約行程群組最近一次量到的累計 CPU 秒數
         self.block_prio: Optional[int] = None     # 排頭租約的有效優先序（核不夠時），比它低的新工作不派
+        self.seen: Dict[int, Any] = {}            # 租約 id →（看到的 heartbeat_at, 換算成單調時鐘的心跳時間）
+        self.granted_m: Dict[int, float] = {}     # 租約 id → 核准時間（單調時鐘）
+        self.reap_m: Dict[int, float] = {}        # 租約 id → 開始停行程的時間（單調時鐘）
+        self.empty: Dict[int, int] = {}           # 租約 id → 連續幾輪名下沒有活行程
+        self.ever: set = set()                    # 看過名下有活行程的租約
+        self._snap: List[Any] = []                # 這一輪的行程表（scan_procs）
+        real = getattr(sched, "clock", None) is time.time
+        self.mono = time.monotonic if real else sched.clock
+        self.boot = boot_time if real else (lambda: 0.0)   # 假時鐘（測試）時不比開機時間；測試可換
         self._recovered = False
+        self.inst = instance(sched.con)
+        os.environ.pop(MARK, None)                # 排隊器自己（和它開的測試）不帶租約記號，免得被當成某張租約的行程
+        if not sched.cfg.lease_heartbeat_s:
+            log.warning("limits.lease_heartbeat_s=0：客戶端活著但卡死的租約永遠不會收回（客戶端不在、群組結束照樣會收）")
+
+    # ---------- 時間 ----------
+    def _m(self, wall: Optional[float]) -> float:
+        """牆上時間換成單調時鐘（以現在為準，只在第一次看到時換一次）。"""
+        if wall is None:
+            return self.mono()
+        return self.mono() - max(self.s.clock() - wall, 0.0)
+
+    def _hb_age(self, r) -> Optional[float]:
+        hb = r["heartbeat_at"]
+        if hb is None:
+            return None
+        old = self.seen.get(r["id"])
+        if old is None or old[0] != hb:
+            old = (hb, self._m(hb))
+            self.seen[r["id"]] = old
+        return self.mono() - old[1]
+
+    def _free(self, lid: int) -> None:
+        cores = self.held.pop(lid, None)
+        if cores:
+            self.s.pool.release(cores)
+        for d in (self.seen, self.granted_m, self.reap_m, self.empty):
+            d.pop(lid, None)
+        self.ever.discard(lid)
+
+    def release_now(self, lid: int) -> None:
+        """客戶端（排隊器自己的測試單）確認行程都結束、已歸還：當輪放核，不等下一輪。"""
+        r = self.s.con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+        if r is None or lid not in self.held or r["status"] in ACTIVE or r["reap"] in REAPING:
+            return
+        from .cores import scan_procs
+        self._snap = scan_procs()
+        if self._procs(r, marker_pids(self._snap))[2]:                   # 名下還有活行程：交給下一輪照收回停掉
+            return
+        self._free(lid)
+        self._finalize(lid)
 
     def _recover(self):
-        """換版重啟：已核准的租約把核重新記成占用。"""
+        """換版重啟：已核准與收回中的租約把核重新記成占用；之後第一輪就照常檢查客戶端、群組、重開機。"""
         self._recovered = True
-        for r in self.s.con.execute("SELECT * FROM leases WHERE status='granted'"):
+        for r in self.s.con.execute("SELECT * FROM leases WHERE status='granted' OR reap IN ('pending','term','stuck')"):
             cores = [int(x) for x in (r["cores"] or "").split(",") if x]
             if cores and self.s.pool.reserve(cores):
                 self.held[r["id"]] = cores
-            else:
+                if r["reap_at"] is not None:
+                    self.reap_m[r["id"]] = self._m(r["reap_at"])
+            elif r["status"] == "granted":
                 _end(self.s.con, r["id"], "lost", self.s.clock(), "換版後核已被占用，收回")
+
+    # ---------- 名下的行程 ----------
+    def _procs(self, r, marks, procs=None):
+        """(群組能不能動, 身分, 名下有沒有活行程)；活不活為 None＝身分無法確認（登記時沒讀到），照舊只看時間。"""
+        pg = r["pgid"]
+        idn = ident(pg, r["pgid_tag"]) if pg else None
+        pg_ok = bool(pg) and not protected(pg) and idn in ("same", "gone", "unknown")
+        m = marks.get(f"{self.inst}:{r['id']}", [])
+        if pg_ok and idn == "unknown":
+            return pg_ok, idn, (True if m else None)
+        return pg_ok, idn, bool(m) or (pg_ok and _group_alive(pg, procs if procs is not None else self._snap))
+
+    def _signal(self, r, pg_ok, marks, sig) -> None:
+        if pg_ok:
+            _kill_group(r["pgid"], sig)
+        for pid in marks.get(f"{self.inst}:{r['id']}", []):
+            if not protected(pid):
+                _kill_pid(pid, sig)
+
+    def _finish_reap(self, r, result: str) -> None:
+        con, now, lid = self.s.con, self.s.clock(), r["id"]
+        status, reason = r["reap_status"] or "lost", r["reap_reason"] or "收回"
+        _end(con, lid, status, now, reason)
+        secs = self.mono() - self.reap_m[lid] if lid in self.reap_m else 0.0
+        con.execute("UPDATE leases SET reap='done' WHERE id=?", (lid,))
+        self._log(r, reason, r["reap_sig"], secs, result)
+        self._free(lid)
+        self._finalize(lid)
+
+    def _log(self, r, reason, sig, secs, result) -> None:
+        from . import store
+        line = (f"租約 #{r['id']}（{r['owner']}）{reason}：pgid {r['pgid'] or '-'}，訊號 {sig or '無'}，"
+                f"{secs:.1f} 秒，{result}")
+        log.info("%s", line)
+        store.add_info_event(self.s.con, "lease_reap", None, line)
+
+    def _reap_step(self, lid: int, marks) -> None:
+        """收回一步：驗身 → TERM → 每輪看群組空了沒（空了就放核）→ 寬限後 KILL → 兩倍寬限還在就核待查。"""
+        con, grace = self.s.con, self.s.cfg.lease_grace_s
+        r = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+        pg_ok, idn, alive = self._procs(r, marks)
+        state = r["reap"]
+        if state == "pending":
+            self.reap_m[lid] = self.mono()
+            if r["pgid"] and not pg_ok and not alive:
+                why = "排隊器自己的群組或 pgid ≤ 1，不殺" if protected(r["pgid"]) else \
+                      {"reused": "行程號已被別的行程用了，不殺", "other_boot": "登記在上一次開機，不殺"}.get(idn, "不殺")
+                return self._finish_reap(r, why + "，只放核")
+            if not r["pgid"] and not alive:
+                return self._finish_reap(r, "沒登記行程群組，只放核")
+            if alive is False:
+                return self._finish_reap(r, "名下行程已經都結束")
+            self._signal(r, pg_ok, marks, signal.SIGTERM)
+            con.execute("UPDATE leases SET reap='term', reap_at=?, reap_sig='TERM' WHERE id=?", (self.s.clock(), lid))
+            return
+        el = self.mono() - self.reap_m.setdefault(lid, self.mono())
+        if state == "term":
+            if alive is False:
+                return self._finish_reap(r, "行程已停")
+            sig = r["reap_sig"] or "TERM"
+            if el >= grace and "KILL" not in sig:
+                self._signal(r, pg_ok, marks, signal.SIGKILL)
+                sig += "+KILL"
+                con.execute("UPDATE leases SET reap_sig=? WHERE id=?", (sig, lid))
+                if alive is None:                               # 身分無法確認：照舊寬限到了送 KILL 就放
+                    r = con.execute("SELECT * FROM leases WHERE id=?", (lid,)).fetchone()
+                    return self._finish_reap(r, "寬限到了送 KILL（登記時沒讀到身分，無法確認群組已空）")
+            if el >= 2 * grace and alive:
+                reason = (r["reap_reason"] or "收回") + "；行程殺不掉，核待查不出租"
+                _end(con, lid, r["reap_status"] or "lost", self.s.clock(), reason)
+                con.execute("UPDATE leases SET reap='stuck', reap_reason=? WHERE id=?", (reason, lid))
+                self._log(r, reason, sig, el, f"核 {r['cores']} 標成待查，群組消失才放回")
+            return
+        if state == "stuck":
+            if not alive:
+                self._finish_reap(r, "待查的行程已消失，核放回")
+            else:
+                self._signal(r, pg_ok, marks, signal.SIGKILL)
 
     def step(self) -> None:
         s, con, cfg = self.s, self.s.con, self.s.cfg
         now = s.clock()
         if not self._recovered:
             self._recover()
-        # 1. 結束了的租約：放核；拿到核的檢查逾時與心跳
+        from .cores import scan_procs
+        self._snap = scan_procs() if self.held else []      # 這一輪共用一份行程表
+        marks = marker_pids(self._snap) if self.held else {}
+        bt = self.boot()
+        # 1. 拿著核的租約：收回中的照步驟走；結束了的放核；拿到核的檢查逾時、客戶端、心跳、群組空了沒
         rows = {}
         if self.held:
             q = "SELECT * FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
             rows = {r["id"]: r for r in con.execute(q, tuple(self.held))}
         for lid in list(self.held):
             r = rows.get(lid)
-            if r is None or r["status"] != "granted":
-                s.pool.release(self.held.pop(lid))
-                self.term_sent.pop(lid, None)
-                if r is not None:
-                    self._finalize(lid)
+            if r is None:
+                self._free(lid)
                 continue
-            if r["pgid"]:
+            if r["reap"] in REAPING:
+                self._reap_step(lid, marks)
+                continue
+            if r["status"] != "granted":                       # 歸還、取消：名下還有活行程（跑出群組的子行程）就照收回停掉
+                pg_ok, idn, alive = self._procs(r, marks)
+                if alive and idn != "unknown":
+                    con.execute("UPDATE leases SET reap='pending', reap_status=?, reap_reason=? WHERE id=?",
+                                (r["status"], (r["end_reason"] or r["status"]) + "後還有行程", lid))
+                    self._reap_step(lid, marks)
+                    continue
+                self._free(lid)
+                self._finalize(lid)
+                continue
+            if bt and r["granted_at"] and bt > r["granted_at"]:  # 整台重開機過：行程號已無意義，不殺任何東西
+                _end(con, lid, "lost", now, "整台重開機過")
+                self._log(r, "整台重開機過", None, 0.0, "不殺，只放核")
+                self._free(lid)
+                self._finalize(lid)
+                continue
+            pg_ok, idn, alive = self._procs(r, marks)
+            if r["pgid"] and pg_ok:
                 try:
                     v = sample_cpu(r["pgid"])
                     if v:
                         self.cpu[lid] = max(self.cpu.get(lid, 0.0), v)
                 except Exception:
                     pass
-            hb = r["heartbeat_at"] or r["granted_at"]
-            if r["deadline"] is not None and now >= r["deadline"]:
-                if r["pgid"]:
-                    t = self.term_sent.get(lid)
-                    if t is None:
-                        _kill_group(r["pgid"], signal.SIGTERM)
-                        self.term_sent[lid] = now
-                        continue
-                    if now - t < cfg.lease_grace_s:
-                        continue
-                    _kill_group(r["pgid"], signal.SIGKILL)
-                _end(con, lid, "expired", now, f"超過最長 {int(r['max_s'])} 秒")
-                s.pool.release(self.held.pop(lid))
-                self.term_sent.pop(lid, None)
-                self._finalize(lid)
-            elif cfg.lease_heartbeat_s and now - hb > cfg.lease_heartbeat_s:
-                _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
-                s.pool.release(self.held.pop(lid))
-                self._finalize(lid)
-        # 2. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
+            g = self.granted_m.setdefault(lid, self._m(r["granted_at"]))
+            mx = (r["deadline"] - r["granted_at"]) if r["deadline"] is not None and r["granted_at"] else None
+            hb_age = self._hb_age(r)
+            why = None
+            if mx is not None and self.mono() - g >= mx:
+                why = ("expired", f"超過最長 {int(r['max_s'])} 秒")
+            elif client_gone(r):
+                why = ("lost", "客戶端行程不在了")
+            elif cfg.lease_heartbeat_s and hb_age is not None and hb_age > cfg.lease_heartbeat_s:
+                why = ("lost", f"{cfg.lease_heartbeat_s} 秒沒心跳")
+            if why:
+                begin_reap(con, lid, *why)
+                self._reap_step(lid, marks)
+                continue
+            if alive:
+                self.ever.add(lid)
+                self.empty[lid] = 0
+            elif alive is False and (lid in self.ever or (r["pgid"] and idn in ("gone", "reused", "other_boot"))):
+                self.empty[lid] = self.empty.get(lid, 0) + 1
+                if self.empty[lid] >= 2:                         # 連續兩輪名下沒有活行程：不等客戶端歸還
+                    _end(con, lid, "released", now, "名下行程都結束了，客戶端沒歸還")
+                    self._log(r, "名下行程都結束了", None, 0.0, "直接放核")
+                    self._free(lid)
+                    self._finalize(lid)
+        # 2. 等核的：客戶端不在、或心跳過期（只看送過心跳的）就從隊伍拿掉
+        waiting = []
+        for r in con.execute("SELECT * FROM leases WHERE status='waiting'"):
+            hb_age = self._hb_age(r)
+            if client_gone(r):
+                _end(con, r["id"], "cancelled", now, "排隊中客戶端行程不在了")
+            elif cfg.lease_heartbeat_s and hb_age is not None and hb_age > cfg.lease_heartbeat_s:
+                _end(con, r["id"], "cancelled", now, f"排隊中 {cfg.lease_heartbeat_s} 秒沒心跳")
+            else:
+                waiting.append(r)
+                continue
+            self.seen.pop(r["id"], None)
+        # 3. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
         self.block_prio = None
-        waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
         waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
         total = len(s.pool.segment_units("main")) if hasattr(s.pool, "segment_units") else len(s.pool.all)
         for r in waiting:
@@ -228,6 +563,8 @@ class LeaseBook:
             con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
                         (",".join(map(str, cores)), now, now + mx, now, r["id"]))
             self.held[r["id"]] = cores
+            self.granted_m[r["id"]] = self.mono()
+            self.seen[r["id"]] = (now, self.mono())
 
     def _finalize(self, lid: int) -> None:
         """租約結束：算用量（客戶端回報的 CPU 秒數優先，沒有就用量到的），太低記一筆。"""
@@ -253,5 +590,7 @@ class LeaseBook:
         return self.block_prio is not None and self.block_prio < KIND_PRIO.get(kind, 1)
 
     def info(self) -> Dict[str, Any]:
-        return {"held": {str(k): v for k, v in self.held.items()},
+        stuck = [{"id": r["id"], "owner": r["owner"], "cores": r["cores"], "reason": r["reap_reason"]}
+                 for r in self.s.con.execute("SELECT * FROM leases WHERE reap='stuck'")]
+        return {"held": {str(k): v for k, v in self.held.items()}, "stuck": stuck,
                 "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None}

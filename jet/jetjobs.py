@@ -99,6 +99,8 @@ class JobRunner:
         self.procs: Dict[int, subprocess.Popen] = {}
         self.ctx: Dict[int, Any] = {}
         self.logs: Dict[int, Any] = {}
+        self.adopted: Dict[int, int] = {}
+        self.cancelling: set = set()            # 送單的人在開跑後取消、正在停的工作       # 換版後接回、不是我們子行程的工作：jetjobs id → pgid
         self._recovered = False
         self._last_poll = 0.0
         self.board = _board          # 測試可換
@@ -119,6 +121,7 @@ class JobRunner:
             if time.time() - self._last_poll >= self.cfg.jobs_poll_s:
                 self._last_poll = time.time()
                 self._scan_board()
+                self._check_cancelled()
         else:
             self._scan()
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
@@ -132,30 +135,40 @@ class JobRunner:
                 self._finish(r, "infra", None, f"排隊器內部錯誤：{type(e).__name__}: {str(e)[:200]}")
 
     def _recover(self):
-        """換版重啟：上一代開的工作（不是我們的子行程）殺掉、記成中斷，結果照寫，工作分支留著不刪就會再跑一次。"""
+        """換版重啟：上一代開的工作，行程號與啟動時間對得上就接回來繼續管（結束碼從結束碼檔讀）；
+        對不上（已結束很久、行程號被重用、重開機過）就記 infra、放核，看板的單自己重排一次。"""
         self._recovered = True
-        for r in list(self.s.con.execute("SELECT * FROM jetjobs WHERE status='running'")):
-            if r["pgid"]:
+        con = self.s.con
+        for r in list(con.execute("SELECT * FROM jetjobs WHERE status='running'")):
+            lease = con.execute("SELECT * FROM leases WHERE id=?", (r["lease_id"],)).fetchone() if r["lease_id"] else None
+            idn = L.ident(r["pgid"], lease["pgid_tag"]) if (r["pgid"] and lease is not None) else "unknown"
+            if idn == "same" and lease["status"] == "granted" and r["workdir"]:
                 try:
-                    os.killpg(r["pgid"], signal.SIGKILL)
-                except OSError:
+                    self.ctx[r["id"]] = self.s.repo.adopt_worktree(r["workdir"])
+                except Exception:
                     pass
+                self.adopted[r["id"]] = r["pgid"]
+                log.info("換版接回測試工作 %s（pgid %s）", r["name"], r["pgid"])
+                continue
+            if idn == "same":
+                L._kill_group(r["pgid"], signal.SIGKILL)
             if r["workdir"]:
                 try:
                     self.s.repo.adopt_worktree(r["workdir"]).__exit__(None, None, None)
                 except Exception:
                     pass
             if r["lease_id"]:
-                L._end(self.s.con, r["lease_id"], "released", self.s.clock(), "換版中斷")
-            self.s.con.execute("UPDATE jetjobs SET status='interrupted', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
+                L._end(con, r["lease_id"], "released", self.s.clock(), "換版中斷")
+            con.execute("UPDATE jetjobs SET status='interrupted', finished_at=?, reason=? WHERE id=?",
+                        (self.s.clock(), "換版後行程對不上（已結束或行程號被重用），記 infra 重排", r["id"]))
             if r["board_id"] and r["spec"]:                  # 看板的單不會再出現在排隊清單：自己重排一次
                 spec = json.loads(r["spec"])
-                lease = L.request(self.s.con, self.s.clock(), {"owner": f"job:{r['board_id']}"[:64], "cores": spec["cores"],
-                                                                "est_s": spec["est_s"], "max_s": spec["max_s"],
-                                                                "prio": spec["prio"], "note": spec.get("note", "")})
-                self.s.con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
-                                   "VALUES(?,?,?,'queued',?,?,?,?)", (r["name"], r["sha"], r["target_sha"], self.s.clock(),
-                                                                      r["spec"], lease["id"], r["board_id"]))
+                lease = L.request(con, self.s.clock(), {"owner": f"job:{r['board_id']}"[:64], "cores": spec["cores"],
+                                                         "est_s": spec["est_s"], "max_s": spec["max_s"],
+                                                         "prio": spec["prio"], "note": spec.get("note", "")})
+                con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
+                            "VALUES(?,?,?,'queued',?,?,?,?)", (r["name"], r["sha"], r["target_sha"], self.s.clock(),
+                                                               r["spec"], lease["id"], r["board_id"]))
 
     def _scan(self):
         con, repo = self.s.con, self.s.repo
@@ -228,6 +241,27 @@ class JobRunner:
                         "VALUES(?,?,?,'queued',?,?,?,?)",
                         (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
 
+    def _check_cancelled(self):
+        """看板上已取消的單：還在排隊的直接拿掉（不發核），已開跑的走租約收回那套停掉。"""
+        con = self.s.con
+        for r in list(con.execute("SELECT * FROM jetjobs WHERE board_id IS NOT NULL AND status IN ('queued','running')")):
+            if r["id"] in self.cancelling:
+                continue
+            try:
+                st = (self.board(self.cfg, "GET", f"/api/jobs/{r['board_id']}") or {}).get("status")
+            except Exception:
+                continue                                     # 讀不到就當沒取消，下一輪再看
+            if st != "cancelled":
+                continue
+            if r["status"] == "queued":
+                if r["lease_id"]:
+                    L._end(con, r["lease_id"], "cancelled", self.s.clock(), "送單的人取消")
+                self._finish(r, "cancelled", None, "送單的人取消（開跑前）")
+            else:
+                self.cancelling.add(r["id"])
+                if r["lease_id"]:
+                    L.begin_reap(con, r["lease_id"], "released", "送單的人取消")
+
     def _report(self, rid: int, body: Dict[str, Any]) -> Optional[dict]:
         """送一筆回報給看板；送不出去就存著，下一輪再送（只留最新一筆）。"""
         try:
@@ -262,11 +296,17 @@ class JobRunner:
         env = dict(os.environ)
         env.update(dict(self.cfg.job_env))
         env.update(spec["env"])
+        rc_p = os.path.join(d, "rc")
+        if os.path.exists(rc_p):
+            os.remove(rc_p)
         env.update({"JET_CORES": ",".join(map(str, cores)), "JET_NCORES": str(len(cores)),
-                    "JET_JOB": r["name"], "JET_JOB_ID": str(r["id"])})
+                    "JET_JOB": r["name"], "JET_JOB_ID": str(r["id"]), L.MARK: L.mark_of(con, r["lease_id"]),
+                    "JET_RC_FILE": rc_p})
         cs = set(cores)
+        # 外面包一層 bash 把結束碼寫進檔案：排隊器換版後接回（不是我們的子行程）也讀得到結束碼
+        wrapped = ["bash", "-c", '"$@"; rc=$?; echo $rc > "$JET_RC_FILE"; exit $rc', "jetjob"] + list(spec["cmd"])
         try:
-            proc = subprocess.Popen(spec["cmd"], cwd=wd, env=env, stdout=lf, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(wrapped, cwd=wd, env=env, stdout=lf, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
                                     preexec_fn=lambda: os.sched_setaffinity(0, cs))
         except Exception as e:
@@ -276,7 +316,8 @@ class JobRunner:
             return
         self.procs[r["id"]], self.ctx[r["id"]], self.logs[r["id"]] = proc, ctx, lf
         now = self.s.clock()
-        con.execute("UPDATE leases SET pgid=?, heartbeat_at=? WHERE id=?", (proc.pid, now, r["lease_id"]))
+        con.execute("UPDATE leases SET pgid=?, pgid_tag=?, heartbeat_at=? WHERE id=?",
+                    (proc.pid, L.proc_tag(proc.pid), now, r["lease_id"]))
         con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
                     (now, proc.pid, wd, log_p, lease["cores"], r["id"]))
         if r["board_id"]:
@@ -293,6 +334,21 @@ class JobRunner:
     def _poll(self, r):
         con = self.s.con
         proc = self.procs.get(r["id"])
+        if proc is None and r["id"] in self.adopted:          # 換版接回的：群組還在就繼續等，沒了讀結束碼檔
+            con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'", (self.s.clock(), r["lease_id"]))
+            if L._group_alive(self.adopted[r["id"]]):
+                return
+            self.adopted.pop(r["id"], None)
+            rc = None
+            try:
+                with open(os.path.join(self.cfg.state_dir, "jetjobs", str(r["id"]), "rc")) as f:
+                    rc = int(f.read().strip())
+            except (OSError, ValueError):
+                pass
+            timed_out = self._timed_out(r)
+            self._finish(r, "timeout" if timed_out else ("infra" if rc is None else ("pass" if rc == 0 else "fail")), rc,
+                         "超過最長時間被收回" if timed_out else ("接回後行程被停掉，沒有結束碼" if rc is None else None))
+            return
         if proc is None:
             self._finish(r, "interrupted", None, "排隊器沒有這個行程（換版？）")
             return
@@ -300,11 +356,18 @@ class JobRunner:
         rc = proc.poll()
         if rc is None:
             return
-        lease = con.execute("SELECT status, deadline FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
-        timed_out = lease is not None and (lease["status"] == "expired" or
-                                           (lease["deadline"] is not None and self.s.clock() >= lease["deadline"]))
+        if r["id"] in self.cancelling:
+            self.cancelling.discard(r["id"])
+            self._finish(r, "cancelled", rc, "送單的人取消（開跑後）")
+            return
+        timed_out = self._timed_out(r)
         self._finish(r, "timeout" if timed_out else ("pass" if rc == 0 else "fail"), rc,
                      "超過最長時間被收回" if timed_out else None)
+
+    def _timed_out(self, r) -> bool:
+        lease = self.s.con.execute("SELECT status, deadline, reap_status FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
+        return lease is not None and (lease["status"] == "expired" or lease["reap_status"] == "expired" or
+                                      (lease["deadline"] is not None and self.s.clock() >= lease["deadline"]))
 
     # ---------- 收尾 ----------
     def _finish(self, r, status: str, rc: Optional[int], why: Optional[str]) -> None:
@@ -314,6 +377,10 @@ class JobRunner:
         if lf:
             lf.close()
         self.procs.pop(rid, None)
+        self.adopted.pop(rid, None)
+        if r["lease_id"]:                                     # 先還核（行程已結束），再整理輸出、回報看板
+            L.release(con, now, {"id": r["lease_id"]})           # 收回中（逾時、取消）就照收回的狀態記
+            self.s.leases.release_now(r["lease_id"])
         spec = json.loads(r["spec"] or "{}")
         log_p = r["log_path"]
         files: Dict[str, bytes] = {}
@@ -328,8 +395,6 @@ class JobRunner:
                 ctx.__exit__(None, None, None)
             except Exception:
                 pass
-        if r["lease_id"]:
-            L._end(con, r["lease_id"], "released", now, "工作結束")
         started = r["started_at"]
         res = {"name": r["name"], "sha": r["sha"], "target_sha": r["target_sha"], "status": status, "exit_code": rc,
                "reason": why, "cores": r["cores"], "queued_at": r["queued_at"], "started_at": started, "finished_at": now,

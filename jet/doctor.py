@@ -194,6 +194,20 @@ def run_checks(cfg: config.Config, remote_timeout: float = 60,
     except Exception as e:
         add("warn", "遺留測試行程", f"檢查失敗：{e!r}")
 
+    try:
+        from . import ops, maintenance
+        con = ops.open_readonly(maintenance.db_path(cfg.state_dir))
+        try:
+            stuck = list(con.execute("SELECT id, owner, cores, reap_reason FROM leases WHERE reap='stuck'"))
+        finally:
+            con.close()
+        if stuck:
+            add("warn", "待查的核", "；".join(f"核 {r[2]}（租約 #{r[0]} {r[1]}）：{r[3]}" for r in stuck[:8]))
+        else:
+            add("ok", "待查的核", "沒有")
+    except Exception:
+        pass
+
     for label, f in (("讀鑰匙", cfg.read_key_file), ("寫鑰匙", cfg.write_key_file)):
         if not f:
             add("warn", label, "設定檔沒寫 api 鑰匙檔")

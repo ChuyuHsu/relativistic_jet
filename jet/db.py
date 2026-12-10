@@ -109,7 +109,11 @@ CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告�
   cores TEXT, pgid INTEGER,
   requested_at REAL NOT NULL, granted_at REAL, deadline REAL, heartbeat_at REAL,
   ended_at REAL, end_reason TEXT,
-  cpu_s REAL, util REAL              -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
+  cpu_s REAL, util REAL,             -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
+  pgid_tag TEXT,                     -- 登記行程群組時領頭的「開機編號:啟動時間」，殺之前比對防誤殺重用的行程號
+  client_pid INTEGER, client_tag TEXT,   -- 客戶端行程與它的「開機編號:啟動時間」：客戶端不在了就立刻收回
+  reap TEXT, reap_at REAL, reap_sig TEXT,   -- 收回中：pending|term|stuck|done、開始停行程的時間、送過的訊號
+  reap_status TEXT, reap_reason TEXT  -- 收完要記成的狀態與原因
 );
 CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
 CREATE TABLE IF NOT EXISTS jetjobs(    -- 測試工作分支（jetjob/*）每個提交一筆
@@ -158,9 +162,11 @@ def migrate(con: sqlite3.Connection) -> None:
         if col not in cols:
             con.execute(f"ALTER TABLE branches ADD COLUMN {col} {typ}")
     cols = [r[1] for r in con.execute("PRAGMA table_info(leases)")]
-    for col in ("cpu_s", "util"):
+    for col, typ in (("cpu_s", "REAL"), ("util", "REAL"), ("pgid_tag", "TEXT"), ("client_pid", "INTEGER"),
+                     ("client_tag", "TEXT"), ("reap", "TEXT"), ("reap_at", "REAL"), ("reap_sig", "TEXT"),
+                     ("reap_status", "TEXT"), ("reap_reason", "TEXT")):
         if col not in cols:
-            con.execute(f"ALTER TABLE leases ADD COLUMN {col} REAL")
+            con.execute(f"ALTER TABLE leases ADD COLUMN {col} {typ}")
     if con.execute("SELECT 1 FROM meta WHERE key='instance_id'").fetchone() is None:
         import secrets
         con.execute("INSERT INTO meta VALUES('instance_id', ?)", (secrets.token_hex(4),))   # 資料庫建立時產生，事件編號用它當前綴
