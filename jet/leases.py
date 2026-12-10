@@ -328,6 +328,7 @@ class LeaseBook:
         self.empty: Dict[int, int] = {}           # 租約 id → 連續幾輪名下沒有活行程
         self.ever: set = set()                    # 看過名下有活行程的租約
         self._snap: List[Any] = []                # 這一輪的行程表（scan_procs）
+        self.head: Optional[Dict[str, Any]] = None   # 排頭卡住的租約：id、從何時開始（單調時鐘）、等什麼
         real = getattr(sched, "clock", None) is time.time
         self.mono = time.monotonic if real else sched.clock
         self.boot = boot_time if real else (lambda: 0.0)   # 假時鐘（測試）時不比開機時間；測試可換
@@ -546,25 +547,87 @@ class LeaseBook:
                 waiting.append(r)
                 continue
             self.seen.pop(r["id"], None)
-        # 3. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
+        # 3. 配核：照有效優先序、送出時間。排頭拿不到時記下保留的優先序（擋排隊器自家較低優先的工作），
+        #    並回填：後面優先序不低於排頭、max_s 不超過 lease_backfill_max_s、現在配得到的單先給；
+        #    排頭等超過 lease_backfill_hold_s 就停止回填，核一空先留給它（防餓死）。
         self.block_prio = None
         waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
         total = len(s.pool.segment_units("main")) if hasattr(s.pool, "segment_units") else len(s.pool.all)
+        seg = "main" if cfg.background else None
+        head = None
         for r in waiting:
             if r["units"] > total:
                 _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
                 continue
-            seg = "main" if cfg.background else None
+            if head is not None:                              # 排頭卡住：只看能不能回填
+                if not self._may_backfill(r, head):
+                    continue
             cores = s._acquire(r["units"], None, seg)
             if not cores:
-                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
-                break
-            mx = min(r["max_s"], cfg.lease_max_s)
-            con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
-                        (",".join(map(str, cores)), now, now + mx, now, r["id"]))
-            self.held[r["id"]] = cores
-            self.granted_m[r["id"]] = self.mono()
-            self.seen[r["id"]] = (now, self.mono())
+                if head is None:
+                    head = r
+                    self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
+                    self._note_head(r, seg)
+                    if not self._backfill_open(r):
+                        break
+                continue
+            self._grant(r, cores, now, backfill=head is not None)
+        if head is None:
+            self.head = None
+
+    def _grant(self, r, cores, now, backfill=False) -> None:
+        mx = min(r["max_s"], self.s.cfg.lease_max_s)
+        self.s.con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
+                           (",".join(map(str, cores)), now, now + mx, now, r["id"]))
+        self.held[r["id"]] = cores
+        self.granted_m[r["id"]] = self.mono()
+        self.seen[r["id"]] = (now, self.mono())
+        if backfill and self.head:
+            log.info("回填：租約 #%s（%s，%s 顆）先跑，排頭 #%s 還在等", r["id"], r["owner"], r["units"], self.head["id"])
+
+    # ---------- 排頭與回填 ----------
+    def _backfill_open(self, head) -> bool:
+        """排頭等得還不夠久：可以回填。等超過 lease_backfill_hold_s 就停（排頭換人重新起算）。"""
+        hold = self.s.cfg.lease_backfill_hold_s
+        return bool(self.head) and self.head["id"] == head["id"] and self.mono() - self.head["since"] < hold
+
+    def _may_backfill(self, r, head) -> bool:
+        cfg = self.s.cfg
+        return (r["prio"] <= head["prio"]                         # 優先序比排頭低的不插到它前面
+                and min(r["max_s"], cfg.lease_max_s) <= cfg.lease_backfill_max_s)   # 長單不回填
+
+    def _free_info(self, seg):
+        """(這段空幾顆, 扣掉外人占用後空幾顆, 背景核段空幾顆)；單位跟租約一樣（實體核池就是實體核）。"""
+        pool, bad = self.s.pool, (self.s._bad or set())
+        if hasattr(pool, "segment_units"):
+            units = pool.segment_units(seg)
+            free = [u for u in units if not (set(u) & pool.busy)]
+            clean = [u for u in free if not (set(u) & bad)]
+            bg = [u for u in getattr(pool, "bg_units", []) if not (set(u) & pool.busy)] if seg == "main" else []
+            return len(free), len(clean), len(bg)
+        cores = pool._segment(seg)
+        free = [c for c in cores if c not in pool.busy]
+        bg = [c for c in pool.all if c in pool.bg and c not in pool.busy] if seg == "main" else []
+        return len(free), len([c for c in free if c not in bad]), len(bg)
+
+    def _note_head(self, r, seg) -> None:
+        """排頭配不到：記下它等什麼；換人或原因變了才記一行（不洗版）。"""
+        free, clean, bg = self._free_info(seg)
+        if free >= r["units"] > clean:
+            why = f"空 {free} 顆，其中 {free - clean} 顆被排隊器以外的行程占用，可用 {clean} 顆"
+        else:
+            why = f"{'主核段' if seg else '池裡'}只空 {clean} 顆"
+        if bg:
+            why += f"（背景核段另空 {bg} 顆，租約不用）"
+        if self.head is None or self.head["id"] != r["id"]:
+            self.head = {"id": r["id"], "since": self.mono(), "why": None}
+        self.head.update({"owner": r["owner"], "units": r["units"], "free": clean})
+        if self.head["why"] != why:
+            self.head["why"] = why
+            line = f"排頭租約 #{r['id']}（{r['owner']}）要 {r['units']} 顆實體核配不到：{why}"
+            log.info("%s", line)
+            from . import store
+            store.add_info_event(self.s.con, "lease_head_blocked", None, line)
 
     def _finalize(self, lid: int) -> None:
         """租約結束：算用量（客戶端回報的 CPU 秒數優先，沒有就用量到的），太低記一筆。"""
@@ -590,7 +653,15 @@ class LeaseBook:
         return self.block_prio is not None and self.block_prio < KIND_PRIO.get(kind, 1)
 
     def info(self) -> Dict[str, Any]:
+        seg = "main" if self.s.cfg.background else None
+        free, clean, bg = self._free_info(seg)
+        head = None
+        if self.head:
+            head = {k: self.head[k] for k in ("id", "owner", "units", "why")}
+            head["waited_s"] = round(self.mono() - self.head["since"], 1)
+            head["backfill"] = self.mono() - self.head["since"] < self.s.cfg.lease_backfill_hold_s
         stuck = [{"id": r["id"], "owner": r["owner"], "cores": r["cores"], "reason": r["reap_reason"]}
                  for r in self.s.con.execute("SELECT * FROM leases WHERE reap='stuck'")]
         return {"held": {str(k): v for k, v in self.held.items()}, "stuck": stuck,
+                "free_units": clean, "free_units_raw": free, "free_bg_units": bg, "head": head,
                 "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None}

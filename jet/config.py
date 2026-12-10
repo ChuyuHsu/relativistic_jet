@@ -52,6 +52,8 @@ class Config:
     lease_max_s: int = 7200           # 租約最長秒數上限
     lease_heartbeat_s: int = 60       # 這麼久沒心跳就收回（只抓客戶端活著但卡死）；0＝不看心跳；不得小於客戶端心跳間隔的三倍
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
+    lease_backfill_max_s: int = 900   # 排頭配不到時，max_s 不超過這個的後面小單可以先跑（回填）
+    lease_backfill_hold_s: int = 300  # 排頭等超過這麼久就停止回填，核一空先留給它（防餓死）
     lease_aging_s: int = 900          # 等超過這麼久升一級優先序；0＝不升
     require_approval: bool = True
     test_cmd: List[str] = field(default_factory=list)
@@ -213,6 +215,8 @@ def parse(d: dict) -> Config:
         lease_heartbeat_s=_hb_s(lim.get("lease_heartbeat_s", 60)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),
+        lease_backfill_max_s=int(lim.get("lease_backfill_max_s", 900)),
+        lease_backfill_hold_s=int(lim.get("lease_backfill_hold_s", 300)),
         require_approval=pol.get("require_approval", True),
         test_cmd=_need(cmds, "test", list),
         classify_cmd=cmds.get("classify"),

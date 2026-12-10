@@ -523,6 +523,18 @@ def cmd_lease(args):
                                                                  "（收回中）" if r.get("reap") in ("pending", "term") else ""),
                         r["prio"], str(r["units"]), ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
                        for r in rows], ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"])
+        try:
+            info = (c.get("/status").get("scheduler") or {}).get("leases") or {}
+        except Exception:
+            info = {}
+        if "free_units" in info:
+            text += f"\n空 {info['free_units']} 顆實體核可租"
+            if info.get("free_units_raw", info["free_units"]) != info["free_units"]:
+                text += f"（另 {info['free_units_raw'] - info['free_units']} 顆被排隊器以外的行程占用）"
+            h = info.get("head")
+            if h:
+                text += (f"\n排頭 #{h['id']}（{h['owner']}）要 {h['units']} 顆，等了 {int(h['waited_s'])} 秒：{h['why']}"
+                         + ("；後面的小單照回填先跑" if h.get("backfill") else "；已停止回填，核一空先給它"))
         for r in stuck:
             text += f"\n待查的核 {','.join(map(str, r['cores']))}（租約 #{r['id']} {r['owner']}）：{r.get('reap_reason') or ''}"
         return _out(args, rows, text)
