@@ -216,7 +216,21 @@ def ident(pid: int, tag: Optional[str]) -> str:
     now = proc_tag(pid)
     if now is None:
         return "gone"
-    return "same" if now == tag else "reused"
+    if now != tag:
+        return "reused"
+    if not _is_group_leader(pid):        # 登記的行程號不是群組或工作階段的領頭：群組在不在無法從行程表判斷，照舊只看時間
+        return "unknown"
+    return "same"
+
+
+def _is_group_leader(pid: int) -> bool:
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        rest = text[text.rindex(")") + 2:].split()
+        return int(rest[2]) == pid or int(rest[3]) == pid
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def protected(pgid: Optional[int]) -> bool:
