@@ -464,13 +464,34 @@ def cmd_supervise(args):
             pass
 
 
-def _lease_body(args) -> dict:
+def _lease_body(args, token: Optional[str] = None) -> dict:
     b = {"owner": args.owner, "cores": args.cores, "est_s": args.est, "prio": args.prio}
+    if token:
+        b["token"] = token
     if args.max is not None:
         b["max_s"] = args.max
     if args.note:
         b["note"] = args.note
     return b
+
+
+TOKEN_FIND_S = 900      # 送單回 202（主行程忙）後，最多等這麼久讓命令被處理、查到租約編號
+
+
+def _lease_find(c, token: str, poll: float = 2.0, limit_s: float = TOKEN_FIND_S) -> int:
+    """POST /lease 回 202（主行程 10 秒內沒處理完，命令仍在佇列裡）：用送單憑證查回租約編號。"""
+    t0 = time.time()
+    while True:
+        try:
+            r = c.get(f"/leases?token={token}")
+            if isinstance(r, dict) and r.get("id") is not None:
+                return int(r["id"])
+        except ClientError as e:
+            if e.status not in (404, None):     # 404＝命令還沒處理；連不上就再試
+                raise
+        if time.time() - t0 > limit_s:
+            raise ClientError(f"送出租約後等了 {int(limit_s)} 秒，排隊器還沒處理（憑證 {token}）")
+        time.sleep(poll)
 
 
 def _lease_wait(c, lid: int, wait_s: float, poll: float = 2.0) -> dict:
@@ -503,7 +524,20 @@ def cmd_lease(args):
                                         ["owner", "張數", "平均實體核", "平均用量", "用不到三成"]))
     if args.action == "release":
         return _out(args, c.post("/lease-release", {"id": args.id}), f"租約 #{args.id} 已歸還")
-    r = c.post("/lease", _lease_body(args))
+    import secrets
+    token = secrets.token_hex(12)
+    r = c.post("/lease", _lease_body(args, token))
+    if not isinstance(r, dict) or r.get("id") is None:     # 202：主行程忙，命令還在佇列裡
+        print(f"排隊器忙，租約請求已排進佇列，等它處理（憑證 {token}）", file=sys.stderr)
+        try:
+            lid = _lease_find(c, token)
+        except KeyboardInterrupt:
+            try:
+                c.post("/lease-release", {"id": _lease_find(c, token, limit_s=30)})
+            except (ClientError, KeyboardInterrupt):
+                pass
+            raise
+        r = {"id": lid, "status": "waiting"}
     lid = r["id"]
     if args.action == "request" and not args.wait:
         return _out(args, r, f"租約 #{lid} 排隊中")

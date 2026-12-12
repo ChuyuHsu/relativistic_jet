@@ -17,6 +17,7 @@ from . import api, config, db, guard, maintenance, notify, ops, store
 
 log = logging.getLogger("jet")
 TICK_S = 0.5
+SLOW_STEP_S = 10.0       # 主迴圈一輪超過這麼久寫一行 log（跟 api.WRITE_WAIT_S 一樣）
 
 
 def init_keys(read_key_file: str, write_key_file: str, force: bool = False) -> None:
@@ -80,6 +81,17 @@ class Server:
         return n
 
     def step(self) -> None:
+        t0 = time.monotonic()
+        try:
+            self._step()
+        finally:
+            dt = time.monotonic() - t0
+            if dt > SLOW_STEP_S:          # 一輪太久＝寫入佇列這段時間沒人處理（API 等 10 秒就回 202）
+                jj = getattr(self.scheduler, "jetjobs", None)
+                log.warning("主迴圈這一輪花了 %.1f 秒（超過 %.0f 秒）：這輪開了 %s 張測試單，寫入佇列還有 %s 筆",
+                            dt, SLOW_STEP_S, getattr(jj, "started_last_step", "-"), self.wq.pending())
+
+    def _step(self) -> None:
         now = self.now()
         self.wq.drain(self.con, now, pre_commit=self._pre_commit)
         cfg, err = self.watcher.poll()

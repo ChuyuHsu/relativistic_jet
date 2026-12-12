@@ -5,6 +5,7 @@
 - 排頭保留：排最前面但核不夠的租約，擋住比它低優先的新工作（blocks()），不中途殺人搶核。
 """
 import os
+import re
 import signal
 import time
 from typing import Any, Dict, List, Optional
@@ -15,6 +16,7 @@ HARD_MAX_S = 86400
 ACTIVE = ("waiting", "granted")
 LOW_UTIL = 0.3          # 用量低於三成算多要了核
 LOW_UTIL_MIN_S = 60     # 跑不到這麼久的不評
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
@@ -50,9 +52,33 @@ def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     if prio not in PRIOS:
         raise LeaseError(f"prio 只能是 {'／'.join(PRIOS)}")
     note = str(args.get("note") or "")[:200]
-    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at) "
-                      "VALUES(?,?,?,?,?,?,'waiting',?)", (owner, units, est, mx, PRIOS[prio], note, now))
+    token = _token(args)
+    if token:                              # 同一個憑證只建一張：重送不會多出一張
+        row = con.execute("SELECT id, status FROM leases WHERE client_token=?", (token,)).fetchone()
+        if row is not None:
+            return {"id": row["id"], "status": row["status"]}
+    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at,client_token) "
+                      "VALUES(?,?,?,?,?,?,'waiting',?,?)", (owner, units, est, mx, PRIOS[prio], note, now, token))
     return {"id": cur.lastrowid, "status": "waiting"}
+
+
+def _token(args: Dict[str, Any]) -> Optional[str]:
+    t = args.get("token")
+    if t is None or t == "":
+        return None
+    if not isinstance(t, str) or not TOKEN_RE.match(t):
+        raise LeaseError("token 只能是 8～64 個英數字、-、_")
+    return t
+
+
+def query_token(con, token: str) -> Dict[str, Any]:
+    """用命令列送單時帶的憑證查租約（POST /lease 回 202、還沒拿到 id 時用）。"""
+    if not TOKEN_RE.match(token or ""):
+        raise LeaseError("token 不對")
+    row = con.execute("SELECT * FROM leases WHERE client_token=?", (token,)).fetchone()
+    if row is None:
+        raise LeaseError("還沒有這個憑證的租約", 404)
+    return describe(row)
 
 
 def _need(con, args):

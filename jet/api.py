@@ -170,6 +170,8 @@ class ApiServer:
                     if path == "/leases" or re.match(r"^/leases/\d+$", path):
                         from . import leases as _L
                         try:
+                            if path == "/leases" and q.get("token"):
+                                return self._json(200, _L.query_token(con, q["token"][0]))
                             if path == "/leases":
                                 return self._json(200, _L.query(con, active_only=(q.get("all") or ["0"])[0] != "1"))
                             return self._json(200, _L.query(con, int(path.rsplit("/", 1)[1])))
