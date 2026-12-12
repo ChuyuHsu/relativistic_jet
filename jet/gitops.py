@@ -175,9 +175,9 @@ class GitRepo:
         if why:
             res.update(ok=False, why=why, final=sq)
             return res
-        changed = self.files_between(sq, new) if new != sq else []
+        changed = sorted(f for f in self._git("diff", "--name-only", "-z", sq, new).stdout.split("\0") if f) if new != sq else []
         res.update(ok=True, regen=new != sq, changed=changed, final=new,
-                   stat=self._out("show", "--stat", "--format=%H %s", new) if new != sq else "")
+                   stat=self._out("-c", "core.quotepath=off", "show", "--stat", "--format=%H %s", new) if new != sq else "")
         return res
 
     def commits_between(self, base: str, head: str) -> List[str]:
