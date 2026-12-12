@@ -9,7 +9,9 @@ import logging
 import os
 import re
 import signal
+import queue
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +24,7 @@ DEFAULT_CAPTURE = ["RESULT", "VERDICT", "FAIL", "SCRIPT ERROR", "PRESSURE_STAT"]
 MAX_CAPTURE_LINES = 400
 MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+MAX_STARTS_PER_STEP = 2      # 一輪最多開幾張；開一張要建 worktree（約 4 秒），一次開 16 張會讓主迴圈卡一分多鐘、寫入佇列沒人處理
 
 
 class SpecError(Exception):
@@ -102,6 +105,9 @@ class JobRunner:
         self._recovered = False
         self._last_poll = 0.0
         self.board = _board          # 測試可換
+        self._inflight: Dict[int, threading.Thread] = {}      # 背景送出中的「開跑了」回報
+        self._done: "queue.Queue" = queue.Queue()
+        self.started_last_step = 0
 
     @property
     def cfg(self):
@@ -121,10 +127,15 @@ class JobRunner:
                 self._scan_board()
         else:
             self._scan()
+        self._collect_reports()
+        self.started_last_step = 0
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
             try:
                 if r["status"] == "queued":
-                    self._maybe_start(r)
+                    if self.started_last_step >= MAX_STARTS_PER_STEP:
+                        continue                         # 這輪開夠了，先讓主迴圈處理寫入佇列，下一輪（0.5 秒後）再開
+                    if self._maybe_start(r):
+                        self.started_last_step += 1
                 else:
                     self._poll(r)
             except Exception as e:
@@ -239,6 +250,42 @@ class JobRunner:
             self.s.con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
             return None
 
+    def _report_async(self, rid: int, body: Dict[str, Any]) -> None:
+        """「開跑了」回報丟背景送，不擋主迴圈；結果下一輪 _collect_reports 收（背景執行緒不碰資料庫）。"""
+        def run():
+            try:
+                self._done.put((rid, body, self.board(self.cfg, "POST", "/hooks/jobs", body), None))
+            except Exception as e:
+                self._done.put((rid, body, None, e))
+        t = threading.Thread(target=run, name=f"jetjob-report-{rid}", daemon=True)
+        self._inflight[rid] = t
+        t.start()
+
+    def _collect_reports(self) -> None:
+        con = self.s.con
+        while True:
+            try:
+                rid, body, res, err = self._done.get_nowait()
+            except queue.Empty:
+                return
+            self._inflight.pop(rid, None)
+            if err is not None:
+                log.warning("回報測試單失敗（稍後重送）：%s", str(err)[:200])
+                con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
+                continue
+            con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            if res and res.get("status") == "cancelled":           # 送單的人取消了
+                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
+                proc = self.procs.get(rid)
+                if row is None or row["status"] != "running" or proc is None:
+                    continue
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+                self._finish(row, "cancelled", None, "送單的人取消")
+
     def _flush_reports(self):
         for r in list(self.s.con.execute("SELECT id, report FROM jetjobs WHERE report IS NOT NULL LIMIT 5")):
             self._report(r["id"], json.loads(r["report"]))
@@ -280,15 +327,8 @@ class JobRunner:
         con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
                     (now, proc.pid, wd, log_p, lease["cores"], r["id"]))
         if r["board_id"]:
-            res = self._report(r["id"], {"id": r["board_id"], "status": "running", "ran_sha": r["target_sha"]})
-            if res and res.get("status") == "cancelled":           # 送單的人取消了
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                proc.wait()
-                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (r["id"],)).fetchone()
-                self._finish(row, "cancelled", None, "送單的人取消")
+            self._report_async(r["id"], {"id": r["board_id"], "status": "running", "ran_sha": r["target_sha"]})
+        return True
 
     def _poll(self, r):
         con = self.s.con
@@ -297,6 +337,8 @@ class JobRunner:
             self._finish(r, "interrupted", None, "排隊器沒有這個行程（換版？）")
             return
         con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'", (self.s.clock(), r["lease_id"]))
+        if r["id"] in self._inflight:          # 「開跑了」還沒送到看板，先別收尾（看板要先收到開跑才收結果）
+            return
         rc = proc.poll()
         if rc is None:
             return

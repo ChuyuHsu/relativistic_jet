@@ -161,6 +161,9 @@ def migrate(con: sqlite3.Connection) -> None:
     for col in ("cpu_s", "util"):
         if col not in cols:
             con.execute(f"ALTER TABLE leases ADD COLUMN {col} REAL")
+    if "client_token" not in cols:        # 命令列送單時帶的憑證：回 202 拿不到 id 時用它查回租約
+        con.execute("ALTER TABLE leases ADD COLUMN client_token TEXT")
+    con.execute("CREATE INDEX IF NOT EXISTS leases_token ON leases(client_token)")
     if con.execute("SELECT 1 FROM meta WHERE key='instance_id'").fetchone() is None:
         import secrets
         con.execute("INSERT INTO meta VALUES('instance_id', ?)", (secrets.token_hex(4),))   # 資料庫建立時產生，事件編號用它當前綴

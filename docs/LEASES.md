@@ -14,11 +14,14 @@
 | max_s | 否 | 最長秒數，到了收回；預設預估的 2 倍，上限 `limits.lease_max_s`（預設 7200） |
 | prio | 否 | `urgent`／`selftest`／`normal`（預設）／`background` |
 | note | 否 | 一行說明 |
+| token | 否 | 送單憑證（8～64 個英數字、`-`、`_`）；同一憑證只建一張，`GET /leases?token=<憑證>` 查回那張 |
 
 回 `{"id": N, "status": "waiting"}`。`GET /leases/<id>` 變 `granted` 時附 `cores`（邏輯核清單，直接給 `taskset -c`）和 `deadline`。另有 `/lease-heartbeat {id, pgid?}`、`/lease-release {id}`（等待中就是取消）。
 
 跑手最省事的用法：
 `jet lease run --owner runner-1 --cores 2 --est 900 -- <指令>`
+主行程忙（例如看板一次進很多單）時，寫入 10 秒內沒處理完，介面回 `202 {"queued": true}`、沒有 id，命令仍在佇列裡；`jet lease run` 送單時帶憑證，遇到 202 就用憑證查回租約編號再照常等核，不會留下沒人管的租約。主迴圈一輪開看板單最多 2 張、「開跑了」回報在背景送；一輪超過 10 秒會在 log 寫一行（耗時、這輪開了幾張、佇列還有幾筆）。
+
 排隊、拿到核後把指令釘在那幾顆核上跑（自成行程群組）、每 30 秒心跳、結束自動歸還，回傳指令的結束碼。指令的環境帶 `JET_CORES`（租到的邏輯核）、`JET_NCORES`、`JET_LEASE_ID`，跟執行器與看板單同一套：指令不用自己再綁核，要開幾條執行緒看 `JET_NCORES`。
 
 ## 2. 分配規則

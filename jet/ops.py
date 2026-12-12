@@ -454,6 +454,9 @@ class WriteQueue:
             raise OpError("寫入佇列滿了，稍後再試", 503)
         return p
 
+    def pending(self) -> int:
+        return self._q.qsize()
+
     def drain(self, con, now: Optional[float] = None, limit: int = 100,
               pre_commit: Optional[Callable[[str, Dict[str, Any], float], None]] = None) -> int:
         n = 0
