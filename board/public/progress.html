@@ -10,7 +10,7 @@ header{display:flex;justify-content:space-between;align-items:baseline;margin:0 
 h1{font-size:18px;margin:0}.m{color:var(--mut);font-size:15px}
 section{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:6px 10px;margin:0 0 6px}
 section h2{font-size:15px;margin:0 0 2px;color:var(--mut);font-weight:600}
-.row{display:flex;gap:6px;white-space:nowrap;overflow:hidden}.row .t{flex:1;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;gap:6px;white-space:nowrap;overflow:hidden}.row b{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}.row .t{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mut)}.row .s{flex:none}
 .row.late{color:var(--red);background:var(--red-bg);border-radius:6px}
 .ok{color:var(--grn)}.bad{color:var(--red)}.wait{color:var(--amb)}
 </style></head><body><div class="wrap">
@@ -49,7 +49,7 @@ function render(d, nowS) {
   const cards = (d.cards || []).filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
   $('cards').innerHTML = cards.length ? cards.slice(0, MAX_ROWS).map(c => {
     const min = Math.max(0, Math.round((nowS - (since(c) || nowS)) / 60));
-    return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span>${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span></div>`;
+    return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span class="s">${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span></div>`;
   }).join('') + (cards.length > MAX_ROWS ? `<div class="m">還有 ${cards.length - MAX_ROWS} 張</div>` : '') : '<div class="m">沒有進行中的卡</div>';
   const lp = (d.workflow && d.workflow.loop) || {};
   const sha = lp.main_sha || lp.running_sha || '';
