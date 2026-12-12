@@ -13,6 +13,7 @@ import queue
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from . import leases as L
@@ -25,7 +26,8 @@ MAX_CAPTURE_LINES = 400
 MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
-MAX_STARTS_PER_STEP = 2      # 一輪最多開幾張；開一張要建 worktree（約 4 秒），一次開 16 張會讓主迴圈卡一分多鐘、寫入佇列沒人處理
+START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單的大頭是 git worktree add 檢出整份遊戲（約 900 MB、1.3 萬檔，
+                             # 一張 3～9 秒）；以前在主迴圈裡同步做，16 張單就得一張一張排、主迴圈每輪卡 11 秒。改丟背景後主迴圈不等檢出。
 
 
 class SpecError(Exception):
@@ -109,6 +111,8 @@ class JobRunner:
         self._inflight: Dict[int, threading.Thread] = {}      # 背景送出中的「開跑了」回報
         self._done: "queue.Queue" = queue.Queue()
         self.started_last_step = 0
+        self._pool = ThreadPoolExecutor(max_workers=START_WORKERS, thread_name_prefix="jetjob-start")
+        self._starting: Dict[int, Any] = {}                    # 背景建 worktree＋開行程中的單：id → Future
 
     @property
     def cfg(self):
@@ -130,13 +134,15 @@ class JobRunner:
             self._scan()
         self._collect_reports()
         self.started_last_step = 0
+        self._collect_starts()
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
             try:
                 if r["status"] == "queued":
-                    if self.started_last_step >= MAX_STARTS_PER_STEP:
-                        continue                         # 這輪開夠了，先讓主迴圈處理寫入佇列，下一輪（0.5 秒後）再開
-                    if self._maybe_start(r):
-                        self.started_last_step += 1
+                    if r["id"] in self._starting:          # 背景還在檢出：租約照樣心跳，別被當成沒人用收回
+                        con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'",
+                                    (self.s.clock(), r["lease_id"]))
+                        continue
+                    self._maybe_start(r)
                 else:
                     self._poll(r)
             except Exception as e:
@@ -300,6 +306,7 @@ class JobRunner:
             self._report(r["id"], json.loads(r["report"]))
 
     def _maybe_start(self, r):
+        """租約拿到核了就把「建 worktree＋開行程」丟背景；主迴圈不等，下一輪 _collect_starts 收結果寫資料庫。"""
         con = self.s.con
         lease = con.execute("SELECT * FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
         if lease is None or lease["status"] in ("cancelled", "expired", "lost", "released"):
@@ -309,35 +316,69 @@ class JobRunner:
             return
         spec = json.loads(r["spec"])
         cores = [int(x) for x in lease["cores"].split(",")]
-        ctx = self.s.repo.worktree(r["target_sha"])
-        wd = ctx.__enter__()
         d = os.path.join(self.cfg.state_dir, "jetjobs", str(r["id"]))
-        os.makedirs(d, exist_ok=True)
-        log_p = os.path.join(d, "output.log")
-        lf = open(log_p, "wb")
         env = dict(os.environ)
         env.update(dict(self.cfg.job_env))
         env.update(spec["env"])
         env.update({"JET_CORES": ",".join(map(str, cores)), "JET_NCORES": str(len(cores)),
                     "JET_JOB": r["name"], "JET_JOB_ID": str(r["id"])})
-        cs = set(cores)
+        self._starting[r["id"]] = self._pool.submit(self._prepare, r["target_sha"], spec["cmd"], env, set(cores), d)
+
+    def _prepare(self, sha, cmd, env, cs, d):
+        """背景執行緒：不碰資料庫。回傳 (ctx, wd, proc, lf, log_p, 錯誤)。"""
+        ctx = self.s.repo.worktree(sha)
+        wd = ctx.__enter__()
+        os.makedirs(d, exist_ok=True)
+        log_p = os.path.join(d, "output.log")
+        lf = open(log_p, "wb")
         try:
-            proc = subprocess.Popen(spec["cmd"], cwd=wd, env=env, stdout=lf, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(cmd, cwd=wd, env=env, stdout=lf, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
                                     preexec_fn=lambda: os.sched_setaffinity(0, cs))
         except Exception as e:
             lf.close()
             ctx.__exit__(None, None, None)
-            self._finish(r, "infra", None, f"指令開不起來：{e}")
-            return
-        self.procs[r["id"]], self.ctx[r["id"]], self.logs[r["id"]] = proc, ctx, lf
-        now = self.s.clock()
-        con.execute("UPDATE leases SET pgid=?, heartbeat_at=? WHERE id=?", (proc.pid, now, r["lease_id"]))
-        con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
-                    (now, proc.pid, wd, log_p, lease["cores"], r["id"]))
-        if r["board_id"]:
-            self._report_async(r["id"], {"id": r["board_id"], "status": "running", "ran_sha": r["target_sha"]})
-        return True
+            return None, None, None, None, None, e
+        return ctx, wd, proc, lf, log_p, None
+
+    def _collect_starts(self) -> None:
+        con = self.s.con
+        for rid, fut in list(self._starting.items()):
+            if not fut.done():
+                continue
+            del self._starting[rid]
+            r = con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
+            try:
+                ctx, wd, proc, lf, log_p, err = fut.result()
+            except Exception as e:                       # 建 worktree 失敗
+                if r is not None:
+                    self._finish(r, "infra", None, f"排隊器內部錯誤：{type(e).__name__}: {str(e)[:200]}")
+                continue
+            if r is None:
+                continue
+            if err is not None:
+                self._finish(r, "infra", None, f"指令開不起來：{err}")
+                continue
+            lease = con.execute("SELECT * FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
+            if r["status"] != "queued" or lease is None or lease["status"] != "granted":   # 檢出中被取消／收回
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+                lf.close()
+                ctx.__exit__(None, None, None)
+                if r["status"] == "queued":
+                    self._finish(r, "infra", None, f"租約沒拿到核：{lease['end_reason'] if lease else '不見了'}")
+                continue
+            self.procs[rid], self.ctx[rid], self.logs[rid] = proc, ctx, lf
+            now = self.s.clock()
+            con.execute("UPDATE leases SET pgid=?, heartbeat_at=? WHERE id=?", (proc.pid, now, r["lease_id"]))
+            con.execute("UPDATE jetjobs SET status='running', started_at=?, pgid=?, workdir=?, log_path=?, cores=? WHERE id=?",
+                        (now, proc.pid, wd, log_p, lease["cores"], rid))
+            self.started_last_step += 1
+            if r["board_id"]:
+                self._report_async(rid, {"id": r["board_id"], "status": "running", "ran_sha": r["target_sha"]})
 
     def _poll(self, r):
         con = self.s.con
@@ -375,10 +416,7 @@ class JobRunner:
         wd = r["workdir"]
         if wd and ctx is not None:
             files.update(_artifacts(wd, spec.get("artifacts", []), self.cfg.jobs_max_artifact_kb))
-            try:
-                ctx.__exit__(None, None, None)
-            except Exception:
-                pass
+            self._pool.submit(_quiet_exit, ctx)          # 刪 worktree 也丟背景（一個約 1 秒，一批單同時跑完會卡主迴圈）
         if r["lease_id"]:
             L._end(con, r["lease_id"], "released", now, "工作結束")
         started = r["started_at"]
@@ -415,11 +453,20 @@ class JobRunner:
                 log.info("工作分支 %s 沒刪：%s", r["name"], e)
 
     def shutdown(self):
+        self._pool.shutdown(wait=True)
+        self._collect_starts()                    # 剛開起來還沒登記的行程也要殺
         for rid, p in list(self.procs.items()):
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _quiet_exit(ctx) -> None:
+    try:
+        ctx.__exit__(None, None, None)
+    except Exception:
+        pass
 
 
 def _text_or_b64(data: bytes) -> Dict[str, str]:

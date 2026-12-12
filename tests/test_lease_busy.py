@@ -91,16 +91,30 @@ class BatchStartTest(tj.JobBase):
         tj.sh(self.dev, "push", "-q", "origin", "dev/x")
         tj.sh(self.dev, "checkout", "-q", "main")
 
-    def test_starts_capped_per_step(self):
-        for i in range(3):
+    def test_slow_checkout_does_not_block_step(self):
+        """建 worktree 丟背景：一張檢出 1 秒、同時 4 張（池子 4 核），主迴圈每輪仍不等檢出，4 張幾乎同時開跑。"""
+        real = self.repo.worktree
+
+        def slow(sha):
+            time.sleep(1.0)
+            return real(sha)
+        self.repo.worktree = slow
+        for i in range(4):
             self.b.jobs.append({"id": f"C{i}", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 60}})
         self.addCleanup(self.s.jetjobs.shutdown)
-        counts = []
-        for _ in range(4):
-            self.step()
-            counts.append(self.con.execute("SELECT COUNT(*) FROM jetjobs WHERE status='running'").fetchone()[0])
-        self.assertEqual(counts[1], jetjobs.MAX_STARTS_PER_STEP)              # 第一輪排租約；第二輪三張都拿到核，也只開 2 張
-        self.assertEqual(counts[-1], 3)                                       # 下一輪接著開剩下的
+        longest, t_end = 0.0, time.time() + 10
+        while time.time() < t_end:
+            t0 = time.time()
+            self.repo.fetch()
+            self.s.leases.step()
+            self.s.jetjobs.step()
+            longest = max(longest, time.time() - t0)
+            if self.con.execute("SELECT COUNT(*) FROM jetjobs WHERE status='running'").fetchone()[0] == 4:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM jetjobs WHERE status='running'").fetchone()[0], 4)
+        self.assertLess(longest, 0.8)                      # 主迴圈沒在等 1 秒的檢出
+        self.assertLess(time.time() - (t_end - 10), 4.0)   # 4 張平行檢出，不是 4 秒排隊
 
     def test_scan_caps_new_jobs_and_fetches_branch_once(self):
         for i in range(6):
