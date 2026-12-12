@@ -309,9 +309,12 @@ class CliRunTest(unittest.TestCase):
         with Running(env, factory) as r:
             rc = cli.main(["lease", "run", "--url", r.url, "--write-key-file", env["wk"], "--owner", "t",
                            "--cores", "2", "--est", "5", "--", "python3", "-c",
-                           f"import os;open({out!r},'w').write(','.join(map(str,sorted(os.sched_getaffinity(0)))))"])
+                           f"import os;open({out!r},'w').write(','.join(map(str,sorted(os.sched_getaffinity(0))))+'|'+os.environ.get('JET_CORES','')+'|'+os.environ.get('JET_NCORES',''))"])
             self.assertEqual(rc, 0)
-            aff = [int(x) for x in open(out).read().split(",")]
+            aff_s, jet_cores, jet_n = open(out).read().split("|")
+            self.assertEqual(jet_cores, aff_s)                         # 指令拿得到租到的核（JET_CORES），跟實際綁的一樣
+            self.assertEqual(jet_n, "2")
+            aff = [int(x) for x in aff_s.split(",")]
             self.assertEqual(len(aff), 2)
             self.assertTrue(set(aff) <= {92, 93, 94, 95})
             from jet.client import Client

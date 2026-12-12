@@ -530,8 +530,10 @@ def _lease_run(c, lid: int, cores, command) -> int:
         raise ClientError("沒給要跑的指令（jet lease run ... -- <指令>）")
     import resource
     cs = set(cores)
+    # 跟執行器、看板單同一套：租到的核用 JET_CORES／JET_NCORES 告訴指令（已 sched_setaffinity 綁好），指令不用自己再綁
+    env = dict(os.environ, JET_CORES=",".join(str(x) for x in sorted(cs)), JET_NCORES=str(len(cs)), JET_LEASE_ID=str(lid))
     ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=lambda: os.sched_setaffinity(0, cs))
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True, preexec_fn=lambda: os.sched_setaffinity(0, cs))
     rc = None
     try:
         try:
