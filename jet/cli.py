@@ -601,6 +601,55 @@ def _lease_run(c, lid: int, cores, command) -> int:
     return rc
 
 
+def cmd_compose(args):
+    """乾跑疊卡＋重產：借主行程的 bare 鏡像（不改設定、不 fetch、不推 ref、不碰狀態庫與鎖）。"""
+    import json as _json
+    import tempfile
+    from .gitops import GitRepo
+    if not args.dry_run:
+        print("目前只支援 --dry-run", file=sys.stderr)
+        return 2
+    path = _cfg_path(args)
+    cfg = config.load(path)
+    wd = args.work_dir or cfg.work_dir
+    if not os.path.isabs(wd) and not os.path.isdir(os.path.join(wd, "mirror.git")):
+        wd = os.path.join(os.path.dirname(os.path.abspath(path)), wd)
+    mirror = os.path.join(wd, "mirror.git")
+    if not os.path.isdir(mirror):
+        print(f"找不到鏡像：{mirror}", file=sys.stderr)
+        return 2
+    tmp = tempfile.mkdtemp(prefix="jet_compose_")
+    try:
+        repo = GitRepo.attach(mirror, tmp, cfg.git_timeout_s)
+        repo.regen = config.regen_cfg(cfg)
+        res = repo.compose_dry(args.onto, args.branch, args.merge_base)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+        if 'repo' in locals():
+            repo._git("worktree", "prune", check=False)
+    if args.json:
+        print(_json.dumps(res, ensure_ascii=False, indent=1))
+    else:
+        print(f"ONTO {res['onto'][:12]}  BRANCH {res['branch'][:12]}  MERGE_BASE {res['merge_base'][:12]}")
+        if res.get("conflicts"):
+            print("撞檔：" + "、".join(res["conflicts"]))
+        if res.get("tree"):
+            print(f"REPLAY_TREE {res['tree']}")
+            print(f"STACKED {res['stacked']}")
+        for l in res.get("regen_log", []):
+            print("  regen| " + l)
+        if not res["ok"]:
+            print("FAIL " + res["why"])
+        else:
+            print(f"REGEN {'有變動' if res['regen'] else '沒變動'}  FINAL {res['final']}")
+            for f in res["changed"]:
+                print("  變動 " + f)
+            if res.get("stat"):
+                print(res["stat"])
+    return 0 if res["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="jet", description="合併佇列加測試調度器")
     common = argparse.ArgumentParser(add_help=False)
@@ -649,6 +698,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--prio", default="normal", choices=["urgent", "selftest", "normal", "background"])
     sp.add_argument("--note"); sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")
     sp.add_argument("--wait-s", type=float, default=0, help="最多等幾秒（0＝一直等）"); sp.add_argument("--all", action="store_true", help="list：含已結束的")
+    sp = add("compose", cmd_compose, "乾跑：把一個提交疊到另一個上、照 compose.regen 重產，印結果（不推任何 ref）")
+    sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--onto", required=True); sp.add_argument("--branch", required=True)
+    sp.add_argument("--merge-base"); sp.add_argument("--work-dir", help="主行程的 work_dir（預設設定檔的 paths.work_dir）")
     add("serve", cmd_serve, "啟動排隊器主行程")
     sp = sub.add_parser("cores", help="印出設定檔裡的核池（pool／background／main／forbidden）"); sp.add_argument("path"); sp.set_defaults(fn=cmd_cores)
     sp = sub.add_parser("check-config", help="檢查設定檔格式"); sp.add_argument("path"); sp.set_defaults(fn=cmd_check_config)
