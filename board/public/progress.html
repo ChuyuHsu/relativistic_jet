@@ -35,6 +35,8 @@ let tok = readToken();
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const tpe = t => t ? new Date(t * 1000).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
+const STAGE_ORDER = ['reviewing', 'selftesting', 'rejected', 'developing'];
+const stageRank = c => { const s = c.stage === 'batching' ? 'selftesting' : c.stage; const i = STAGE_ORDER.indexOf(s); return i < 0 ? STAGE_ORDER.length : i };
 // 停在這階段從什麼時候起算
 function since(c) {
   const s = c.stage;
@@ -46,11 +48,16 @@ function since(c) {
 }
 async function gj(u) { const r = await fetch(u, { headers: { authorization: 'Bearer ' + tok }, cache: 'no-store' }); if (r.status === 401) throw 401; return r.ok ? r.json() : null }
 function render(d, nowS) {
-  const cards = (d.cards || []).filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
-  $('cards').innerHTML = cards.length ? cards.slice(0, MAX_ROWS).map(c => {
+  const live = (d.cards || []).filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
+  // 待認領不逐行列，只在塊尾一行；其餘照階段順序，同階段最近有動的在前
+  const unclaimed = live.filter(c => c.stage === 'new').length;
+  const moved = c => Math.max(c.updated_at || 0, since(c) || 0);
+  const cards = live.filter(c => c.stage !== 'new').sort((a, b) => stageRank(a) - stageRank(b) || moved(b) - moved(a));
+  const tail = unclaimed ? `<div class="m">待認領 ${unclaimed} 張</div>` : '';
+  $('cards').innerHTML = (cards.length ? cards.slice(0, MAX_ROWS).map(c => {
     const min = Math.max(0, Math.round((nowS - (since(c) || nowS)) / 60));
     return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span class="s">${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span></div>`;
-  }).join('') + (cards.length > MAX_ROWS ? `<div class="m">還有 ${cards.length - MAX_ROWS} 張</div>` : '') : '<div class="m">沒有進行中的卡</div>';
+  }).join('') + (cards.length > MAX_ROWS ? `<div class="m">還有 ${cards.length - MAX_ROWS} 張</div>` : '') : (unclaimed ? '' : '<div class="m">沒有進行中的卡</div>')) + tail;
   const lp = (d.workflow && d.workflow.loop) || {};
   const sha = lp.main_sha || lp.running_sha || '';
   const res = lp.state === 'running' ? `<span class="wait">跑著</span>（上次 ${esc(lp.previous_result ?? '—')}）` : `<span class="${lp.last_result === 'green' ? 'ok' : 'bad'}">${esc(lp.last_result ?? lp.state ?? '—')}</span>`;

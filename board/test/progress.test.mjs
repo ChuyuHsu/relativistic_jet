@@ -60,3 +60,22 @@ test('頁面：超過 8 張只列 8 張加「還有 N 張」；沒有等使用�
   assert.match(els.cards.innerHTML, /還有 3 張/);
   assert.equal(els['b-waiting'].hidden, true);
 });
+
+test('頁面排序：審查中→自測→退回→做中，同階段最近有動的在前；待認領只一行總數', () => {
+  const { els, render } = page();
+  const c = (id, stage, t) => ({ id, stage, title: id, updated_at: N - t, submitted_at: N - t, claimed_at: N - t, phase_at: N - t, rejected_at: N - t, created_at: N - t });
+  const cards = [c('D1', 'developing', 900), c('N1', 'new', 10), c('R2', 'reviewing', 500), c('X1', 'rejected', 50), c('D2', 'developing', 60), c('N2', 'new', 20),
+    c('S1', 'selftesting', 3000), c('N3', 'new', 30), c('R1', 'reviewing', 100), c('D3', 'developing', 9000), c('N4', 'new', 40), c('N5', 'new', 50), c('N6', 'new', 60)];
+  render({ ...fake(0, {}), cards }, N);
+  const ids = [...els.cards.innerHTML.matchAll(/<b>([^<]*)<\/b>/g)].map(m => m[1]);
+  assert.deepEqual(ids, ['R1', 'R2', 'S1', 'X1', 'D2', 'D1', 'D3']);
+  assert.match(els.cards.innerHTML, /待認領 6 張/);
+  assert.doesNotMatch(els.cards.innerHTML, /還有/);
+});
+
+test('頁面：只有待認領時不寫「沒有進行中的卡」，只寫總數', () => {
+  const { els, render } = page();
+  render({ ...fake(0, {}), cards: [{ id: 'N', stage: 'new', created_at: N }] }, N);
+  assert.equal((els.cards.innerHTML.match(/card-row/g) || []).length, 0);
+  assert.match(els.cards.innerHTML, /待認領 1 張/);
+});
