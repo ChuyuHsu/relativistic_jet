@@ -140,6 +140,9 @@ class SelftestMixin:
                 why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
                 if getattr(res, "empty", None):
                     why = "壓合結果是空的（內容已在 main？不測也不合）"
+                fails = getattr(res, "failed", None) or {}
+                if fails:
+                    why = fails[min(fails)]
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue

@@ -95,6 +95,7 @@ class Config:
     relative_value_re: str = r"ms=(\d+(?:\.\d+)?)"   # 從項目摘要抽出數字的正規式（第 1 組）
     recheck_red: bool = True          # 自測紅時，先把新紅項放在乾淨 main 上單獨重跑；main 也紅就不算這張卡的錯
     order: str = "parallel"           # review_first＝先審後測；parallel＝不分先後
+    compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
 
 
@@ -245,6 +246,7 @@ def parse(d: dict) -> Config:
         relative_keep=int(pol.get("relative_keep", 5)),
         relative_value_re=str(pol.get("relative_value_re", r"ms=(\d+(?:\.\d+)?)")),
         source=_parse_source(d.get("source")),
+        compose_regen=_parse_regen((d.get("compose") or {}).get("regen")),
     )
     _validate(cfg)
     return cfg
@@ -279,6 +281,36 @@ def _parse_source(e):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
             raise ConfigError(f"source.{k} 必須 > 0")
     return out
+
+
+def _parse_regen(e):
+    if e is None:
+        return None
+    if not isinstance(e, dict):
+        raise ConfigError("compose.regen 必須是物件")
+    cmd, paths = e.get("cmd"), e.get("paths")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+        raise ConfigError("compose.regen.cmd 必須是非空字串陣列")
+    if not isinstance(paths, list) or not paths or not all(
+            isinstance(x, str) and x and not os.path.isabs(x) and ".." not in x.split("/") and not any(ch in x for ch in "*?[")
+            for x in paths):
+        raise ConfigError("compose.regen.paths 必須是非空的相對檔名陣列（不用萬用字元）")
+    t = e.get("timeout_s", 180)
+    if not isinstance(t, (int, float)) or t <= 0:
+        raise ConfigError("compose.regen.timeout_s 必須是正數")
+    msg = e.get("message", "排隊器：重產產生檔")
+    if not isinstance(msg, str) or not msg.strip():
+        raise ConfigError("compose.regen.message 必須是非空字串")
+    return {"cmd": list(cmd), "paths": list(paths), "timeout_s": float(t), "message": msg.strip()}
+
+
+def regen_cfg(cfg):
+    """Config → gitops.RegenCfg（沒設回 None）。"""
+    r = getattr(cfg, "compose_regen", None)
+    if not r:
+        return None
+    from .gitops import RegenCfg
+    return RegenCfg(list(r["cmd"]), list(r["paths"]), float(r["timeout_s"]), r.get("message", RegenCfg.message))
 
 
 def _validate(c: Config) -> None:

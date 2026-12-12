@@ -44,6 +44,20 @@ class StackResult:
     kept: List[int]        # 疊進去的項目在輸入裡的位置（跟前面撞檔的被略過）
     prefixes: List[str]    # prefixes[i]＝疊完 kept[0..i] 之後的提交 sha
     empty: List[int] = field(default_factory=list)   # 壓出來內容是空的（跟前一個 tree 一樣）的項目位置：不算疊進去，呼叫端不准標已合入
+    failed: Dict[int, str] = field(default_factory=dict)   # 重產（compose.regen）失敗的項目位置 → 退回原因一行；不算疊進去
+    regen: Dict[int, str] = field(default_factory=dict)    # 有加「排隊器：重產」提交的項目位置 → 重產提交 sha（prefixes 已是它）
+
+
+@dataclass
+class RegenCfg:
+    """compose.regen：疊好之後在排隊器自己的 worktree 跑 cmd，只准改 paths 裡的檔；只在 paths 裡撞檔時取 main 那邊再重產。"""
+    cmd: List[str]
+    paths: List[str]
+    timeout_s: float = 180
+    message: str = "排隊器：重產產生檔"
+
+
+REGEN_MSG = RegenCfg.message
 
 
 class Repo(Protocol):
@@ -101,12 +115,70 @@ class GitRepo:
         self.wt_root = os.path.join(self.work_dir, "wt")
         self.squashed_tips: frozenset = frozenset()    # 已合入（squash）的分支當時的尖端，由排隊器每輪更新
         self.old_tips: dict = {}                       # 還沒合的父卡 → 它歷來的尖端；只在同一次 stack 裡對排在它後面的子卡有效
+        self.regen: Optional[RegenCfg] = None          # compose.regen；None＝舊行為
+        self._regen_cache: Dict[tuple, Tuple[Optional[str], str]] = {}
+        self.regen_log: List[str] = []                 # 最近一次重產的輸出（乾跑印用）
         self._check_version()
         os.makedirs(self.work_dir, exist_ok=True)
         if not os.path.isdir(self.mirror):
             self._git("init", "--bare", "-q", self.mirror, cwd=self.work_dir)
         self._git("remote", "remove", "origin", check=False)
         self._git("remote", "add", "origin", remote)
+
+    @classmethod
+    def attach(cls, mirror: str, wt_root: str, timeout_s: float = 900) -> "GitRepo":
+        """借用一個現成的 bare 鏡像（乾跑用）：不改它的 remote 設定、不 fetch；worktree 開在 wt_root（不在主行程的 wt 底下，
+        主行程清 worktree 時不會動到）。只會往鏡像加物件（壓合／重產提交），不寫任何 ref。"""
+        self = cls.__new__(cls)
+        self.timeout_s, self.fetch_timeout_s = timeout_s, timeout_s
+        self.remote, self.main, self.patterns = "", "main", ["*"]
+        self.mirror = os.path.abspath(mirror)
+        self.work_dir = os.path.abspath(wt_root)
+        self.wt_root = os.path.join(self.work_dir, "wt")
+        self.squashed_tips, self.old_tips = frozenset(), {}
+        self.regen, self._regen_cache, self.regen_log = None, {}, []
+        self._check_version()
+        os.makedirs(self.work_dir, exist_ok=True)
+        return self
+
+    def rev(self, rev: str) -> str:
+        """提交名（sha、分支名、origin/xx）→ 完整 sha。"""
+        for cand in (rev, f"refs/remotes/origin/{rev}"):
+            r = self._git("rev-parse", "--verify", "-q", cand + "^{commit}", check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        raise GitError(f"找不到提交：{rev}")
+
+    def compose_dry(self, onto: str, branch: str, merge_base: Optional[str] = None) -> Dict[str, object]:
+        """乾跑：把 branch 疊到 onto（可指定共同祖先），照 compose.regen 重產；不推任何 ref。"""
+        onto, branch = self.rev(onto), self.rev(branch)
+        mb = self.rev(merge_base) if merge_base else self._merge_base(branch, onto)
+        res: Dict[str, object] = {"onto": onto, "branch": branch, "merge_base": mb, "conflicts": []}
+        tree = self._merge_tree(onto, branch, mb)
+        if tree is None:
+            r = self._git(*self._attr(onto), "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                          f"--merge-base={mb}", onto, branch, check=False)
+            res["conflicts"] = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
+            tree = self._resolve_generated(onto, branch, mb) if self.regen is not None else None
+        if tree is None:
+            res.update(ok=False, why="撞檔（不全在重產清單內）")
+            return res
+        when = self._out("log", "-1", "--format=%cI", branch)
+        env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        sq = self._out("commit-tree", tree, "-p", onto, "-m", "乾跑：疊好\n", env=env)
+        res.update(tree=tree, stacked=sq)
+        if self.regen is None:
+            res.update(ok=True, regen=False, changed=[], final=sq)
+            return res
+        new, why = self.regen_commit(sq, env)
+        res["regen_log"] = list(self.regen_log)
+        if why:
+            res.update(ok=False, why=why, final=sq)
+            return res
+        changed = self.files_between(sq, new) if new != sq else []
+        res.update(ok=True, regen=new != sq, changed=changed, final=new,
+                   stat=self._out("show", "--stat", "--format=%H %s", new) if new != sq else "")
+        return res
 
     def commits_between(self, base: str, head: str) -> List[str]:
         """base 之後到 head 的提交（舊→新，只走第一親代）；讀不到回空。"""
@@ -332,7 +404,11 @@ class GitRepo:
         mb = self._merge_base_for(branch_sha, base_sha)
         if self._merge_tree(base_sha, branch_sha, mb) is not None:
             return False
-        return self._retry_plain_base(base_sha, branch_sha, mb) is None
+        if self._retry_plain_base(base_sha, branch_sha, mb) is not None:
+            return False
+        if getattr(self, "regen", None) is not None and self._resolve_generated(base_sha, branch_sha, mb) is not None:
+            return False                                   # 只撞在重產清單內的檔：合入時取 main 那邊再重產，不算撞檔
+        return True
 
     def _retry_plain_base(self, tip: str, branch_sha: str, used_mb: str) -> Optional[str]:
         """squashed_tips 挑出的共同祖先只對「疊卡的父被 squash」才對；分支歷史裡剛好有已合入分支的舊尖端
@@ -430,6 +506,8 @@ class GitRepo:
         prefixes: List[str] = []
         kept_heads: List[str] = []
         empty: List[int] = []
+        failed: Dict[int, str] = {}
+        regen: Dict[int, str] = {}
         chain_old: set = set()                     # 前面已疊進去的項目歷來的尖端（疊卡：父卡舊尖端）
         for i, (_name, b) in enumerate(items):
             # 已疊進去而且是這條祖先的分支（堆疊的父）：以最新的那個當共同祖先
@@ -442,6 +520,8 @@ class GitRepo:
             tree = self._merge_tree(tip, b, mb)
             if tree is None:
                 tree = self._retry_plain_base(tip, b, mb)     # 用「已合入分支舊尖端」當共同祖先算出撞檔時，再用普通 merge-base 算一次
+            if tree is None and getattr(self, "regen", None) is not None:
+                tree = self._resolve_generated(tip, b, mb)    # 撞檔全在重產清單內：取 main 那邊，等下重產
             if tree is None:
                 continue
             tip_tree = self._out("rev-parse", f"{tip}^{{tree}}")
@@ -457,11 +537,96 @@ class GitRepo:
             when = self._out("log", "-1", "--format=%cI", b)
             env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
             msg = f"{subject}\n\n壓合自 {b[:12]}\n"
-            tip = self._out("commit-tree", tree, "-p", tip, "-m", msg, env=env)
+            sq = self._out("commit-tree", tree, "-p", tip, "-m", msg, env=env)
+            if getattr(self, "regen", None) is not None:
+                new_tip, why = self.regen_commit(sq, env)
+                if why:
+                    failed[i] = why
+                    continue
+                if new_tip != sq:
+                    regen[i] = new_tip
+                sq = new_tip
+            tip = sq
             kept.append(i)
             prefixes.append(tip)
             kept_heads.append(b)
-        return StackResult(kept, prefixes, empty)
+        return StackResult(kept, prefixes, empty, failed, regen)
+
+    # ---- 重產（compose.regen） ----
+    def _in_regen_paths(self, f: str) -> bool:
+        rc = getattr(self, "regen", None)
+        return rc is not None and f in rc.paths
+
+    def _resolve_generated(self, tip: str, branch_sha: str, mb: str) -> Optional[str]:
+        """merge-tree 撞檔時：撞的檔全在重產清單內，就把這些檔換成 tip（main 那邊）的內容，回傳 tree；有一個在清單外回 None。"""
+        r = self._git(*self._attr(tip), "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                      f"--merge-base={mb}", tip, branch_sha, check=False)
+        if r.returncode != 1:
+            return None
+        lines = r.stdout.split("\n")
+        tree, files = lines[0].strip(), sorted({x for x in lines[1:] if x.strip()})
+        if not files or not all(self._in_regen_paths(f) for f in files):
+            return None
+        idx = os.path.join(self.work_dir, f"regen_idx_{uuid.uuid4().hex[:8]}")
+        env = {"GIT_INDEX_FILE": idx}
+        try:
+            self._git("read-tree", tree, env=env)
+            for f in files:
+                blob = self._blob(tip, f)
+                if blob is None:
+                    self._git("update-index", "--force-remove", "--", f, env=env)
+                else:
+                    mode = self._out("ls-tree", tip, "--", f).split()[0]
+                    self._git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{f}", env=env)
+            return self._out("write-tree", env=env)
+        finally:
+            if os.path.exists(idx):
+                os.remove(idx)
+
+    def regen_commit(self, sha: str, env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+        """在 sha 的 worktree 跑重產。回傳 (新尖端, 退回原因)：沒變動回 (sha, "")；有變動且全在清單內回 (重產提交, "")；
+        失敗或改到清單外回 (sha, 原因)。同一輸入結果固定（提交者、時間跟著壓合提交），所以有快取。"""
+        rc = getattr(self, "regen", None)
+        if rc is None:
+            return sha, ""
+        if not hasattr(self, "_regen_cache"):
+            self._regen_cache = {}
+        key = (sha, tuple(rc.cmd), tuple(rc.paths), rc.message)
+        if key in self._regen_cache:
+            new, why = self._regen_cache[key]
+            return (new or sha), why
+        if env is None:
+            when = self._out("log", "-1", "--format=%cI", sha)
+            env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        new, why = sha, ""
+        with self.worktree(sha) as wt:
+            try:
+                p = subprocess.run(list(rc.cmd), cwd=wt, capture_output=True, text=True, timeout=rc.timeout_s,
+                                   start_new_session=True)
+                out = (p.stdout or "") + (p.stderr or "")
+                code = p.returncode
+            except subprocess.TimeoutExpired:
+                out, code = f"逾時（{rc.timeout_s:.0f} 秒）", -1
+            except OSError as e:
+                out, code = str(e), -1
+            self.regen_log = out.splitlines()
+            if code != 0:
+                last = next((l for l in reversed(self.regen_log) if l.strip()), f"rc={code}")
+                why = f"重產失敗：{last.strip()[:300]}"
+            else:
+                st = self._git("status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=wt).stdout
+                changed = sorted({e[3:] for e in st.split("\0") if len(e) > 3 and e[2] == " "})
+                outside = [f for f in changed if not self._in_regen_paths(f)]
+                if outside:
+                    why = "重產改到清單外的檔：" + "、".join(outside[:5])
+                elif changed:
+                    self._git("add", "-A", "--", *changed, cwd=wt)
+                    tree = self._out("write-tree", cwd=wt)
+                    new = self._out("commit-tree", tree, "-p", sha, "-m", rc.message + "\n", env=env)
+        self._regen_cache[key] = (new, why)
+        if len(self._regen_cache) > 256:
+            self._regen_cache.pop(next(iter(self._regen_cache)))
+        return new, why
 
     # ---- worktree ----
     def worktree(self, sha: str) -> "_Worktree":

@@ -66,6 +66,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                  resources_ok: Optional[Callable[[], bool]] = None,
                  foreign_busy=_foreign_busy, async_fetch: bool = False, source=None):
         self.cfg, self.con, self.repo, self.executor = cfg, con, repo, executor
+        self._apply_regen(cfg)
         self.clock = clock
         self.resources_ok = resources_ok or (lambda: default_resources_ok(cfg))
         self.foreign_busy = foreign_busy
@@ -323,9 +324,22 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self.pool = make_pool(cfg)
             self.pool.busy = {c for c in old.busy if c in set(self.pool.all)}
         self.cfg = cfg
+        self._apply_regen(cfg)
         t = getattr(self.executor, "test_cmd", None)
         if t is not None:
             self.executor.test_cmd = list(cfg.test_cmd)
+
+    def _apply_regen(self, cfg):
+        """compose.regen 交給 git 層（疊好的提交自動重產）；沒設就是 None＝舊行為。"""
+        if hasattr(self.repo, "regen"):
+            from .config import regen_cfg
+            self.repo.regen = regen_cfg(cfg)
+
+    @staticmethod
+    def _stack_why(res, i, default):
+        """疊不上的原因：重產失敗的用重產原因，其他照舊。"""
+        f = getattr(res, "failed", None) or {}
+        return f.get(i, default)
 
     # ---------- 一輪 ----------
     # ---------- 可觀測性：狀態寫進 meta，/status 與 jet doctor 讀得到 ----------
@@ -1127,8 +1141,9 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             return
         res = self.repo.stack(main, [(r["name"], r["head_sha"])])
         if len(res.kept) != 1:
-            store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason="疊不上 main（撞檔）")
-            store.add_event(c, "conflict", r["name"], "純文件疊不上 main")
+            why = self._stack_why(res, 0, "疊不上 main（撞檔）")
+            store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
+            store.add_event(c, "conflict", r["name"], "純文件" + why)
             return
         try:
             self.repo.fast_forward_main(res.prefixes[0], main)

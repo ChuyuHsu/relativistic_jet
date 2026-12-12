@@ -159,6 +159,9 @@ class BatchMixin:
             skipped = {cand[i]["name"] for i in range(len(cand)) if i not in kept}
             if not skipped:
                 break
+            for i, why in sorted((getattr(res, "failed", None) or {}).items()):
+                store.apply_event(c, cand[i]["name"], Event.CONFLICT_MAIN, reject_reason=why)   # 重產失敗：退回，不留下一批
+                store.add_event(c, "conflict", cand[i]["name"], "組批時" + why)
             # 略過的（跟同批撞檔）留下一批，連同它的子孫
             drop = set(skipped)
             grow = True
