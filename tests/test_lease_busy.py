@@ -102,6 +102,26 @@ class BatchStartTest(tj.JobBase):
         self.assertEqual(counts[1], jetjobs.MAX_STARTS_PER_STEP)              # 第一輪排租約；第二輪三張都拿到核，也只開 2 張
         self.assertEqual(counts[-1], 3)                                       # 下一輪接著開剩下的
 
+    def test_scan_caps_new_jobs_and_fetches_branch_once(self):
+        for i in range(6):
+            self.b.jobs.append({"id": f"F{i}", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.addCleanup(self.s.jetjobs.shutdown)
+        calls = []
+        real = self.repo._git
+
+        def spy(*a, **kw):
+            if a and a[0] == "fetch":
+                calls.append(a)
+            return real(*a, **kw)
+        self.repo._git = spy
+        self.s.jetjobs._scan_board()
+        n = self.con.execute("SELECT COUNT(*) FROM jetjobs").fetchone()[0]
+        self.assertEqual(n, jetjobs.MAX_NEW_PER_SCAN)                       # 一次最多收 4 張
+        self.assertEqual(len(calls), 1)                                      # 同分支只 fetch 一次
+        self.assertEqual(self.s.jetjobs._last_poll, 0.0)                     # 還有沒收的：下一輪馬上再領
+        self.s.jetjobs._scan_board()
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM jetjobs").fetchone()[0], 6)
+
     def test_running_report_does_not_block(self):
         slow = self.b
 

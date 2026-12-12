@@ -24,6 +24,7 @@ DEFAULT_CAPTURE = ["RESULT", "VERDICT", "FAIL", "SCRIPT ERROR", "PRESSURE_STAT"]
 MAX_CAPTURE_LINES = 400
 MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
 MAX_STARTS_PER_STEP = 2      # 一輪最多開幾張；開一張要建 worktree（約 4 秒），一次開 16 張會讓主迴圈卡一分多鐘、寫入佇列沒人處理
 
 
@@ -209,10 +210,16 @@ class JobRunner:
         except Exception as e:
             log.warning("領測試單失敗：%s", str(e)[:200])
             return
+        fetched: Dict[str, bool] = {}       # 同一輪同一分支只 fetch 一次（12-12 一次 16 張同分支，逐張 fetch 讓主迴圈卡 40 秒）
+        taken = 0
         for j in jobs:
             bid = str(j.get("id") or "")
             if not bid or con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'", (bid,)).fetchone():
                 continue
+            if taken >= MAX_NEW_PER_SCAN:
+                self._last_poll = 0.0               # 還有沒收的：下一輪馬上再領，不等 jobs_poll_s
+                break
+            taken += 1
             branch, commit = j.get("branch"), j.get("commit")
             name = str(branch or commit or bid)[:100]
             try:
@@ -222,7 +229,9 @@ class JobRunner:
                 else:
                     if not (isinstance(branch, str) and NAME_RE.match(branch)):
                         raise SpecError("branch 格式不對")
-                    repo._git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
+                    if branch not in fetched:
+                        repo._git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", check=False)
+                        fetched[branch] = True
                     target = repo._out("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")
                 if not target:
                     raise SpecError(f"找不到 {branch or commit}")
