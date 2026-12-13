@@ -96,6 +96,15 @@ class T(unittest.TestCase):
         self.assertIn("保底", g.why_low())
         self.assertIsNone(self.guard(disk_quota_mb=0).why_low())
 
+    def test_measure_paths_glob_dedup(self):
+        for n in ("wt_a", "wt_b"):
+            os.makedirs(os.path.join(self.tmp, "p", n))
+        g = self.guard(disk_measure_paths=[os.path.join(self.tmp, "p", "wt_*"), os.path.join(self.tmp, "p"),
+                                           os.path.join(self.tmp, "p", "wt_a")])
+        self.assertEqual(g.measure_paths(), [os.path.join(self.tmp, "p")])
+        g2 = self.guard(disk_measure_paths=[os.path.join(self.tmp, "p", "wt_*")])
+        self.assertEqual([os.path.basename(x) for x in g2.measure_paths()], ["wt_a", "wt_b"])
+
     def test_mentions(self):
         self.assertTrue(_in_use_by_procs("/a/wt_1", ["/a/wt_1"]))
         self.assertTrue(_in_use_by_procs("/a/wt_1", ["x --path=/a/wt_1/game"]))

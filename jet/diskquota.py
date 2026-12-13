@@ -139,7 +139,14 @@ class DiskGuard:
         return self.quota_mb > 0
 
     def measure_paths(self) -> List[str]:
-        return [os.path.abspath(os.path.expanduser(p)) for p in (self.cfg.disk_measure_paths or [self.wt_root])]
+        out: List[str] = []
+        for g in self.cfg.disk_measure_paths or [self.wt_root]:
+            g = os.path.expanduser(g)
+            for p in (sorted(glob.glob(g)) if glob.has_magic(g) else [g]):
+                p = os.path.abspath(p)
+                if p not in out:
+                    out.append(p)
+        return [p for p in out if not any(p.startswith(q + os.sep) for q in out)]   # 子路徑不重複算
 
     # ---------- 水位 ----------
     def why_low(self, path: str = "") -> Optional[str]:
