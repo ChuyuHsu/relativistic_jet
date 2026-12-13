@@ -102,13 +102,27 @@ class RequestTest(LeaseBase):
         self.mk(lease_aging_s=100)
         hog = self.op("lease", owner="hog", cores=8, est_s=6000, max_s=6000)["id"]
         self.s.tick()
-        old = self.op("lease", owner="old", cores=8, est_s=60, prio="background")["id"]
-        self.now += 250                                             # background 3 → 等 250 秒升兩級 → 1
-        new = self.op("lease", owner="new", cores=8, est_s=60, prio="normal")["id"]
+        old = self.op("lease", owner="old", cores=8, est_s=60, prio="normal")["id"]
+        self.now += 250                                             # normal 2 → 等 250 秒升兩級 → 0
+        new = self.op("lease", owner="new", cores=8, est_s=60, prio="selftest")["id"]
         self.op("lease-release", id=hog)
         self.s.tick()
         self.assertEqual(self.lease(old)["status"], "granted")
         self.assertEqual(self.lease(new)["status"], "waiting")
+
+    def test_background_never_ages(self):
+        self.mk(lease_aging_s=900)
+        hog = self.op("lease", owner="hog", cores=8, est_s=60000, max_s=60000)["id"]
+        self.s.tick()
+        bg = self.op("lease", owner="bg", cores=8, est_s=60, prio="background")["id"]
+        self.now += 3 * 3600                                        # 等 3 小時仍是 background
+        row = self.con.execute("SELECT * FROM leases WHERE id=?", (bg,)).fetchone()
+        self.assertEqual(leases._eff_prio(row, self.now, 900), leases.PRIOS["background"])
+        new = self.op("lease", owner="new", cores=8, est_s=60, prio="normal")["id"]
+        self.op("lease-release", id=hog)
+        self.s.tick()
+        self.assertEqual(self.lease(new)["status"], "granted")
+        self.assertEqual(self.lease(bg)["status"], "waiting")
 
     def test_too_big_is_cancelled(self):
         self.mk()
