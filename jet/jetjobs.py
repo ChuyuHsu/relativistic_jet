@@ -314,6 +314,10 @@ class JobRunner:
             return
         if lease["status"] != "granted":
             return
+        disk = getattr(self.s, "disk", None)
+        if disk is not None and disk.enabled and disk.why_low(self.cfg.state_dir):
+            con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'", (self.s.clock(), r["lease_id"]))
+            return                                    # 超額：先等清理，不開新 worktree（租約照心跳）
         spec = json.loads(r["spec"])
         cores = [int(x) for x in lease["cores"].split(",")]
         d = os.path.join(self.cfg.state_dir, "jetjobs", str(r["id"]))

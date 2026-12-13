@@ -41,6 +41,15 @@ class Config:
     baseline_history: int = 5
     min_free_mem_mb: int = 0
     min_free_disk_mb: int = 0
+    disk_quota_mb: int = 0              # 專案磁碟額度（MB）；>0 才開額度水位與自動清理，min_free_disk_mb 不再看
+    disk_measure_paths: List[str] = field(default_factory=list)   # 算專案用量的路徑；空＝只算 work_dir/wt
+    disk_idle_globs: List[str] = field(default_factory=list)      # 閒置可清的目錄（例：別處 worktree 的 game/.godot）
+    disk_target_ratio: float = 0.9      # 超額時清到 quota×這個比例
+    disk_floor_free_mb: int = 10240     # 整顆碟剩不到這麼多也算資源不足
+    disk_sweep_s: int = 600             # 多久清一輪
+    disk_min_age_s: int = 1800          # 最近這麼久內有人動過的目錄不清
+    disk_idle_age_s: int = 86400        # 閒置超過這麼久的 idle 目錄不管用量一律清
+    disk_idle_owner_up: int = 2         # idle 目錄往上幾層算「主人」（.godot→game→worktree）：主人有人在用就不動
     jobs_enabled: bool = False        # 輪詢 jetjob/* 測試工作分支
     jobs_pattern: str = "jetjob/*"
     jobs_results_branch: str = "ci/results"
@@ -146,6 +155,7 @@ def parse(d: dict) -> Config:
     paths = d.get("paths", {})
     cores = _need(d, "cores", dict)
     lim = d.get("limits", {})
+    dk = d.get("disk") or {}
     pol = d.get("policy", {})
     cmds = _need(d, "commands", dict)
     notify = d.get("notify", {})
@@ -191,6 +201,15 @@ def parse(d: dict) -> Config:
         baseline_history=lim.get("baseline_history", 5),
         min_free_mem_mb=lim.get("min_free_mem_mb", 0),
         min_free_disk_mb=lim.get("min_free_disk_mb", 0),
+        disk_quota_mb=int(dk.get("quota_mb", 0)),
+        disk_measure_paths=[str(x) for x in (dk.get("measure_paths") or [])],
+        disk_idle_globs=[str(x) for x in (dk.get("idle_globs") or [])],
+        disk_target_ratio=float(dk.get("target_ratio", 0.9)),
+        disk_floor_free_mb=int(dk.get("floor_free_mb", 10240)),
+        disk_sweep_s=int(dk.get("sweep_seconds", 600)),
+        disk_min_age_s=int(dk.get("min_age_seconds", 1800)),
+        disk_idle_age_s=int(dk.get("idle_age_seconds", 86400)),
+        disk_idle_owner_up=int(dk.get("idle_owner_up", 2)),
         lease_max_s=int(lim.get("lease_max_s", 7200)),
         jobs_enabled=bool((d.get("jobs") or {}).get("enabled", False)),
         jobs_pattern=str((d.get("jobs") or {}).get("pattern", "jetjob/*")),

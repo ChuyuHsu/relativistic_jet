@@ -220,3 +220,21 @@ du -sh $JET_HOME/work/mirror.git; ls -la $JET_HOME/work/mirror.git/objects/pack 
 執行器開測試時把環境變數 `JET_CORES`（分到的邏輯核清單，逗號分隔）與 `JET_NCORES`（個數）傳進去；`{ncores}` 佔位符是同一個數字。排隊器已用 `sched_setaffinity` 把整個測試群組（含所有子行程）綁在這些核上，**不會搶別的槽的核**；但程式自己決定開幾個執行緒時（例如遊戲引擎依「系統上線核數」而不是「可用核」開執行緒、或測試指令的 `-j`）可能開得比分到的多，造成槽內互搶、可執行行程過多。測試指令要用 `JET_NCORES` 決定 `-j` 與引擎執行緒數。
 
 `cores.max_selftest_slots_with_batch`（預設 0＝不另外限制）：有批測在跑或在等時，自測最多同時幾槽，是硬上限。
+
+## 磁碟額度與自動清理（`disk` 段）
+
+碟不只給排隊器用時，水位改看「這個專案用了多少」，不看整顆碟剩多少。設 `disk.quota_mb` 才開；開了以後 `limits.min_free_disk_mb` 不再看。
+
+```json
+"disk": {
+  "quota_mb": 204800,
+  "measure_paths": ["~/jet/work", "/path/to/project/tmp"],
+  "idle_globs": ["/path/to/project/tmp/wt_*/game/.godot"],
+  "target_ratio": 0.9, "floor_free_mb": 10240,
+  "sweep_seconds": 600, "min_age_seconds": 1800, "idle_age_seconds": 86400, "idle_owner_up": 2
+}
+```
+
+- 每 `sweep_seconds` 背景清一輪：排隊器 `work/wt` 底下沒有工作在用的 worktree 一律清；`idle_globs` 的目錄閒置超過 `idle_age_seconds` 一律清；用量還超過 `quota_mb×target_ratio` 就從最舊的閒置目錄清起。
+- 不動的：資料庫裡排隊中／執行中工作的目錄、有活行程 cwd 或指令列指到的目錄（`idle_globs` 往上 `idle_owner_up` 層一起看）、`min_age_seconds` 內有人改過的目錄。
+- 用量（`measure_paths` 的 du 總和）超過 `quota_mb`，或整顆碟剩不到 `floor_free_mb`，就不開新工作、看板單先等清理。狀態在 `/api/state` 的 `disk`。

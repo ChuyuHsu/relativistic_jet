@@ -44,7 +44,7 @@ def make_pool(cfg):
     return CorePool(cfg.pool, spread=cfg.spread, background=cfg.background)
 
 
-def default_resources_ok(cfg) -> bool:
+def default_resources_ok(cfg, disk=None) -> bool:
     try:
         if cfg.min_free_mem_mb:
             with open("/proc/meminfo") as f:
@@ -52,7 +52,10 @@ def default_resources_ok(cfg) -> bool:
                     if line.startswith("MemAvailable:"):
                         if int(line.split()[1]) // 1024 < cfg.min_free_mem_mb:
                             return False
-        if cfg.min_free_disk_mb:
+        if disk is not None and disk.enabled:
+            if disk.why_low(cfg.state_dir):
+                return False
+        elif cfg.min_free_disk_mb:
             os.makedirs(cfg.state_dir, exist_ok=True)
             if shutil.disk_usage(cfg.state_dir).free // (1 << 20) < cfg.min_free_disk_mb:
                 return False
@@ -68,7 +71,13 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self.cfg, self.con, self.repo, self.executor = cfg, con, repo, executor
         self._apply_regen(cfg)
         self.clock = clock
-        self.resources_ok = resources_ok or (lambda: default_resources_ok(cfg))
+        from .diskquota import DiskGuard
+        self.disk = DiskGuard(cfg, getattr(repo, "wt_root", os.path.join(cfg.work_dir, "wt")), clock=clock)
+        if hasattr(repo, "_remove_worktree"):
+            self.disk.remove_worktree = repo._remove_worktree
+        if self.disk.enabled and hasattr(executor, "disk_check"):
+            executor.disk_check = self.disk.why_low     # 額度開著：Executor 不再看整顆碟剩多少
+        self.resources_ok = resources_ok or (lambda: default_resources_ok(cfg, self.disk))
         self.foreign_busy = foreign_busy
         self.pool = make_pool(cfg)
         from .leases import LeaseBook
@@ -465,6 +474,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self._collect()
         self.leases.step()
         self._put("leases", self.leases.info())
+        self._disk_step()
         self.jetjobs.step()
         self._start_rechecks()
         self._reap_orphans()
@@ -495,6 +505,28 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             return
         self._batch_step()
         self._dispatch_selftests()
+
+    def _disk_protected(self) -> List[str]:
+        """還在用的工作目錄：資料庫裡排隊中／執行中的工作、記憶體裡的執行中工作、分類用的 main 檢出。"""
+        out = [j.workdir for j in self.jobs.values() if getattr(j, "workdir", None)]
+        for tbl in ("jetjobs", "runs"):
+            try:
+                out += [r[0] for r in self.con.execute(
+                    f"SELECT workdir FROM {tbl} WHERE status IN ('queued','running','pushing') AND workdir IS NOT NULL")]
+            except Exception:
+                pass
+        if self._cls_dir:
+            out.append(self._cls_dir)
+        return out
+
+    def _disk_step(self) -> None:
+        if not self.disk.enabled:
+            return
+        try:
+            self.disk.step(self._disk_protected())
+        except Exception:
+            log.exception("磁碟清理排程出錯")
+        self._put("disk", self.disk.info())
 
     def run_forever(self, interval: float = 2.0) -> None:
         while not self._stop:
