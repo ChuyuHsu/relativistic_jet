@@ -296,6 +296,23 @@ async function handleInner(req, env, ctx, gated = false) {
   let actor = String(body.actor ?? '').trim();
   if (write && path !== '/api/claim' && (!actor || actor.toLowerCase() === 'unknown')) return json({ error: 'actor 必填（誰做的），不能空白或 unknown' }, 400);
   if (path === '/api/claim') actor = actor && actor.toLowerCase() !== 'unknown' ? actor : String(body.owner || '').trim();
+  if (path === '/api/progress-note') {   // 進度看板頁的手寫欄（協調者寫）：release 最近 iOS 發版、focus 現在的重點、waiting_user 等使用者的事；存 meta 的 progress_note:<key>
+    const KEYS = ['release', 'focus', 'waiting_user'];
+    if (req.method === 'GET') {
+      const rows = (await db.prepare("SELECT key,value,updated_at FROM meta WHERE key IN ('progress_note:release','progress_note:focus','progress_note:waiting_user')").all()).results;
+      const out = {};
+      for (const k of KEYS) { const r = rows.find(x => x.key === 'progress_note:' + k); out[k] = r ? { text: r.value, actor: null, updated_at: r.updated_at } : null; }
+      for (const r of rows) { try { const v = JSON.parse(r.value); const k = r.key.slice(14); if (v && typeof v === 'object') out[k] = { text: v.text, actor: v.actor, updated_at: r.updated_at }; } catch { /* 舊值是純文字 */ } }
+      return json(out);
+    }
+    if (req.method === 'POST') {
+      const key = String(body.key ?? ''), text = String(body.text ?? '');
+      if (!KEYS.includes(key)) return json({ error: `key 只收 ${KEYS.join('、')}` }, 400);
+      if ([...text].length > 200) return json({ error: 'text 最多 200 字' }, 400);
+      await db.prepare("INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind('progress_note:' + key, JSON.stringify({ text, actor }), now()).run();
+      return json({ ok: true, key });
+    }
+  }
   // ---- 卡片動作（轉移表見 docs/CARD_FLOW.md）。表外的動作一律 409 並回現在的 stage；同一動作重送結果一樣。----
   if (req.method === 'POST' && (m = path.match(/^\/api\/cards\/([^/]+)\/(submit|reject|approve|revoke|retest)$/))) {
     const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();

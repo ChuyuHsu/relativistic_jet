@@ -1,0 +1,83 @@
+<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>進度</title>
+<style>
+:root{--bg:#f5f6f8;--surf:#fff;--fg:#14171f;--mut:#6a7080;--line:#e6e8ee;--red:#e5484d;--red-bg:#fdecec;--grn:#2f9e63;--amb:#d98a1a;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0d0f14;--surf:#171a22;--fg:#eceef4;--mut:#9aa1b2;--line:#262a35;--red:#ff6b70;--red-bg:#2d1a1c;--grn:#4ccb8a;--amb:#f0b04a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.35 -apple-system,BlinkMacSystemFont,"PingFang TC","Noto Sans TC",sans-serif;-webkit-text-size-adjust:100%}
+.wrap{max-width:560px;margin:0 auto;padding:8px 10px}
+header{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 6px}
+h1{font-size:18px;margin:0}.m{color:var(--mut);font-size:15px}
+section{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:6px 10px;margin:0 0 6px}
+section h2{font-size:15px;margin:0 0 2px;color:var(--mut);font-weight:600}
+.row{display:flex;gap:6px;white-space:nowrap;overflow:hidden}.row b{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}.row .t{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--mut)}.row .s{flex:none}
+.row.late{color:var(--red);background:var(--red-bg);border-radius:6px}
+.ok{color:var(--grn)}.bad{color:var(--red)}.wait{color:var(--amb)}
+</style></head><body><div class="wrap">
+<header><h1>進度</h1><span class="m" id="at"></span></header>
+<section id="b-cards"><h2>進行中的卡</h2><div id="cards"></div></section>
+<section id="b-main"><h2>main</h2><div id="main"></div></section>
+<section id="b-jobs"><h2>開發機</h2><div id="jobs"></div></section>
+<section id="b-release"><h2>最近 iOS 發版</h2><div id="release"></div></section>
+<section id="b-focus"><h2>現在的重點</h2><div id="focus"></div></section>
+<section id="b-waiting" hidden><h2>等你的事</h2><div id="waiting"></div></section>
+</div>
+<script>
+// 只讀現有 API 與 /api/progress-note；權杖處理照首頁：網址 #t= 記進瀏覽器（同一個 rt），沒有就問一次
+const MAX_ROWS = 8, LATE_MIN = 30, REFRESH_MS = 60000;
+const STAGE_ZH = { new: '待認領', developing: '做中', reviewing: '審查中', selftesting: '排隊器自測', batching: '排隊器自測', rejected: '退回', waiting_parent: '等父卡', dropping: '放棄待查' };
+function readToken() {
+  let tok = ''; try { tok = localStorage.getItem('rt') || '' } catch (e) {}
+  try { const q = new URLSearchParams(location.hash.slice(1)).get('t'); if (q) { tok = q; localStorage.setItem('rt', q); history.replaceState(null, '', location.pathname + location.search) } } catch (e) {}
+  return tok;
+}
+let tok = readToken();
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const tpe = t => t ? new Date(t * 1000).toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
+const STAGE_ORDER = ['reviewing', 'selftesting', 'rejected', 'developing'];
+const stageRank = c => { const s = c.stage === 'batching' ? 'selftesting' : c.stage; const i = STAGE_ORDER.indexOf(s); return i < 0 ? STAGE_ORDER.length : i };
+// 停在這階段從什麼時候起算
+function since(c) {
+  const s = c.stage;
+  if (s === 'rejected') return c.rejected_at || c.phase_at || c.updated_at;
+  if (s === 'reviewing') return c.submitted_at || c.updated_at;
+  if (s === 'selftesting' || s === 'batching') return c.phase_at || c.approved_at || c.updated_at;
+  if (s === 'new') return c.created_at;
+  return c.claimed_at || c.updated_at || c.created_at;
+}
+async function gj(u) { const r = await fetch(u, { headers: { authorization: 'Bearer ' + tok }, cache: 'no-store' }); if (r.status === 401) throw 401; return r.ok ? r.json() : null }
+function render(d, nowS) {
+  const live = (d.cards || []).filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
+  // 待認領不逐行列，只在塊尾一行；其餘照階段順序，同階段最近有動的在前
+  const unclaimed = live.filter(c => c.stage === 'new').length;
+  const moved = c => Math.max(c.updated_at || 0, since(c) || 0);
+  const cards = live.filter(c => c.stage !== 'new').sort((a, b) => stageRank(a) - stageRank(b) || moved(b) - moved(a));
+  const tail = unclaimed ? `<div class="m">待認領 ${unclaimed} 張</div>` : '';
+  $('cards').innerHTML = (cards.length ? cards.slice(0, MAX_ROWS).map(c => {
+    const min = Math.max(0, Math.round((nowS - (since(c) || nowS)) / 60));
+    return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span class="s">${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span></div>`;
+  }).join('') + (cards.length > MAX_ROWS ? `<div class="m">還有 ${cards.length - MAX_ROWS} 張</div>` : '') : (unclaimed ? '' : '<div class="m">沒有進行中的卡</div>')) + tail;
+  const lp = (d.workflow && d.workflow.loop) || {};
+  const sha = lp.main_sha || lp.running_sha || '';
+  const res = lp.state === 'running' ? `<span class="wait">跑著</span>（上次 ${esc(lp.previous_result ?? '—')}）` : `<span class="${lp.last_result === 'green' ? 'ok' : 'bad'}">${esc(lp.last_result ?? lp.state ?? '—')}</span>`;
+  $('main').innerHTML = `<div>頭 <b>${esc(String(sha).slice(0, 9) || '—')}</b>　閘門 ${tpe(lp.last_run_at || lp.previous_run_at)}</div><div>最近整輪 ${res}　連綠 <b>${d.perf ? d.perf.streak_green : '—'}</b></div>`;
+  const jobs = d.jobs || [], q = jobs.filter(j => j.status === 'queued'), run = jobs.filter(j => j.status === 'running');
+  const oldest = q.reduce((a, j) => Math.min(a, j.created_at), Infinity);
+  $('jobs').innerHTML = `排隊 <b>${q.length}</b>　跑著 <b>${run.length}</b>　最舊等 <b>${q.length ? Math.round((nowS - oldest) / 60) : 0}</b> 分`;
+  const n = d.notes || {}, txt = k => n[k] && n[k].text ? `${esc(n[k].text)} <span class="m">${tpe(n[k].updated_at)}</span>` : '<span class="m">還沒寫</span>';
+  $('release').innerHTML = txt('release'); $('focus').innerHTML = txt('focus');
+  const w = n.waiting_user && n.waiting_user.text; $('b-waiting').hidden = !w; $('waiting').innerHTML = w ? txt('waiting_user') : '';
+  $('at').textContent = '更新 ' + tpe(nowS);
+}
+async function load() {
+  try {
+    const [cards, workflow, perf, jobs, notes] = await Promise.all(['/api/cards', '/api/workflow', '/api/perf?n=30', '/api/jobs?status=queued,running&limit=200', '/api/progress-note'].map(gj));
+    render({ cards, workflow, perf, jobs, notes }, Math.floor(Date.now() / 1000));
+  } catch (e) {
+    if (e === 401) { tok = prompt('輸入讀取權杖') || ''; try { localStorage.setItem('rt', tok) } catch (x) {} if (tok) return load(); $('cards').textContent = '需要權杖'; return }
+    $('at').textContent = '讀取失敗，稍後重試';
+  }
+}
+if (typeof module === 'undefined') { load(); setInterval(load, REFRESH_MS) }
+</script></body></html>
