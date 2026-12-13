@@ -20,6 +20,7 @@ class Config:
     fetch_interval_s: float = 15
     git_timeout_s: float = 900
     fetch_timeout_s: float = 3600
+    sparse_exclude: List[str] = field(default_factory=list)  # worktree 不檢出的根目錄資料夾（git sparse-checkout no-cone）；空＝整份
     state_dir: str = "state"
     work_dir: str = "work"
     pool: List[int] = field(default_factory=list)
@@ -182,6 +183,7 @@ def parse(d: dict) -> Config:
         fetch_interval_s=git.get("fetch_interval_s", 15),
         git_timeout_s=git.get("timeout_s", 900),
         fetch_timeout_s=git.get("fetch_timeout_s", 3600),
+        sparse_exclude=git.get("sparse_exclude", []),
         state_dir=paths.get("state_dir", "state"),
         work_dir=paths.get("work_dir", "work"),
         pool=pool,
@@ -346,6 +348,10 @@ def _validate(c: Config) -> None:
         raise ConfigError("commands.classify 必須是字串陣列")
     if min(c.fetch_interval_s, c.git_timeout_s, c.fetch_timeout_s) <= 0:
         raise ConfigError("git.fetch_interval_s／timeout_s／fetch_timeout_s 必須 > 0")
+    if not isinstance(c.sparse_exclude, list) or not all(
+            isinstance(x, str) and x.strip("/") and "/" not in x.strip("/") and x.strip("/") not in (".", "..")
+            for x in c.sparse_exclude):
+        raise ConfigError("git.sparse_exclude 必須是根目錄資料夾名稱的字串陣列")
     if not c.branch_patterns or not all(isinstance(x, str) for x in c.branch_patterns):
         raise ConfigError("git.branch_patterns 必須是非空字串陣列")
     if c.scope not in ("all", "tracked"):

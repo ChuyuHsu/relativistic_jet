@@ -305,6 +305,24 @@ class Worktree(Base):
         self.assertFalse(os.path.exists(d))
 
 
+class SparseWorktree(Base):
+    def test_excluded_dirs_not_checked_out(self):
+        s = self.make("f", {"src/a.txt": "a\n", "art/big.bin": "x\n", "art2/y.txt": "y\n", "src/art/keep.txt": "k\n"})
+        self.repo.sparse_exclude = ["art", "/art2/"]
+        with self.repo.worktree(s) as d:
+            self.assertTrue(os.path.exists(os.path.join(d, "src", "a.txt")))
+            self.assertTrue(os.path.exists(os.path.join(d, "src", "art", "keep.txt")))   # 只排根目錄那層
+            self.assertTrue(os.path.exists(os.path.join(d, "b.txt")))
+            self.assertFalse(os.path.exists(os.path.join(d, "art")))
+            self.assertFalse(os.path.exists(os.path.join(d, "art2")))
+            self.assertEqual(sh(d, "status", "--porcelain"), "")
+            self.assertEqual(sh(d, "rev-parse", "HEAD"), s)
+            self.repo.sparse_exclude = []
+            with self.repo.worktree(s) as d2:                     # 另一份不受影響（sparse 設定只在該 worktree）
+                self.assertTrue(os.path.exists(os.path.join(d2, "art", "big.bin")))
+        self.assertFalse(os.path.exists(d))
+
+
 class Writes(Base):
     def test_fast_forward_main(self):
         s = self.make("f", {"b.txt": "ff\n"})
