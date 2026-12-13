@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import IO, Dict, List, Optional, Set
+from typing import IO, Callable, Dict, List, Optional, Set
 
 from . import cores as _cores
 
@@ -226,6 +226,7 @@ class Executor:
         self.grace_s = grace_s
         self.baseline_cpus = baseline_cpus   # 測試用：指定「沒綁核」的基準；平常 None＝自動判斷
         self._live: Set[Handle] = set()
+        self.disk_check: Optional[Callable[[str], Optional[str]]] = None   # 有設就取代 min_free_disk_mb（看專案額度）
 
     # ------------------------------------------------------------ 查詢
     def live_pgids(self) -> Set[int]:
@@ -240,7 +241,11 @@ class Executor:
             m = mem_available_mb()
             if m is not None and m < self.min_free_mem_mb:
                 return f"可用記憶體 {m} MB，低於水位 {self.min_free_mem_mb} MB"
-        if self.min_free_disk_mb > 0:
+        if self.disk_check is not None:
+            why = self.disk_check(path)
+            if why:
+                return why
+        elif self.min_free_disk_mb > 0:
             d = disk_free_mb(path)
             if d is not None and d < self.min_free_disk_mb:
                 return f"可用磁碟 {d} MB，低於水位 {self.min_free_disk_mb} MB"

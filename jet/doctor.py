@@ -80,9 +80,14 @@ def run_checks(cfg: config.Config, remote_timeout: float = 60,
             open(probe, "w").close()
             os.unlink(probe)
             free = shutil.disk_usage(d).free // (1 << 20)
-            st = "ok" if free >= cfg.min_free_disk_mb else "warn"
-            add(st, label, f"{os.path.abspath(d)} 可寫，剩 {free} MB" +
-                ("" if st == "ok" else f"（低於水位 {cfg.min_free_disk_mb} MB，排隊器會暫停派工）"))
+            if cfg.disk_quota_mb:
+                st = "ok" if free >= cfg.disk_floor_free_mb else "warn"
+                add(st, label, f"{os.path.abspath(d)} 可寫，剩 {free} MB；水位看專案額度 {cfg.disk_quota_mb} MB" +
+                    ("" if st == "ok" else f"（整顆碟低於保底 {cfg.disk_floor_free_mb} MB，排隊器會暫停派工）"))
+            else:
+                st = "ok" if free >= cfg.min_free_disk_mb else "warn"
+                add(st, label, f"{os.path.abspath(d)} 可寫，剩 {free} MB" +
+                    ("" if st == "ok" else f"（低於水位 {cfg.min_free_disk_mb} MB，排隊器會暫停派工）"))
         except OSError as e:
             add("fail", label, f"{d} 不能寫：{e}")
 
