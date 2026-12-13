@@ -208,9 +208,29 @@ class DiskGuard:
                     continue
                 if p.startswith(self.wt_root + os.sep):        # 排隊器自己的 worktree 底下：整份當 wt 處理
                     continue
+                if self._excluded(p) or not self._marked(p):
+                    continue
                 seen.add(p)
                 out.append(("idle", p))
         return out
+
+    def _owner(self, p: str) -> str:
+        for _ in range(self.cfg.disk_idle_owner_up):
+            p = os.path.dirname(p)
+        return p
+
+    def _excluded(self, p: str) -> bool:
+        rp = os.path.realpath(p)
+        for e in getattr(self.cfg, "disk_idle_exclude", None) or []:
+            e = os.path.realpath(os.path.expanduser(e))
+            if rp == e or rp.startswith(e + os.sep):
+                return True
+        return False
+
+    def _marked(self, p: str) -> bool:
+        """主人目錄裡要有全部標記檔（確認是本專案的檢出），才准清；沒設標記不擋。"""
+        owner = self._owner(p)
+        return all(os.path.exists(os.path.join(owner, m)) for m in (getattr(self.cfg, "disk_idle_marker", None) or []))
 
     def _protected(self, path: str, prot: Set[str], procs: List[str]) -> bool:
         rp = os.path.realpath(path)

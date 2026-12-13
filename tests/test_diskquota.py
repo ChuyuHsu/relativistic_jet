@@ -9,7 +9,7 @@ from jet.diskquota import DiskGuard, _in_use_by_procs
 
 
 def cfg(**kw):
-    d = dict(disk_quota_mb=100, disk_measure_paths=[], disk_idle_globs=[], disk_target_ratio=0.9,
+    d = dict(disk_quota_mb=100, disk_measure_paths=[], disk_idle_globs=[], disk_idle_exclude=[], disk_idle_marker=[], disk_target_ratio=0.9,
              disk_floor_free_mb=0, disk_sweep_s=600, disk_min_age_s=1800, disk_idle_age_s=86400, disk_idle_owner_up=2)
     d.update(kw)
     return SimpleNamespace(**d)
@@ -104,6 +104,20 @@ class T(unittest.TestCase):
         self.assertEqual(g.measure_paths(), [os.path.join(self.tmp, "p")])
         g2 = self.guard(disk_measure_paths=[os.path.join(self.tmp, "p", "wt_*")])
         self.assertEqual([os.path.basename(x) for x in g2.measure_paths()], ["wt_a", "wt_b"])
+
+    def test_marker_and_exclude(self):
+        base = os.path.join(self.tmp, "m")
+        ours, other, keep = (os.path.join(base, n, "game", ".godot") for n in ("ours", "other", "keep"))
+        for p in (ours, other, keep):
+            mk(p, 3 * 86400)
+        for n in ("ours", "keep"):
+            open(os.path.join(base, n, "game", "project.godot"), "w").close()
+        g = self.guard(disk_idle_globs=[os.path.join(base, "*/game/.godot")], disk_idle_marker=["game/project.godot"],
+                       disk_idle_exclude=[os.path.join(base, "keep")])
+        g.sweep(set())
+        self.assertFalse(os.path.exists(ours))
+        self.assertTrue(os.path.exists(other))       # 沒標記：不是本專案
+        self.assertTrue(os.path.exists(keep))        # 排除清單
 
     def test_mentions(self):
         self.assertTrue(_in_use_by_procs("/a/wt_1", ["/a/wt_1"]))

@@ -44,6 +44,8 @@ class Config:
     disk_quota_mb: int = 0              # 專案磁碟額度（MB）；>0 才開額度水位與自動清理，min_free_disk_mb 不再看
     disk_measure_paths: List[str] = field(default_factory=list)   # 算專案用量的路徑；空＝只算 work_dir/wt
     disk_idle_globs: List[str] = field(default_factory=list)      # 閒置可清的目錄（例：別處 worktree 的 game/.godot）
+    disk_idle_exclude: List[str] = field(default_factory=list)    # 這些路徑（含底下）不清
+    disk_idle_marker: List[str] = field(default_factory=list)     # idle 目錄的主人要有這些檔才清（確認是本專案）
     disk_target_ratio: float = 0.9      # 超額時清到 quota×這個比例
     disk_floor_free_mb: int = 10240     # 整顆碟剩不到這麼多也算資源不足
     disk_sweep_s: int = 600             # 多久清一輪
@@ -204,6 +206,8 @@ def parse(d: dict) -> Config:
         disk_quota_mb=int(dk.get("quota_mb", 0)),
         disk_measure_paths=[str(x) for x in (dk.get("measure_paths") or [])],
         disk_idle_globs=[str(x) for x in (dk.get("idle_globs") or [])],
+        disk_idle_exclude=[str(x) for x in (dk.get("idle_exclude") or [])],
+        disk_idle_marker=[str(x) for x in (dk.get("idle_marker") or [])],
         disk_target_ratio=float(dk.get("target_ratio", 0.9)),
         disk_floor_free_mb=int(dk.get("floor_free_mb", 10240)),
         disk_sweep_s=int(dk.get("sweep_seconds", 600)),

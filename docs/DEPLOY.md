@@ -230,11 +230,13 @@ du -sh $JET_HOME/work/mirror.git; ls -la $JET_HOME/work/mirror.git/objects/pack 
   "quota_mb": 204800,
   "measure_paths": ["~/jet/work", "/path/to/project/tmp"],
   "idle_globs": ["/path/to/project/tmp/wt_*/game/.godot"],
+  "idle_exclude": ["/path/to/project/game/.godot"], "idle_marker": ["game/project.godot"],
   "target_ratio": 0.9, "floor_free_mb": 10240,
   "sweep_seconds": 600, "min_age_seconds": 1800, "idle_age_seconds": 86400, "idle_owner_up": 2
 }
 ```
 
 - 每 `sweep_seconds` 背景清一輪：排隊器 `work/wt` 底下沒有工作在用的 worktree 一律清；`idle_globs` 的目錄閒置超過 `idle_age_seconds` 一律清；用量還超過 `quota_mb×target_ratio` 就從最舊的閒置目錄清起。
+- `idle_globs` 的目錄還要過兩關才算候選：不在 `idle_exclude` 底下；往上 `idle_owner_up` 層的主人目錄裡 `idle_marker` 的檔全在（碟上有別的專案時用來確認是自己的檢出）。
 - 不動的：資料庫裡排隊中／執行中工作的目錄、有活行程 cwd 或指令列指到的目錄（`idle_globs` 往上 `idle_owner_up` 層一起看）、`min_age_seconds` 內有人改過的目錄。
 - 用量（`measure_paths` 的 du 總和）超過 `quota_mb`，或整顆碟剩不到 `floor_free_mb`，就不開新工作、看板單先等清理。狀態在 `/api/state` 的 `disk`。
