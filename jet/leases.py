@@ -154,6 +154,8 @@ def stats(con, since: float) -> List[Dict[str, Any]]:
 # ---------- 主迴圈 ----------
 def _eff_prio(row, now, aging_s) -> int:
     p = row["prio"]
+    if p == PRIOS["background"]:                       # 背景單等多久都是背景，不升級
+        return p
     if aging_s and row["status"] == "waiting":
         p -= int((now - row["requested_at"]) // aging_s)
     return max(p, 0)
