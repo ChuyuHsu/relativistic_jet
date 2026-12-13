@@ -622,6 +622,7 @@ def cmd_compose(args):
     try:
         repo = GitRepo.attach(mirror, tmp, cfg.git_timeout_s)
         repo.regen = config.regen_cfg(cfg)
+        repo.sparse_exclude = list(cfg.sparse_exclude)
         res = repo.compose_dry(args.onto, args.branch, args.merge_base)
     finally:
         import shutil

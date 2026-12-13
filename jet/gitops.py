@@ -116,6 +116,7 @@ class GitRepo:
         self.squashed_tips: frozenset = frozenset()    # 已合入（squash）的分支當時的尖端，由排隊器每輪更新
         self.old_tips: dict = {}                       # 還沒合的父卡 → 它歷來的尖端；只在同一次 stack 裡對排在它後面的子卡有效
         self.regen: Optional[RegenCfg] = None          # compose.regen；None＝舊行為
+        self.sparse_exclude: List[str] = []            # git.sparse_exclude；空＝worktree 整份檢出
         self._regen_cache: Dict[tuple, Tuple[Optional[str], str]] = {}
         self.regen_log: List[str] = []                 # 最近一次重產的輸出（乾跑印用）
         self._check_version()
@@ -634,7 +635,13 @@ class GitRepo:
             raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
         os.makedirs(self.wt_root, exist_ok=True)
         path = os.path.join(self.wt_root, uuid.uuid4().hex[:12])
-        self._git("worktree", "add", "--detach", "-q", path, sha)
+        if not self.sparse_exclude:
+            self._git("worktree", "add", "--detach", "-q", path, sha)
+            return _Worktree(self, path)
+        self._git("worktree", "add", "--detach", "--no-checkout", "-q", path, sha)
+        pats = ["/*"] + ["!/%s/" % d.strip("/") for d in self.sparse_exclude]
+        self._git("sparse-checkout", "set", "--no-cone", *pats, cwd=path)
+        self._git("checkout", "-q", "--detach", sha, cwd=path)
         return _Worktree(self, path)
 
     def adopt_worktree(self, path: str) -> "_Worktree":

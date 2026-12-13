@@ -343,6 +343,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         if hasattr(self.repo, "regen"):
             from .config import regen_cfg
             self.repo.regen = regen_cfg(cfg)
+        if hasattr(self.repo, "sparse_exclude"):            # git.sparse_exclude：worktree 不檢出的資料夾
+            self.repo.sparse_exclude = list(getattr(cfg, "sparse_exclude", []) or [])
 
     @staticmethod
     def _stack_why(res, i, default):
