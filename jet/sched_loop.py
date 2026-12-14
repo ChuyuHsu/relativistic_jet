@@ -381,6 +381,9 @@ class LoopMixin:
         if (store.get_meta(self.con, "loop_tested") == main and store.get_meta(self.con, "loop_green") == main
                 and self.cfg.loop_rerun_green_until and self._loop_streak() < self.cfg.loop_rerun_green_until):
             store.set_meta(self.con, "loop_tested", "")          # 同一個 main 綠了但連續綠還不夠：再跑一輪（湊滿 N 輪停）
+        if (store.get_meta(self.con, "loop_tested") == main and getattr(self.cfg, "loop_interval_s", 0)
+                and self.clock() - self._loop_last_done() >= self.cfg.loop_interval_s):
+            store.set_meta(self.con, "loop_tested", "")          # 固定間隔到：同一個 main 也再跑一輪背景整輪
         if store.get_meta(self.con, "loop_tested") != main:
             self._launch("baseline", "gate", main, cores, to, base_sha=main)
         else:
@@ -388,6 +391,55 @@ class LoopMixin:
             self._wf_status("green" if store.get_meta(self.con, "loop_green") == main else "idle", main_sha=main,
                             last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
                             failed_items=prev.get("failed_items", []))
+
+    def _loop_last_done(self) -> float:
+        """上一輪 baseline 完成的時間（loop_last_done_at）；沒記過回 0。"""
+        try:
+            return float(store.get_meta(self.con, "loop_last_done_at", "0") or 0)
+        except ValueError:
+            return 0.0
+
+    def _loop_baseline_due(self) -> bool:
+        """現在要不要派一輪 baseline：main 還沒測過、湊綠輪數未滿、或距上次完成滿固定間隔。"""
+        main = self.main
+        if store.get_meta(self.con, "loop_tested") != main:
+            return True
+        if (store.get_meta(self.con, "loop_green") == main and self.cfg.loop_rerun_green_until
+                and self._loop_streak() < self.cfg.loop_rerun_green_until):
+            return True
+        iv = getattr(self.cfg, "loop_interval_s", 0)
+        return bool(iv and self.clock() - self._loop_last_done() >= iv)
+
+    def _loop_elevated_kinds(self):
+        """正在等核、且升到 normal 優先序的背景工作種類（回集合）：二分探測、湊綠輪數的重跑輪、
+        距上次完成超過 max_stale_s 的 baseline。已在跑的種類不算（升優先只在等核時有意義）。"""
+        out = set()
+        if self.cfg.workflow_mode != "direct_merge" or not self.cfg.loop_enabled:
+            return out
+        running = {j.kind for j in self.jobs.values()}
+        bisect_raw = store.get_meta(self.con, "loop_bisect") or ""
+        bisect_st = None
+        if bisect_raw:
+            try:
+                bisect_st = json.loads(bisect_raw)
+            except ValueError:
+                bisect_st = None
+        # triage 階段只是在等看板回嫌疑（最久 triage_wait_s），這段時間沒有探測要派、也沒有 baseline 要開：
+        # 這時不升優先、不封鎖，否則整台機器會被 hold 擋到全空（線上實例：背景小單等了約 15 分鐘）。
+        if bisect_st and bisect_st.get("phase") in ("bisect", "verify") and "loopprobe" not in running:
+            out.add("loopprobe")
+        baseline_blocked_by_bisect = bool(bisect_st) and not (
+            bisect_st.get("answered") and bisect_st.get("red_sha") != self.main)
+        if not baseline_blocked_by_bisect and "baseline" not in running and self._loop_baseline_due():
+            rerun = bool(self.cfg.loop_rerun_green_until
+                         and store.get_meta(self.con, "loop_tested") == self.main
+                         and store.get_meta(self.con, "loop_green") == self.main
+                         and self._loop_streak() < self.cfg.loop_rerun_green_until)
+            stale = bool(getattr(self.cfg, "loop_max_stale_s", 0)
+                         and self.clock() - self._loop_last_done() > self.cfg.loop_max_stale_s)
+            if rerun or stale:
+                out.add("baseline")
+        return out
 
     def _loop_streak(self):
         """連續整輪全綠的輪數（紅、抖動判定、出錯都歸零；同一個 sha 重跑也各算一輪）。"""

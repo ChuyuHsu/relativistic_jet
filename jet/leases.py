@@ -187,6 +187,11 @@ class LeaseBook:
         self.term_sent: Dict[int, float] = {}     # 逾時已送 SIGTERM 的時間
         self.cpu: Dict[int, float] = {}           # 租約行程群組最近一次量到的累計 CPU 秒數
         self.block_prio: Optional[int] = None     # 排頭租約的有效優先序（核不夠時），比它低的新工作不派
+        self.hold_prio: Optional[int] = None      # 排程器背景整輪升到 normal 時設（優先序數字）：不比它高的新租約先不授予
+        self.reserved_id: Optional[int] = None    # 預約頭租約 id（同時只圈一張）
+        self.reserved_cores: List[int] = []       # 圈住的執行緒清單（whole／實體模式是整顆實體核的全部執行緒）
+        self.reserved_since: Optional[float] = None
+        self.reserved_predicted: Optional[float] = None   # 照預估結束算這組全部空出來的時間（只用來挑組與取樣對照）
         self._recovered = False
 
     def _recover(self):
@@ -246,12 +251,15 @@ class LeaseBook:
                 _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
                 self._drop(lid)
                 self._finalize(lid)
-        # 2. 配核：照有效優先序、送出時間。排頭配不到核時不全停：後面的小單符合回填條件
+        # 2. 配核：照有效優先序、送出時間。
+        #    預約模式（limits.lease_reservation）：第一張配不到核的租約圈下一組具體執行緒／實體核，
+        #    圈外照派、圈內不放新工作，圈滿空出就原樣給它。舊模式：後面的小單符合回填條件
         #    （預估結束早於大單預計開始、或授予後仍空得出大單要的單位、且大單等候未超過上限）就照派。
         self.block_prio = None
         waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
         waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
-        seg = "main" if cfg.background else None
+        unified = getattr(cfg, "background_unified", True)
+        seg = "main" if (cfg.background and not unified) else None
         total = self.s.pool.capacity(seg) if self._thread_mode() else (
             len(s.pool.segment_units(seg)) if hasattr(s.pool, "segment_units") else len(s.pool.all))
 
@@ -262,40 +270,10 @@ class LeaseBook:
             self.held[r["id"]] = cores
             self.whole[r["id"]] = int(r["whole"] or 0)
 
-        _reserve = getattr(s, "_selftest_reserve_units", None)
-        reserve_units = _reserve() if callable(_reserve) else 0
-
-        def grant_checked(r):
-            """配核、但不吃掉留給已放行自測的核：普通／背景租約拿完剩下的空核少於保留數就還回去先等。
-            緊急與自測優先序的租約照常先配（它們本來就排在自測前面或同級）。"""
-            cores = self._take(r, seg)
-            if not cores:
-                return False
-            if reserve_units and _eff_prio(r, now, cfg.lease_aging_s) > PRIOS["selftest"] \
-                    and s.pool.free_count(seg) < reserve_units:
-                self.held[r["id"]] = cores
-                self.whole[r["id"]] = int(r["whole"] or 0)
-                self._drop(r["id"])
-                return False
-            grant(r, cores)
-            return True
-
-        head = None          # 第一張配不到核的排頭租約（row）
-        shadow = None        # 它預計能開始的時間（epoch）
-        for r in waiting:
-            if r["units"] > total:
-                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
-                continue
-            if head is None:
-                if grant_checked(r):
-                    continue
-                head = r
-                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
-                shadow = self._shadow_time(head, seg, now)
-                continue
-            if not self._backfill_ok(r, head, shadow, seg, now):
-                continue
-            grant_checked(r)
+        if getattr(cfg, "lease_reservation", True):
+            self._grant_reserved(waiting, seg, now, grant)
+        else:
+            self._grant_backfill(waiting, seg, total, now, grant)
 
     def _drop(self, lid: int) -> None:
         """租約結束：照它當初的語意放核（執行緒租約只放自己的執行緒，整顆的放整個實體核）。"""
@@ -311,11 +289,14 @@ class LeaseBook:
     def _thread_mode(self) -> bool:
         return getattr(self.s.cfg, "lease_unit", "thread") == "thread"
 
-    def _take(self, r, seg) -> List[int]:
-        """照租約語意拿核：執行緒模式拿 units 條執行緒（whole＝整顆獨佔）；實體模式照舊拿 units 顆實體核。"""
+    def _take(self, r, seg, ignore_reserved: bool = False) -> List[int]:
+        """照租約語意拿核：執行緒模式拿 units 條執行緒（whole＝整顆獨佔）；實體模式照舊拿 units 顆實體核。
+        預約圈擋同級與更低優先序的工作：這張的優先序傳進配核；ignore_reserved 只給預約頭本人 fallback 時用。"""
+        prio = _eff_prio(r, self.s.clock(), getattr(self.s.cfg, "lease_aging_s", 0))
         if self._thread_mode():
-            return self.s._acquire_threads(int(r["units"]), bool(r["whole"]), seg)
-        return self.s._acquire(int(r["units"]), None, seg)
+            return self.s._acquire_threads(int(r["units"]), bool(r["whole"]), seg, prio=prio,
+                                           ignore_reserved=ignore_reserved)
+        return self.s._acquire(int(r["units"]), None, seg, prio=prio, ignore_reserved=ignore_reserved)
 
     def _free_threads(self, seg) -> int:
         return self.s.pool.free_threads(seg)
@@ -332,6 +313,195 @@ class LeaseBook:
         if not self._thread_mode():
             return u * tpu                     # 舊語意：一張租約占整顆實體核（全部執行緒）
         return u * tpu if r["whole"] else u
+
+    def _unit_limit(self, r, seg) -> int:
+        """這張單要的單位上限：執行緒模式看執行緒數（whole 看實體核數），實體模式看實體核數。"""
+        if self._thread_mode() and not r["whole"]:
+            return self.s.pool.capacity(seg)
+        p = self.s.pool
+        return len(p.segment_units(seg)) if hasattr(p, "segment_units") else len(p.all)
+
+    def _clear_reserved(self) -> None:
+        self.reserved_id = None
+        self.reserved_cores = []
+        self.reserved_since = None
+        self.reserved_predicted = None
+        try:
+            self.s.pool.set_reserved([])
+        except Exception:
+            pass
+
+    def _free_at_map(self, now) -> Dict[int, float]:
+        """每條執行緒預估空出來的時間：租約照 granted_at＋est_s、排程器自己的工作照 started_at＋timeout_s。
+        只用來挑預約圈哪組，估錯只影響效率。"""
+        out: Dict[int, float] = {}
+        con = self.s.con
+        try:
+            for r in con.execute("SELECT cores, started_at, timeout_s FROM runs WHERE status='running'"):
+                end = float(r["started_at"] or now) + float(r["timeout_s"] or 0)
+                for x in (r["cores"] or "").split(","):
+                    if x.strip():
+                        out[int(x)] = end
+        except Exception:
+            pass
+        if self.held:
+            q = "SELECT granted_at, est_s, cores FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
+            for r in con.execute(q, tuple(self.held)):
+                if r["granted_at"]:
+                    end = float(r["granted_at"]) + float(r["est_s"])
+                    for x in (r["cores"] or "").split(","):
+                        if x.strip():
+                            out[int(x)] = end
+        return out
+
+    def _make_reservation(self, r, seg, now) -> None:
+        """給排頭租約 r 圈一組：照預估空出時間挑「最早能全部空出來」的那組（同時間先留原來圈的、再編號小）。"""
+        p = self.s.pool
+        free_at = self._free_at_map(now)
+        prev = set(self.reserved_cores)
+
+        def at(t):
+            return max(now, free_at.get(int(t), now)) if int(t) in p.busy else now
+
+        if r["whole"] or not self._thread_mode():
+            units = list(p.segment_units(seg)) if hasattr(p, "segment_units") else [(c,) for c in p._segment(seg)]
+            ranked = sorted(units, key=lambda u: (max(at(t) for t in u), 0 if set(u) & prev else 1, u[0]))
+            chosen = ranked[:int(r["units"])]
+            cores = [t for u in chosen for t in u]
+        else:
+            threads = [t for u in p.segment_units(seg) for t in u] if hasattr(p, "segment_units") else list(p._segment(seg))
+            ranked = sorted(threads, key=lambda t: (at(t), 0 if t in prev else 1, t))
+            cores = ranked[:int(r["units"])]
+        if self.reserved_id != r["id"]:
+            self.reserved_since = now
+        self.reserved_id = r["id"]
+        self.reserved_cores = list(cores)
+        self.reserved_predicted = max([at(t) for t in cores], default=now)
+        p.set_reserved(self.reserved_cores, _eff_prio(r, now, getattr(self.s.cfg, "lease_aging_s", 0)))
+
+    def _reserve_blocks(self, r, seg, now) -> bool:
+        """已放行自測的保留核：普通／背景租約拿完核後剩下的空核少於保留數就先不派。
+        緊急與自測優先序的租約照常先配（它們本來就排在自測前面或同級）。
+        呼叫時機：核已拿下之後判（剩下的空核數才是關鍵），與合入前的 grant_checked 同一判法。"""
+        reserve = getattr(self.s, "_selftest_reserve_units", None)
+        units = reserve() if callable(reserve) else 0
+        if not units:
+            return False
+        if _eff_prio(r, now, self.s.cfg.lease_aging_s) <= PRIOS["selftest"]:
+            return False
+        return self.s.pool.free_count(seg) < units
+
+    def _put_back(self, r, cores) -> None:
+        """把剛拿下、又因保留核判定要還回去的核放回池子（照租約語意）。"""
+        self.held[r["id"]] = cores
+        self.whole[r["id"]] = int(r["whole"] or 0)
+        self._drop(r["id"])
+
+    def _take_checked(self, r, seg, now, ignore_reserved: bool = False):
+        """拿核＋自測保留核守門：被擋回 []（這輪不授予，核已還回）。"""
+        cores = self._take(r, seg, ignore_reserved=ignore_reserved)
+        if cores and self._reserve_blocks(r, seg, now):
+            self._put_back(r, cores)
+            return []
+        return cores
+
+    def _grant_reserved(self, waiting, seg, now, grant) -> None:
+        cfg = self.s.cfg
+        con = self.s.con
+        aging = cfg.lease_aging_s
+        # 背景整輪升 normal（hold）時：優先序不比它高的租約先不授予；它的預約（若有）讓給整輪，先撤圈
+        eff_of = {r["id"]: _eff_prio(r, now, aging) for r in waiting}
+        if self.reserved_id is not None:
+            owner = next((r for r in waiting if r["id"] == self.reserved_id), None)
+            if owner is None:
+                self._clear_reserved()
+            elif self.hold_prio is not None and eff_of[owner["id"]] >= self.hold_prio:
+                self._clear_reserved()
+            elif not self.reserved_cores or not set(self.reserved_cores) <= set(self.s.pool.all):
+                self._clear_reserved()
+        if self.reserved_id is not None:
+            self.s.pool.set_reserved(self.reserved_cores, eff_of.get(self.reserved_id))
+        else:
+            self.s.pool.set_reserved([])
+        granted = set()
+        cancelled = set()
+        for r in waiting:
+            if int(r["units"]) > self._unit_limit(r, seg):
+                lim = self._unit_limit(r, seg)
+                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {lim} 顆，永遠配不到")
+                cancelled.add(r["id"])
+                if self.reserved_id == r["id"]:
+                    self._clear_reserved()
+                continue
+            if self.hold_prio is not None and eff_of[r["id"]] >= self.hold_prio:
+                continue                      # 背景整輪（normal）等核期間，先不授予同級以下的租約
+            if r["id"] == self.reserved_id:
+                cores = self.s.pool.take_exact(self.reserved_cores)
+                if not cores:
+                    cores = self._take_checked(r, seg, now, ignore_reserved=True)   # 別的核先空出來時不必死等圈內那組（預約頭本人）
+                elif self._reserve_blocks(r, seg, now):
+                    self._put_back(r, cores)   # 圈給它的核先不吃保留核：還回去，預約留著下輪再試
+                    cores = []
+                if cores:
+                    self._clear_reserved()
+                    grant(r, cores)
+                    granted.add(r["id"])
+                continue
+            cores = self._take_checked(r, seg, now)         # 配核跳過圈內的執行緒，圈外照派
+            if cores:
+                grant(r, cores)
+                granted.add(r["id"])
+                continue
+            if self.reserved_id is None:
+                self._make_reservation(r, seg, now)   # 第一張配不到核的：當場圈給它
+        remaining = [r for r in waiting if r["id"] not in granted and r["id"] not in cancelled]
+        eligible = [r for r in remaining if self.hold_prio is None or eff_of[r["id"]] < self.hold_prio]
+        if self.reserved_id is not None:
+            owner = next((r for r in remaining if r["id"] == self.reserved_id), None)
+            if owner is None:
+                self._clear_reserved()
+            else:
+                higher = next((r for r in eligible if eff_of[r["id"]] < eff_of[owner["id"]]), None)
+                if higher is not None:         # 有效優先序最高的那張才是預約頭
+                    self._make_reservation(higher, seg, now)
+        if eligible and self.reserved_id is None:
+            self._make_reservation(eligible[0], seg, now)
+        if remaining:
+            self.block_prio = eff_of[remaining[0]["id"]]
+
+    def _grant_backfill(self, waiting, seg, total, now, grant) -> None:
+        """舊回填路徑（lease_reservation=false）：排頭配不到核時，不拖晚它的後單照派。"""
+        cfg = self.s.cfg
+        con = self.s.con
+        # 舊路徑不帶預約圈：確保先前模式留下的圈不擋路
+        if self.reserved_id is not None:
+            self._clear_reserved()
+        head = None
+        shadow = None
+        for r in waiting:
+            if r["units"] > total:
+                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
+                continue
+            if self.hold_prio is not None and _eff_prio(r, now, cfg.lease_aging_s) >= self.hold_prio:
+                if head is None:
+                    head = r
+                    self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
+                    shadow = self._shadow_time(head, seg, now)
+                continue
+            if head is None:
+                cores = self._take_checked(r, seg, now)
+                if cores:
+                    grant(r, cores)
+                    continue
+                head = r
+                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
+                shadow = self._shadow_time(head, seg, now)
+                continue
+            if not self._backfill_ok(r, head, shadow, seg, now):
+                continue
+            cores = self._take_checked(r, seg, now)
+            if cores:
+                grant(r, cores)
 
     def _shadow_time(self, head, seg, now) -> float:
         """排頭大單預計能開始的時間：照已授予租約的 granted_at＋est 推算，
@@ -388,10 +558,17 @@ class LeaseBook:
             store.add_info_event(con, "lease_low_util", None,
                                  f"租約 #{lid}（{r['owner']}）要了 {r['units']} 顆實體核，{int(secs)} 秒只用了 {int(util * 100)}%")
 
-    def blocks(self, kind: str) -> bool:
-        """排隊器自己的新工作要不要讓：有更優先的租約在排頭等核。"""
-        return self.block_prio is not None and self.block_prio < KIND_PRIO.get(kind, 1)
+    def blocks(self, kind: str, prio: Optional[int] = None) -> bool:
+        """排隊器自己的新工作要不要讓：有更優先的租約在排頭等核。prio 給定時用它（背景整輪升 normal 時傳 2）。"""
+        mine = KIND_PRIO.get(kind, 1) if prio is None else prio
+        return self.block_prio is not None and self.block_prio < mine
 
     def info(self) -> Dict[str, Any]:
+        reserved = None
+        if self.reserved_id is not None:
+            reserved = {"id": self.reserved_id, "cores": list(self.reserved_cores),
+                        "since": self.reserved_since, "predicted": self.reserved_predicted}
         return {"held": {str(k): v for k, v in self.held.items()},
-                "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None}
+                "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None,
+                "hold_prio": PRIO_NAMES.get(self.hold_prio) if self.hold_prio is not None else None,
+                "reserved": reserved}

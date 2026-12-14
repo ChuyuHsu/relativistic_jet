@@ -22,6 +22,7 @@ from .batch import GREEN, RED, PENDING, ladder, judge
 from .cores import CorePool, PhysicalPool, foreign_busy as _foreign_busy, own_leftovers, kill_leftovers
 from .executor import Job
 from .gitops import MainMoved
+from .leases import KIND_PRIO, PRIOS
 from .states import Event, State
 
 from .sched_common import S, log
@@ -474,6 +475,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         if self.source is not None:
             self._apply_source_approvals()
         self._collect()
+        self.leases.hold_prio = PRIOS["normal"] if self._loop_elevated_kinds() else None
         self.leases.step()
         self._put("leases", self.leases.info())
         self._disk_step()
@@ -797,36 +799,54 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
     def _own_pgids(self):
         return {getattr(r.handle, "pgid", None) for r in self.jobs.values()} - {None}
 
-    def _acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
+    # 外人行程把整池釘住（例如 presubmit 經 cpu_bind 綁整池 1-95）時，foreign_busy 會回整池，
+    # 照字面標忙會讓所有配核全滅、整台停擺；覆蓋九成以上核池的視為 supervisor 型整池釘住，不算占用
+    # （真正授予的工作仍由 pool.busy 記帳保護，窄釘的外人行程照舊避開）。
+    FOREIGN_WIDE_RATIO = 0.9
+
+    def _bad_cores(self) -> Set[int]:
         if self._bad is None:
-            self._bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
-        added = self._bad - self.pool.busy
+            bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
+            if len(bad) >= self.FOREIGN_WIDE_RATIO * len(self.pool.all):
+                bad = set()
+            self._bad = bad
+        return self._bad
+
+    def _acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None,
+                 prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
+        added = self._bad_cores() - self.pool.busy
         self.pool.busy |= added
         try:
-            return self.pool.acquire(n, threads, segment)
+            return self.pool.acquire(n, threads, segment, prio=prio, ignore_reserved=ignore_reserved)
         finally:
             self.pool.busy -= added
 
-    def _acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
+    def _acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None,
+                         prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
         """租約用：拿 n 條執行緒（whole＝整顆實體核獨佔）。外人占用的核照 _acquire 的規則先記成忙。"""
-        if self._bad is None:
-            self._bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
-        added = self._bad - self.pool.busy
+        added = self._bad_cores() - self.pool.busy
         self.pool.busy |= added
         try:
-            return self.pool.acquire_threads(n, whole, segment)
+            return self.pool.acquire_threads(n, whole, segment, prio=prio, ignore_reserved=ignore_reserved)
         finally:
             self.pool.busy -= added
 
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None) -> bool:
-        if self.leases.blocks(kind):    # 資源池：有更優先的租約在排頭等核，先讓它
+        elevated = self._loop_elevated_kinds() if hasattr(self, "_loop_elevated_kinds") else set()
+        if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly"):
+            return False               # 背景整輪升 normal 等核期間：先不派新的自測／批測／每晚完整層，讓核空出來
+        kind_prio = PRIOS["normal"] if kind in elevated else KIND_PRIO.get(kind, 1)
+        if self.leases.blocks(kind, kind_prio):    # 資源池：有更優先的租約在排頭等核，先讓它（配核也會跳過預約圈）
             return False
         seg = None
-        if self.cfg.background:      # 有設獨立核段：背景效能迴圈只用它，閘門、自測不進去
+        unified = getattr(self.cfg, "background_unified", True)
+        if self.cfg.background and not unified:      # 舊分段：背景效能迴圈只用 bg 段，閘門、自測不進去
             seg = "bg" if kind in self.cfg.background_kinds else "main"
-        cores = self._acquire(ncores, "one" if kind in self.cfg.one_thread_kinds else None, seg)
+        one_thread = kind in self.cfg.one_thread_kinds and not (
+            unified and kind in ("baseline", "loopprobe", "nightly"))
+        cores = self._acquire(ncores, "one" if one_thread else None, seg, prio=kind_prio)
         if not cores:
             return False
         ctx = self.repo.worktree(sha)
@@ -881,6 +901,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self._keep_artifacts(j)
         except Exception as e:                               # 留檔失敗不能影響測試結論
             log.warning("留存測試產物失敗：%r", e)
+        try:
+            self.pool.release(j.cores)                       # 核先還給池子；下面的 perf 記錄只記不擋歸還
+        except Exception as e:
+            log.warning("歸還核失敗：%r", e)
         if j.kind in ("baseline", "loopprobe"):
             try:
                 self._record_item_times(j)
@@ -889,8 +913,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 log.warning("記錄逐項耗時失敗：%r", e)
         try:
             j.ctx.__exit__(None, None, None)
-        finally:
-            self.pool.release(j.cores)
+        except Exception as e:
+            log.warning("工作目錄收尾失敗：%r", e)
         self.con.execute("UPDATE runs SET status=?, finished_at=? WHERE id=?", (status, self.clock(), rid))
         return j
 
@@ -1146,6 +1170,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             store.set_meta(self.con, "flaky_notified", "")
 
     def _on_baseline(self, j, res):
+        if res.status not in ("infra", "cancelled"):
+            store.set_meta(self.con, "loop_last_done_at", str(self.clock()))
         if res.status in ("infra", "timeout", "cancelled"):
             if res.status == "timeout":                       # 逾時算紅：連續綠歸零；infra／cancelled（含換版砍掉的）不算一輪、不斷連續
                 store.set_meta(self.con, "loop_streak", "0")

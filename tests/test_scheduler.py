@@ -751,9 +751,10 @@ class RecheckAndGuards(Base):
         self.assertTrue(self.events_of("loop_reset"))
 
     def test_background_kinds_use_their_own_core_segment(self):
-        """設了 cores.background：baseline 只用那段核，自測用其餘的；而且 spread 讓連續兩次自測不是同一顆核。"""
+        """舊分段模式（background_unified=false）：baseline 只用 cores.background 那段核，自測用其餘的；
+        spread 讓連續兩次自測不是同一顆核。預設共用池的新行為見 test_gate_queue。"""
         self.mk(policy={"require_approval": False},
-                cores={"pool": "0-31", "background": "28-31", "spread": True})
+                cores={"pool": "0-31", "background": "28-31", "spread": True, "background_unified": False})
         self.baseline_ready()
         rows = self.con.execute("SELECT kind, cores FROM runs").fetchall()
         base = [r for r in rows if r["kind"] == "baseline"]

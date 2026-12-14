@@ -100,19 +100,19 @@ class PoolCheckTest(unittest.TestCase):
 
     def test_background_too_small_fails(self):
         from jet.cores import pool_check
-        c = self.cfg(background="6-7,14-15")                  # 2 個實體核，背景工作要 4 個
+        c = self.cfg(background="6-7,14-15", background_unified=False)                  # 2 個實體核，背景工作要 4 個（舊分段模式才查）
         res = pool_check(c, TOPO)
         self.assertTrue(any(s == "fail" and "背景專用核段" in m for s, m in res), res)
 
     def test_main_too_small_fails(self):
         from jet.cores import pool_check
-        c = self.cfg(background="1-7,9-15")                   # 背景吃掉 7 個，主段只剩 1 個實體核，自測要 2 個
+        c = self.cfg(background="1-7,9-15", background_unified=False)                   # 背景吃掉 7 個，主段只剩 1 個實體核，自測要 2 個
         res = pool_check(c, TOPO)
         self.assertTrue(any(s == "fail" and "主段" in m for s, m in res), res)
 
     def test_good_segmentation_ok(self):
         from jet.cores import pool_check
-        c = self.cfg(background="4-7,12-15")                  # 背景 4、主段 4
+        c = self.cfg(background="4-7,12-15", background_unified=False)                  # 背景 4、主段 4
         res = pool_check(c, TOPO)
         self.assertFalse(any(s == "fail" for s, m in res), res)
 
