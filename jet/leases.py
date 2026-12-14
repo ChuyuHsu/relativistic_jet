@@ -238,24 +238,75 @@ class LeaseBook:
                 _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
                 s.pool.release(self.held.pop(lid))
                 self._finalize(lid)
-        # 2. 配核：照有效優先序、送出時間；排頭拿不到就停，記下保留的優先序
+        # 2. 配核：照有效優先序、送出時間。排頭配不到核時不全停：後面的小單符合回填條件
+        #    （預估結束早於大單預計開始、或授予後仍空得出大單要的單位、且大單等候未超過上限）就照派。
         self.block_prio = None
         waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
         waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
         total = len(s.pool.segment_units("main")) if hasattr(s.pool, "segment_units") else len(s.pool.all)
-        for r in waiting:
-            if r["units"] > total:
-                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
-                continue
-            seg = "main" if cfg.background else None
-            cores = s._acquire(r["units"], None, seg)
-            if not cores:
-                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
-                break
+        seg = "main" if cfg.background else None
+
+        def grant(r, cores):
             mx = min(r["max_s"], cfg.lease_max_s)
             con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
                         (",".join(map(str, cores)), now, now + mx, now, r["id"]))
             self.held[r["id"]] = cores
+
+        head = None          # 第一張配不到核的排頭租約（row）
+        shadow = None        # 它預計能開始的時間（epoch）
+        for r in waiting:
+            if r["units"] > total:
+                _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
+                continue
+            if head is None:
+                cores = s._acquire(r["units"], None, seg)
+                if cores:
+                    grant(r, cores)
+                    continue
+                head = r
+                self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
+                shadow = self._shadow_time(head, seg, now)
+                continue
+            if not self._backfill_ok(r, head, shadow, seg, now):
+                continue
+            cores = s._acquire(r["units"], None, seg)
+            if cores:
+                grant(r, cores)
+
+    def _shadow_time(self, head, seg, now) -> float:
+        """排頭大單預計能開始的時間：照已授予租約的 granted_at＋est 推算，
+        依結束時間先後累計它會還回來的單位數，補滿缺口（大單要的減掉現在空的）那一刻。"""
+        s = self.s
+        free = s.pool.free_count(seg)
+        deficit = int(head["units"]) - free
+        if deficit <= 0:
+            return now                # 現在就夠，配不到是別的原因（碎片）：不回填
+        events = []
+        if self.held:
+            q = "SELECT granted_at, est_s, units FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
+            for r in s.con.execute(q, tuple(self.held)):
+                if r["granted_at"]:
+                    events.append((r["granted_at"] + float(r["est_s"]), int(r["units"])))
+        events.sort()
+        got = 0
+        for t, u in events:
+            got += u
+            if got >= deficit:
+                return max(t, now)
+        return max([t for t, _ in events], default=now)
+
+    def _backfill_ok(self, r, head, shadow, seg, now) -> bool:
+        """小單 r 能不能在大單 head 之前先派：大單等候未超過上限，且（預估結束不晚於大單預計開始，
+        或授予後空閒單位仍 ≥ 大單要的數量）。"""
+        cfg = self.s.cfg
+        max_wait = getattr(cfg, "lease_backfill_max_wait_s", 1800)
+        if not max_wait:
+            return False
+        if now - head["requested_at"] > max_wait:
+            return False              # 等太久了：停回填，讓大單第一個拿到核，不餓死
+        if now + float(r["est_s"]) <= shadow:
+            return True
+        return self.s.pool.free_count(seg) - int(r["units"]) >= int(head["units"])
 
     def _finalize(self, lid: int) -> None:
         """租約結束：算用量（客戶端回報的 CPU 秒數優先，沒有就用量到的），太低記一筆。"""

@@ -70,8 +70,9 @@ class CorePool:
         self.busy.update(cores)
         return True
 
-    def free_count(self) -> int:
-        return len(self.all) - len(self.busy)
+    def free_count(self, segment: Optional[str] = None) -> int:
+        seg = self._segment(segment)
+        return sum(1 for c in seg if c not in self.busy)
 
 
 def read_topology(root: str = "/sys/devices/system/cpu") -> Dict[int, FrozenSet[int]]:
@@ -163,8 +164,8 @@ class PhysicalPool(CorePool):
         self.busy.update(whole)
         return True
 
-    def free_count(self) -> int:
-        return len(self._free_units())
+    def free_count(self, segment: Optional[str] = None) -> int:
+        return len(self._free_units(segment))
 
 
 def proc_cpu_seconds(pid: int, proc_root: str = "/proc") -> float:

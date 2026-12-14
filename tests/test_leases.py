@@ -86,11 +86,12 @@ class RequestTest(LeaseBase):
         self.assertEqual(self.lease(n)["status"], "granted")       # 還剩 4 顆，也給
 
     def test_head_of_line_blocks_lower(self):
+        # 回填上線後：會拖晚大單的小單（預估結束晚於大單預計開始＝hog 結束時）仍被擋
         self.mk()
         hog = self.op("lease", owner="hog", cores=6, est_s=60)["id"]
         self.s.tick()
         big = self.op("lease", owner="big", cores=4, est_s=60, prio="urgent")["id"]
-        small = self.op("lease", owner="small", cores=1, est_s=60, prio="background")["id"]
+        small = self.op("lease", owner="small", cores=1, est_s=600, prio="background")["id"]
         self.s.tick()
         self.assertEqual(self.lease(big)["status"], "waiting")
         self.assertEqual(self.lease(small)["status"], "waiting")   # 有 2 顆空，但不准插到排頭前
@@ -231,6 +232,53 @@ class UtilTest(LeaseBase):
         r = self.op("lease", owner="r", cores=1, est_s=60)["id"]
         with self.assertRaises(ops.OpError):
             self.op("lease-release", id=r, cpu_s=-1)
+
+
+class BackfillTest(LeaseBase):
+    """回填：排頭大單等核時，不拖晚它的小單先派；等太久停回填，大單不餓死。"""
+
+    def test_small_backfills_behind_big_head(self):
+        self.mk()
+        hog = self.op("lease", owner="hog", cores=6, est_s=1000)["id"]
+        self.s.tick()
+        big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
+        small = self.op("lease", owner="small", cores=1, est_s=10, prio="background")["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(big)["status"], "waiting")     # 核不夠（只剩 1 顆）
+        self.assertEqual(self.lease(small)["status"], "granted")   # 預估很快結束，先派不拖晚大單
+        self.assertFalse(set(self.lease(small)["cores"]) & set(self.lease(hog)["cores"]))
+
+    def test_no_backfill_when_small_would_delay_head(self):
+        self.mk()
+        hog = self.op("lease", owner="hog", cores=6, est_s=100)["id"]
+        self.s.tick()
+        big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
+        small = self.op("lease", owner="small", cores=1, est_s=500, prio="background")["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(small)["status"], "waiting")   # 會拖晚大單（大單在 hog 結束時就能開）
+
+    def test_backfill_stops_after_max_wait_so_head_never_starves(self):
+        self.mk(lease_backfill_max_wait_s=100)
+        hog = self.op("lease", owner="hog", cores=6, est_s=10000, max_s=10000)["id"]
+        self.s.tick()
+        big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
+        self.now += 150                                            # 大單已等超過上限
+        small = self.op("lease", owner="small", cores=1, est_s=10, prio="background")["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(small)["status"], "waiting")   # 停回填：空核留給大單
+        self.op("lease-release", id=hog)
+        self.s.tick()
+        self.assertEqual(self.lease(big)["status"], "granted")     # 核一空出來大單先拿，不餓死
+        self.assertEqual(self.lease(small)["status"], "waiting")
+
+    def test_backfill_disabled_by_config(self):
+        self.mk(lease_backfill_max_wait_s=0)
+        hog = self.op("lease", owner="hog", cores=6, est_s=1000)["id"]
+        self.s.tick()
+        self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")
+        small = self.op("lease", owner="small", cores=1, est_s=10, prio="background")["id"]
+        self.s.tick()
+        self.assertEqual(self.lease(small)["status"], "waiting")   # 關回填＝舊行為：排頭擋住全部
 
 
 class InteropTest(LeaseBase):

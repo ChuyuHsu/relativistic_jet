@@ -65,6 +65,7 @@ class Config:
     lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
     lease_aging_s: int = 900          # 等超過這麼久升一級優先序；0＝不升
+    lease_backfill_max_wait_s: int = 1800  # 排頭租約等核超過這麼久就停止回填（保它不餓死）；0＝關回填（排頭擋住全部）
     require_approval: bool = True
     test_cmd: List[str] = field(default_factory=list)
     classify_cmd: Optional[List[str]] = None
@@ -228,6 +229,7 @@ def parse(d: dict) -> Config:
         lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),
+        lease_backfill_max_wait_s=int(lim.get("lease_backfill_max_wait_s", 1800)),
         require_approval=pol.get("require_approval", True),
         test_cmd=_need(cmds, "test", list),
         classify_cmd=cmds.get("classify"),
@@ -411,6 +413,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("cores.max_selftest_slots 不能是負的")
     if c.baseline_history < 1:
         raise ConfigError("limits.baseline_history 必須 ≥ 1")
+    if isinstance(c.lease_backfill_max_wait_s, bool) or c.lease_backfill_max_wait_s < 0:
+        raise ConfigError("limits.lease_backfill_max_wait_s 必須是 ≥0 的數字（0＝關回填）")
     if isinstance(c.drain_max_s, bool) or not isinstance(c.drain_max_s, (int, float)) or c.drain_max_s < 0:
         raise ConfigError("limits.drain_max_s 必須 ≥ 0（0＝一直等）")
     if not isinstance(c.handover, bool):
