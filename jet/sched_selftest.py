@@ -94,7 +94,7 @@ class SelftestMixin:
         return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
 
     # ---------- 照 tree 沿用已全綠結果（設定關閉或判不出就照舊實跑） ----------
-    def _reuse_selftest_plan(self, prefix):
+    def _reuse_selftest_plan(self, prefix, ncores, timeout_s):
         from . import reuse as _reuse
         if not getattr(self.cfg, "reuse_enabled", True):
             return None
@@ -103,8 +103,10 @@ class SelftestMixin:
             if not tree:
                 return None
             cur_diff = sorted(self.repo.changed_files(prefix, self.main))
+            tver = self._reuse_tver(prefix, ncores, timeout_s)
             dec = _reuse.plan_reuse(_reuse.DbReuseStore(self.con), self.repo, self.cfg,
-                                    "selftest", prefix, tree, cur_diff, _reuse.tool_version(self.cfg))
+                                    "selftest", prefix, tree, cur_diff, tver,
+                                    cmd=_reuse.expanded_cmd(self.cfg, "selftest", ncores))
             if dec:
                 dec["tree"] = tree
             return dec
@@ -189,7 +191,7 @@ class SelftestMixin:
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
-            dec = self._reuse_selftest_plan(res.prefixes[-1])
+            dec = self._reuse_selftest_plan(res.prefixes[-1], self.cfg.selftest_cores * k, self.cfg.selftest_timeout_s)
             if dec is not None and not dec.get("remaining"):
                 self._reuse_synth_selftest_pass(r, res.prefixes[-1], dec)   # 整批沿用：0 派工
                 continue

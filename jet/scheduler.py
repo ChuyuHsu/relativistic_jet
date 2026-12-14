@@ -934,15 +934,53 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self.con.execute("INSERT OR REPLACE INTO item_times(run_id,item,secs,start_ts,end_ts) VALUES(?,?,?,?,?)",
                              (j.run_id, item, secs, a, b))
 
+    def _godot_version(self):
+        """工具版本組成之一：Godot 版本（設定字串優先，否則跑設定給的版本指令取第一行；取不到空字串）。"""
+        cached = getattr(self, "_reuse_godot_version", None)
+        if cached is not None:
+            return cached
+        v = str(getattr(self.cfg, "reuse_godot_version", "") or "")
+        cmd = getattr(self.cfg, "reuse_godot_version_cmd", ()) or ()
+        if not v and cmd:
+            try:
+                out = subprocess.run(list(cmd), capture_output=True, text=True, timeout=15)
+                lines = (out.stdout or "").strip().splitlines()
+                v = lines[0].strip() if lines else ""
+            except Exception:
+                v = ""
+        self._reuse_godot_version = v
+        return v
+
+    def _reuse_tver(self, commit, ncores, timeout_s):
+        """這次實跑的工具版本：含實際核數／逾時、Godot 版本與指定工具檔在被測提交的內容雜湊。"""
+        import hashlib as _hl
+        from . import reuse as _reuse
+        hashes = {}
+        for p in getattr(self.cfg, "reuse_tool_files", ()) or ():
+            txt = None
+            if hasattr(self.repo, "show_file"):
+                try:
+                    txt = self.repo.show_file(commit, p)
+                except Exception:
+                    txt = None
+            hashes[p] = _hl.sha256((txt or "").encode("utf-8")).hexdigest()[:16]
+        return _reuse.tool_version(self.cfg, ncores=ncores, timeout_s=timeout_s,
+                                   godot_version=self._godot_version(), tool_file_hashes=hashes)
+
     def _record_reuse(self, j, res):
-        """把這跑的逐項結果記進沿用庫（tree 鑰匙）：整場成功才記綠、紅項記壞；讀不到報告項目就不記。
-        只記不擋：失敗只寫 log，不影響這跑的判定（核已歸還）。"""
+        """把這跑的逐項結果記進沿用庫（tree 鑰匙）。
+
+        候選宇宙只來自「非 partial 的完整全綠整輪」：有 only 的跑（部分沿用、
+        recheck、pretry）一律不記 item_set、也不記 pass；紅項照常以整輪指令的
+        鑰匙記壞（毒化到完整跑的查詢）。讀不到報告項目就不記。只記不擋。
+        """
         from . import reuse as _reuse
         if not getattr(self.cfg, "reuse_enabled", True):
             return
         if res.status in ("infra", "cancelled"):
             return
-        row = self.con.execute("SELECT layer, commit_sha, base_sha, report_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
+        row = self.con.execute("SELECT layer, commit_sha, base_sha, report_path, timeout_s, units"
+                               " FROM runs WHERE id=?", (j.run_id,)).fetchone()
         if row is None or not row["report_path"]:
             return
         tested_sha = row["commit_sha"] or j.head_sha
@@ -957,28 +995,36 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         tree = self.repo.tree_hash_of(tested_sha) if hasattr(self.repo, "tree_hash_of") else None
         if not tree:
             return
-        tver = _reuse.tool_version(self.cfg)
+        layer = row["layer"] or j.kind
+        ncores = j.units or row["units"] or 0
+        timeout_s = row["timeout_s"]
+        tver = self._reuse_tver(tested_sha, ncores, timeout_s)
+        cmd = _reuse.expanded_cmd(self.cfg, layer, ncores)          # 整輪指令（only 空）
+        job_only = getattr(getattr(j.handle, "job", None), "only", None)
+        partial = bool(job_only) or j.kind in ("recheck", "pretry")
         store_r = _reuse.DbReuseStore(self.con)
         by_id = {str(it.get("id")): str(it.get("status")) for it in items if isinstance(it, dict)}
         whole_ok = (res.status == "pass" and res.exit_code == 0 and not res.failed_items
-                    and all(by_id.get(i) not in ("fail", "timeout") for i in ids))
+                    and all(by_id.get(i) == "pass" for i in ids))
         src = f"run {j.run_id}"
         for i in ids:
             if by_id.get(i) in ("fail", "timeout"):
-                store_r.record_bad(tree, i, tver, run_id=j.run_id, source=src, commit_sha=tested_sha)
-            elif whole_ok and by_id.get(i) == "pass":
-                store_r.record_pass(tree, i, tver, run_id=j.run_id, source=src, commit_sha=tested_sha,
+                store_r.record_bad(tree, i, tver, cmd=cmd, run_id=j.run_id, source=src, commit_sha=tested_sha)
+            elif whole_ok and not partial and by_id.get(i) == "pass":
+                store_r.record_pass(tree, i, tver, cmd=cmd, run_id=j.run_id, source=src, commit_sha=tested_sha,
                                     wall_s=getattr(res, "duration_s", None), cpu_s=getattr(res, "cpu_s", None))
         for i in res.failed_items or []:
             if str(i) not in ids:
-                store_r.record_bad(tree, str(i), tver, run_id=j.run_id, source=src, commit_sha=tested_sha)
+                store_r.record_bad(tree, str(i), tver, cmd=cmd, run_id=j.run_id, source=src, commit_sha=tested_sha)
+        if partial or not whole_ok:
+            return                                                  # 部分跑／非整場全綠：不進候選宇宙
         try:
             diff = sorted(self.repo.changed_files(tested_sha, row["base_sha"])) if row["base_sha"] else \
                    sorted(self.repo.changed_files(tested_sha, tested_sha))
         except Exception:
             diff = []
-        store_r.record_item_set(row["layer"] or j.kind, tree, tested_sha, row["base_sha"], tver, ids, diff,
-                                res.status, run_id=j.run_id, source=src,
+        store_r.record_item_set(layer, tree, tested_sha, row["base_sha"], tver, ids, diff,
+                                res.status, cmd=cmd, complete=True, run_id=j.run_id, source=src,
                                 wall_s=getattr(res, "duration_s", None), cpu_s=getattr(res, "cpu_s", None))
 
     def _record_loop_run(self, j, res):

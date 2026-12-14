@@ -125,15 +125,17 @@ CREATE TABLE IF NOT EXISTS audit(      -- 所有寫入操作留紀錄
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at REAL NOT NULL, actor TEXT, action TEXT NOT NULL, args TEXT
 );
-CREATE TABLE IF NOT EXISTS reuse_results(   -- 照 tree 沿用的逐項紀錄：key＝(tree, 項目, 工具版本) 的 sha；status=pass|bad（bad 不被 pass 蓋掉）
+CREATE TABLE IF NOT EXISTS reuse_results(   -- 照 tree 沿用的逐項紀錄：key＝(tree, 指令, 項目, 工具版本) 的 sha；status=pass|bad（bad 不被 pass 蓋掉）
   key TEXT PRIMARY KEY, tree_hash TEXT NOT NULL, item TEXT NOT NULL, tool_version TEXT NOT NULL,
-  status TEXT NOT NULL, run_id INTEGER, source TEXT, commit_sha TEXT, wall_s REAL, cpu_s REAL, at REAL NOT NULL
+  cmd TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, run_id INTEGER, source TEXT, commit_sha TEXT,
+  wall_s REAL, cpu_s REAL, at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reuse_results_tree ON reuse_results(tree_hash, tool_version);
-CREATE TABLE IF NOT EXISTS reuse_item_sets( -- 每跑記一筆項目集合（給沿用時知道這批要跑哪些）
+CREATE TABLE IF NOT EXISTS reuse_item_sets( -- 每跑記一筆項目集合（complete=1 才是完整全綠整輪，候選只認這種）
   id INTEGER PRIMARY KEY AUTOINCREMENT, layer TEXT NOT NULL, tree_hash TEXT NOT NULL,
   commit_sha TEXT, base_sha TEXT, tool_version TEXT NOT NULL, items TEXT NOT NULL, diff_files TEXT NOT NULL,
-  status TEXT NOT NULL, run_id INTEGER, source TEXT, wall_s REAL, cpu_s REAL, at REAL NOT NULL
+  status TEXT NOT NULL, cmd TEXT NOT NULL DEFAULT '', complete INTEGER NOT NULL DEFAULT 0,
+  run_id INTEGER, source TEXT, wall_s REAL, cpu_s REAL, at REAL NOT NULL
 );
 """
 
@@ -176,6 +178,14 @@ def migrate(con: sqlite3.Connection) -> None:
     if "whole" not in cols:               # 舊資料庫：整顆獨佔旗標，舊列是 0（執行緒租約）
         con.execute("ALTER TABLE leases ADD COLUMN whole INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE INDEX IF NOT EXISTS leases_token ON leases(client_token)")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(reuse_results)")]
+    if cols and "cmd" not in cols:        # 舊庫的沿用表補欄（舊紀錄鑰匙是舊版，無此欄一律不命中）
+        con.execute("ALTER TABLE reuse_results ADD COLUMN cmd TEXT NOT NULL DEFAULT ''")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(reuse_item_sets)")]
+    if cols and "cmd" not in cols:
+        con.execute("ALTER TABLE reuse_item_sets ADD COLUMN cmd TEXT NOT NULL DEFAULT ''")
+    if cols and "complete" not in cols:   # 舊集合一律不完整（候選只認新記的完整全綠整輪）
+        con.execute("ALTER TABLE reuse_item_sets ADD COLUMN complete INTEGER NOT NULL DEFAULT 0")
     if con.execute("SELECT 1 FROM meta WHERE key='instance_id'").fetchone() is None:
         import secrets
         con.execute("INSERT INTO meta VALUES('instance_id', ?)", (secrets.token_hex(4),))   # 資料庫建立時產生，事件編號用它當前綴

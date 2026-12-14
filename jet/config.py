@@ -116,7 +116,10 @@ class Config:
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
     reuse_enabled: bool = True        # 照 tree 沿用已全綠結果；false＝一鍵關掉（不記錄、不查詢，照舊實跑）
-    reuse_deny_prefixes: tuple = ()   # 管制路徑前綴：差分碰到就不沿用（只差清單外的文件才等價沿用）；空＝只認 tree 完全相同
+    reuse_deny_prefixes: tuple = ()   # 保留欄位（白名單判讀下不再用；只差文件改白名單認定）
+    reuse_tool_files: tuple = ()      # 工具版本組成：這些 repo 相對路徑的內容在被測提交的雜湊進鑰匙（變了就不沿用）
+    reuse_godot_version: str = ""     # 工具版本組成：Godot 版本字串（沒給就跑 reuse_godot_version_cmd 取）
+    reuse_godot_version_cmd: tuple = ()   # 取 Godot 版本的指令（argv 陣列，在測試工作目錄外跑，只取第一行）
 
 
 def _nightly_at(v):
@@ -290,6 +293,9 @@ def parse(d: dict) -> Config:
         compose_regen=_parse_regen((d.get("compose") or {}).get("regen")),
         reuse_enabled=bool((d.get("reuse") or {}).get("enabled", True)),
         reuse_deny_prefixes=_parse_reuse_deny((d.get("reuse") or {}).get("deny_prefixes")),
+        reuse_tool_files=_parse_reuse_files((d.get("reuse") or {}).get("tool_files")),
+        reuse_godot_version=str((d.get("reuse") or {}).get("godot_version") or ""),
+        reuse_godot_version_cmd=tuple(str(x) for x in ((d.get("reuse") or {}).get("godot_version_cmd") or ())),
     )
     _validate(cfg)
     return cfg
@@ -313,6 +319,21 @@ def _parse_reuse_deny(v):
         x = x.strip()
         if x.startswith("/") or ".." in x.split("/") or "*" in x or "?" in x:
             raise ConfigError(f"reuse.deny_prefixes 只能是相對路徑前綴（不用萬用字元）：{x!r}")
+        if x not in out:
+            out.append(x)
+    return tuple(out)
+
+
+def _parse_reuse_files(v):
+    if v is None:
+        return ()
+    if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+        raise ConfigError("reuse.tool_files 必須是非空字串的陣列")
+    out = []
+    for x in v:
+        x = x.strip()
+        if x.startswith("/") or ".." in x.split("/") or any(ch in x for ch in "*?["):
+            raise ConfigError(f"reuse.tool_files 只能是相對路徑（不用萬用字元）：{x!r}")
         if x not in out:
             out.append(x)
     return tuple(out)

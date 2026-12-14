@@ -17,6 +17,7 @@ class FakeRepo:
         self.main_files = {}    # main sha → 該次更動的檔案（給純文件判斷）
         self.trees = {}         # sha → tree hash（沿用判斷用；沒定的用 sha 本身當 tree）
         self.between = {}       # (a, b) → 差分檔案清單（files_between 用，兩個方向同一份）
+        self.tool_contents = {} # (sha, path) → 工具檔內容（沿用工具版本用）
         self.merged = {}
         self.ff_log = []
         self.drop_res = {}      # 分支 → drop_check 回傳（或要丟的例外）
@@ -62,6 +63,9 @@ class FakeRepo:
 
     def tree_hash_of(self, sha):
         return self.trees.get(sha, f"tree:{sha}")
+
+    def show_file(self, sha, path, limit=1 << 20):
+        return getattr(self, "tool_contents", {}).get((sha, path))
 
     def files_between(self, a, b):
         return list(self.between.get((a, b), self.between.get((b, a), [])))

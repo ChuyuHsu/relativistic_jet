@@ -38,22 +38,27 @@ class ReportExecutor(FakeExecutor):
 
 
 class ReuseBase(Base):
-    def mk_reuse(self, enabled=True, deny=("src/",), loop=False):
-        self.mk(workflow={"mode": "direct_merge", "loop": {"enabled": loop}},
+    def mk_reuse(self, enabled=True, deny=("src/",), loop=False, rerun_until=0):
+        self.mk(workflow={"mode": "direct_merge", "loop": {"enabled": loop, "rerun_green_until": rerun_until}},
                 reuse={"enabled": enabled, "deny_prefixes": list(deny)})
         self.ex = ReportExecutor(self.repo, 0)
         self.s.executor = self.ex
-        self.tver = reuse.tool_version(self.cfg)
+        self.tver = self.s._reuse_tver("m0>a", 1, 600)
+        self.tver_gate = self.s._reuse_tver("mX", 1, 3600)
+        self.cmd = reuse.expanded_cmd(self.cfg, "selftest", 1)
+        self.cmd_gate = reuse.expanded_cmd(self.cfg, "gate", 1)
         self.rs = reuse.DbReuseStore(self.con)
 
     def seed_set(self, layer, tree, items, commit="oldstack", diff=("src/a.py",), run_id=7, bad=(), skip=()):
+        tv = self.tver_gate if layer == "gate" else self.tver
+        cm = self.cmd_gate if layer == "gate" else self.cmd
         for i in items:
             if i in bad:
-                self.rs.record_bad(tree, i, self.tver, run_id=run_id, source=f"run {run_id}", commit_sha=commit)
+                self.rs.record_bad(tree, i, tv, cmd=cm, run_id=run_id, source=f"run {run_id}", commit_sha=commit)
             elif i not in skip:
-                self.rs.record_pass(tree, i, self.tver, run_id=run_id, source=f"run {run_id}", commit_sha=commit)
-        self.rs.record_item_set(layer, tree, commit, "m0", self.tver, list(items), list(diff),
-                                "pass", run_id=run_id, source=f"run {run_id}")
+                self.rs.record_pass(tree, i, tv, cmd=cm, run_id=run_id, source=f"run {run_id}", commit_sha=commit)
+        self.rs.record_item_set(layer, tree, commit, "m0", tv, list(items), list(diff),
+                                "pass", cmd=cm, complete=True, run_id=run_id, source=f"run {run_id}")
 
     def launch_self(self):
         return [j for j in self.ex.started if j.layer == "selftest"]
@@ -143,9 +148,9 @@ class Samples(ReuseBase):
         self.approve_all("a")
         self.go(until=lambda: self.state("a") == "merged")
         tree = self.repo.tree_hash_of("m0>a")
-        self.assertTrue(self.rs.lookup(tree, "i1", self.tver))
-        sets = self.rs.item_sets("selftest", self.tver)
-        self.assertTrue(sets and sets[0]["items"] == ITEMS, sets)
+        self.assertTrue(self.rs.lookup(tree, "i1", self.tver, cmd=self.cmd))
+        sets = self.rs.item_sets("selftest", self.tver, status="pass")
+        self.assertTrue(sets and sets[0]["items"] == ITEMS and sets[0]["complete"] == 1, sets)
         print(f"REUSE_TEST record_ok tree_items={len(sets[0]['items'])}")
 
     def test_sample5_loop_reuse_no_launch(self):
@@ -153,9 +158,9 @@ class Samples(ReuseBase):
         self.repo.main = "mX"
         self.repo.trees["mX"] = TREE_OLD
         for i in GATE_ITEMS:
-            self.rs.record_pass(TREE_OLD, i, self.tver, run_id=9, source="run 9", commit_sha="oldmain")
-        self.rs.record_item_set("gate", TREE_OLD, "oldmain", "oldmain", self.tver, GATE_ITEMS, [],
-                                "pass", run_id=9, source="run 9")
+            self.rs.record_pass(TREE_OLD, i, self.tver_gate, cmd=self.cmd_gate, run_id=9, source="run 9", commit_sha="oldmain")
+        self.rs.record_item_set("gate", TREE_OLD, "oldmain", "oldmain", self.tver_gate, GATE_ITEMS, [],
+                                "pass", cmd=self.cmd_gate, complete=True, run_id=9, source="run 9")
         for _ in range(6):
             self.s.tick()
         launched = len([j for j in self.ex.started if j.layer == "gate"])
@@ -169,6 +174,89 @@ class Samples(ReuseBase):
         self.assertIn(TREE_OLD[:9], detail)
         self.assertIn("沿用 run 9＠tree " + TREE_OLD[:9], detail)
 
+
+
+    def test_probe_partial_subset_not_candidate(self):
+        """探針 P1：部分跑的子集合不准變候選宇宙；i1 被毒化後必須實跑 i1，不能合成綠。"""
+        self.mk_reuse()
+        self.seed_set("selftest", TREE_OLD, ITEMS)
+        self.rs.record_item_set("selftest", TREE_OLD, "partialcommit", "m0", self.tver, ["i2"],
+                                ["src/a.py"], "pass", cmd=self.cmd, complete=False, run_id=5, source="run 5")
+        self.rs.record_bad(TREE_OLD, "i1", self.tver, cmd=self.cmd, run_id=9, source="run 9", commit_sha="other")
+        dec = reuse.plan_reuse(self.rs, self.repo, self.cfg, "selftest", "m0>a", TREE_OLD,
+                               ["src/a.py"], self.tver, cmd=self.cmd)
+        print(f"REUSE_TEST probe_partial candidate_items={','.join(dec['set']['items'])} remaining={','.join(dec['remaining'])} synth=0")
+        self.assertEqual(dec["set"]["items"], ITEMS)
+        self.assertEqual(dec["remaining"], ["i1"])
+        self.setup_branch(TREE_OLD)
+        self.go(until=lambda: self.state("a") == "merged")
+        jobs = self.launch_self()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].only, "i1")
+
+    def test_record_partial_run_not_candidate(self):
+        """記錄端：recheck（only=i2）那種部分跑 pass 不記候選、不記 pass。"""
+        from types import SimpleNamespace
+        from jet.executor import JobResult
+        self.mk_reuse()
+        rep = os.path.join(self.t.name, "report_partial.json")
+        with open(rep, "w", encoding="utf-8") as f:
+            json.dump({"items": [{"id": "i2", "status": "pass"}]}, f)
+        cur = self.con.execute(
+            "INSERT INTO runs(kind,branch,layer,commit_sha,base_sha,status,report_path,timeout_s,units,started_at)"
+            " VALUES('recheck','a','selftest','m0>a','m0','running',?,600,1,1000)", (rep,))
+        job = SimpleNamespace(run_id=cur.lastrowid, head_sha="a-1", kind="recheck", units=1,
+                              handle=SimpleNamespace(job=SimpleNamespace(only="i2")))
+        self.s._record_reuse(job, JobResult("pass", 0, []))
+        print("REUSE_TEST record_partial_skip ok=1")
+        self.assertEqual(self.rs.item_sets("selftest", self.tver), [])
+        self.assertIsNone(self.rs.lookup(self.repo.tree_hash_of("m0>a"), "i2", self.tver, cmd=self.cmd))
+
+    def test_toolsjet_not_doc(self):
+        """白名單補樣本：只差 tools/jet/run_tests.py 不算文件，照舊實跑。"""
+        self.mk_reuse()
+        self.seed_set("selftest", TREE_OLD, ITEMS)
+        self.repo.between[("oldstack", "m0>a")] = ["tools/jet/run_tests.py"]
+        self.setup_branch(TREE_NEW)
+        self.go(until=lambda: self.state("a") == "merged")
+        launched = len(self.launch_self())
+        print(f"REUSE_TEST toolsjet_block launched={launched} reused=0")
+        self.assertEqual(launched, 1)
+
+    def test_loop_rerun_rounds_real(self):
+        """湊連續綠輪（rerun_green_until=3）：合成綠不計數、後續輪次一律實跑。"""
+        self.mk_reuse(loop=True, rerun_until=3)
+        self.repo.main = "mX"
+        self.repo.trees["mX"] = TREE_OLD
+        for i in GATE_ITEMS:
+            self.rs.record_pass(TREE_OLD, i, self.tver_gate, cmd=self.cmd_gate, run_id=9, source="run 9", commit_sha="oldmain")
+        self.rs.record_item_set("gate", TREE_OLD, "oldmain", "oldmain", self.tver_gate, GATE_ITEMS, [],
+                                "pass", cmd=self.cmd_gate, complete=True, run_id=9, source="run 9")
+        for _ in range(12):
+            self.s.tick()
+        launched = len([j for j in self.ex.started if j.layer == "gate"])
+        streak = store.get_meta(self.con, "loop_streak")
+        print(f"REUSE_TEST loop_rerun_real launched={launched} streak_after={streak}")
+        self.assertGreaterEqual(launched, 1)
+
+    def test_bisect_rounds_real(self):
+        """main 紅二分中：探測照常實跑，不走合成綠。"""
+        self.mk_reuse(loop=True)
+        self.repo.main = "mX"
+        self.repo.trees["mX"] = TREE_OLD
+        for i in GATE_ITEMS:
+            self.rs.record_pass(TREE_OLD, i, self.tver_gate, cmd=self.cmd_gate, run_id=9, source="run 9", commit_sha="oldmain")
+        self.rs.record_item_set("gate", TREE_OLD, "oldmain", "oldmain", self.tver_gate, GATE_ITEMS, [],
+                                "pass", cmd=self.cmd_gate, complete=True, run_id=9, source="run 9")
+        store.set_meta(self.con, "loop_bisect", json.dumps(
+            {"items": ["i1"], "cands": ["c1", "c2"], "lo": -1, "hi": 1, "phase": "bisect",
+             "queue": ["c2"], "red_sha": "mX"}))
+        self.s.tick()
+        kinds = [j.kind for j in self.s.jobs.values()]
+        tested = store.get_meta(self.con, "loop_tested")
+        print(f"REUSE_TEST bisect_real launched={len(kinds)} synth=0")
+        self.assertIn("loopprobe", kinds)
+        self.assertNotEqual(tested, "mX")
 
 class StoreRules(unittest.TestCase):
     def test_bad_never_overwritten_by_pass(self):
@@ -188,6 +276,43 @@ class StoreRules(unittest.TestCase):
         self.assertTrue(rs.record_pass(TREE_OLD, "i1", "v2"))
         print("REUSE_TEST store_poison ok=1")
 
+
+    def test_key_components(self):
+        """鑰匙組成逐項不同都不沿用：指令、Godot 版本、plan 雜湊、核數、逾時。"""
+        import tempfile
+        from types import SimpleNamespace
+        from jet import db
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        con = db.connect(os.path.join(t.name, "a.sqlite"))
+        self.addCleanup(con.close)
+        rs = reuse.DbReuseStore(con)
+        cfg = SimpleNamespace(test_cmd=["t", "{layer}", "{ncores}"], reuse_godot_version="")
+        base = dict(ncores=1, timeout_s=600, godot_version="4.6.2",
+                    tool_file_hashes={"tests/plan.py": "h1"})
+        tv = reuse.tool_version(cfg, **base)
+        self.assertTrue(rs.record_pass(TREE_OLD, "i1", tv, cmd="run --seed=1"))
+        cases = [
+            ("key_cmd_diff", dict(tv=tv, cmd="run --seed=2")),
+            ("key_godot_diff", dict(tv=reuse.tool_version(cfg, **{**base, "godot_version": "4.6.3"}), cmd="run --seed=1")),
+            ("key_plan_diff", dict(tv=reuse.tool_version(cfg, **{**base, "tool_file_hashes": {"tests/plan.py": "h2"}}), cmd="run --seed=1")),
+            ("key_ncores_diff", dict(tv=reuse.tool_version(cfg, **{**base, "ncores": 2}), cmd="run --seed=1")),
+            ("key_timeout_diff", dict(tv=reuse.tool_version(cfg, **{**base, "timeout_s": 60}), cmd="run --seed=1")),
+        ]
+        for name, kw in cases:
+            miss = rs.lookup(TREE_OLD, "i1", kw["tv"], cmd=kw["cmd"]) is None
+            print(f"REUSE_TEST {name} miss={int(miss)}")
+            self.assertTrue(miss, name)
+        self.assertTrue(rs.lookup(TREE_OLD, "i1", tv, cmd="run --seed=1"))
+        # 白名單：docs/ 全算，其餘只有 excluded 樹外 *.md
+        self.assertTrue(reuse.is_doc_file("docs/anything.bin"))
+        self.assertTrue(reuse.is_doc_file("README.md"))
+        self.assertFalse(reuse.is_doc_file("tools/jet/run_tests.py"))
+        self.assertFalse(reuse.is_doc_file("tools/x.md"))
+        self.assertFalse(reuse.is_doc_file("game/x.md"))
+        self.assertFalse(reuse.is_doc_file("data/x.md"))
+        self.assertFalse(reuse.is_doc_file("tests/x.md"))
+        print("REUSE_TEST whitelist ok=1")
 
 if __name__ == "__main__":
     unittest.main()
