@@ -370,6 +370,17 @@ def cmd_cores(args):
     print(f"background={rng(cfg.background)}")
     print(f"main={rng(set(cfg.pool) - set(cfg.background))}")
     print(f"forbidden={rng(cfg.forbidden)}")
+    print(f"lease_unit={cfg.lease_unit}")
+    from .scheduler import make_pool
+    pl = make_pool(cfg)
+    if hasattr(pl, "segment_units"):
+        units = pl.segment_units("main")
+        print(f"可用實體核={len(units)}（背景段 {len(pl.bg_units)}）")
+        print(f"可用執行緒={sum(len(u) for u in units)}（背景段 {sum(len(u) for u in pl.bg_units)}）")
+        if pl.excluded:
+            print(f"排除的執行緒={rng(pl.excluded)}（兄弟執行緒不在池裡，整顆不給）")
+    else:
+        print(f"可用執行緒={len(pl.all)}（邏輯核模式）")
     return 0
 
 
@@ -466,6 +477,8 @@ def cmd_supervise(args):
 
 def _lease_body(args, token: Optional[str] = None) -> dict:
     b = {"owner": args.owner, "cores": args.cores, "est_s": args.est, "prio": args.prio}
+    if getattr(args, "whole", False):
+        b["whole"] = True
     if token:
         b["token"] = token
     if args.max is not None:
@@ -506,22 +519,36 @@ def _lease_wait(c, lid: int, wait_s: float, poll: float = 2.0) -> dict:
         time.sleep(poll)
 
 
+def _lease_unit(args) -> str:
+    """租約單位（cores.lease_unit）；讀不到設定就當預設的執行緒語意。"""
+    try:
+        return config.load(_cfg_path(args)).lease_unit
+    except (config.ConfigError, OSError):
+        return "thread"
+
+
+def _lease_mode(r, unit: str) -> str:
+    return "獨佔" if r.get("whole") else ("執行緒" if unit == "thread" else "實體核")
+
+
 def cmd_lease(args):
     c = _client(args, need_write=args.action in ("request", "release", "run"))
+    unit = _lease_unit(args)
     if args.action == "release" and args.id is None:
         raise ClientError("release 要給 --id")
     if args.action == "list":
         rows = c.get("/leases" + ("?all=1" if args.all else ""))
         pct = lambda u: "-" if u is None else f"{int(u * 100)}%" + ("⚠" if u < 0.3 else "")
-        return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"], str(r["units"]),
+        return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"],
+                                          f'{r["units"]} {_lease_mode(r, unit)}',
                                           ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
                                          for r in rows],
-                                        ["id", "owner", "狀態", "優先", "實體核", "核", "預估秒", "用量"]))
+                                        ["id", "owner", "狀態", "優先", "需求", "核", "預估秒", "用量"]))
     if args.action == "stats":
         rows = c.get(f"/leases/stats?days={args.days}")
-        return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}",
-                                          "-" if r["util"] is None else f"{int(r['util'] * 100)}%", str(r["low"])] for r in rows],
-                                        ["owner", "張數", "平均實體核", "平均用量", "用不到三成"]))
+        return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}", str(r.get("whole_n") or 0),
+                                          "-" if r["util"] is None else "%d%%" % int(r["util"] * 100), str(r["low"])] for r in rows],
+                                        ["owner", "張數", "平均需求（執行緒）", "獨佔張數", "平均用量", "用不到三成"]))
     if args.action == "release":
         return _out(args, c.post("/lease-release", {"id": args.id}), f"租約 #{args.id} 已歸還")
     import secrets
@@ -694,7 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("action", choices=["request", "run", "release", "list", "stats"])
     sp.add_argument("--days", type=float, default=7, help="stats：看最近幾天")
     sp.add_argument("--id", type=int, help="release 用的租約編號")
-    sp.add_argument("--owner", default=os.environ.get("USER", "cli")); sp.add_argument("--cores", type=int, default=1, help="實體核數")
+    sp.add_argument("--owner", default=os.environ.get("USER", "cli")); sp.add_argument("--cores", type=int, default=1, help="要幾條執行緒（帶 --whole 時是實體核數）")
+    sp.add_argument("--whole", action="store_true", help="獨佔整顆實體核（計時敏感的測試用；兄弟執行緒不給別人）")
     sp.add_argument("--est", type=float, default=600, help="預估秒數"); sp.add_argument("--max", type=float, help="最長秒數（預設預估的兩倍）")
     sp.add_argument("--prio", default="normal", choices=["urgent", "selftest", "normal", "background"])
     sp.add_argument("--note"); sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")

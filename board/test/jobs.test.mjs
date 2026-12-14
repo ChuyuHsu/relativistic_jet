@@ -38,8 +38,16 @@ test('權限與格式', async () => {
   assert.equal((await call(e, 'POST', '/api/jobs', spec, 'rd')).status, 401);
   assert.equal((await call(e, 'GET', '/api/queue/jobs', undefined, 'bad')).status, 401);
   assert.equal((await call(e, 'POST', '/hooks/jobs', { id: 'x', status: 'pass' }, 't')).status, 401);
-  for (const bad of [{ ...spec, cmd: '' }, { ...spec, cores: 0 }, { ...spec, branch: undefined }, { ...spec, prio: 'vip' }, { ...spec, actor: '' }])
+  for (const bad of [{ ...spec, cmd: '' }, { ...spec, cores: 0 }, { ...spec, branch: undefined }, { ...spec, prio: 'vip' }, { ...spec, actor: '' }, { ...spec, whole: 1 }])
     assert.equal((await call(e, 'POST', '/api/jobs', bad)).status, 400, JSON.stringify(bad));
+});
+
+test('whole 透傳給排隊器領單', async () => {
+  const e = env();
+  const r = await call(e, 'POST', '/api/jobs', { ...spec, whole: true });
+  assert.equal(r.status, 201);
+  const q = await (await call(e, 'GET', '/api/queue/jobs', undefined, 'h')).json();
+  assert.equal(q.jobs[0].spec.whole, true);
 });
 
 test('取消', async () => {

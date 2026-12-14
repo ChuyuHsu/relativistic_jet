@@ -38,6 +38,14 @@ class PoolCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             self.assertEqual(cores.pool_check(cfg_of(t, "0,4,1,5"), TOPO)[0][0], "ok")
 
+    def test_forbidden_sibling_excluded_without_warning(self):
+        # 保留核（forbidden 0）的兄弟 4 不在池裡是刻意的：不算設定錯誤、不跳警告
+        with tempfile.TemporaryDirectory() as t:
+            d = cfg_of(t, "4,1,5")
+            d.forbidden = [0]
+            r = cores.pool_check(d, TOPO)
+            self.assertEqual(r[0][0], "ok", r)
+
     def test_logical_mode_ok(self):
         with tempfile.TemporaryDirectory() as t:
             self.assertEqual(cores.pool_check(cfg_of(t, "0-3", unit="logical"), TOPO)[0][0], "ok")

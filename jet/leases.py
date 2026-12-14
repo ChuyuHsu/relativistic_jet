@@ -52,13 +52,17 @@ def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     if prio not in PRIOS:
         raise LeaseError(f"prio 只能是 {'／'.join(PRIOS)}")
     note = str(args.get("note") or "")[:200]
+    whole = args.get("whole", 0)
+    if whole not in (0, 1, True, False):
+        raise LeaseError("whole 只能是 true 或 false")
+    whole = 1 if whole in (1, True) else 0
     token = _token(args)
     if token:                              # 同一個憑證只建一張：重送不會多出一張
         row = con.execute("SELECT id, status FROM leases WHERE client_token=?", (token,)).fetchone()
         if row is not None:
             return {"id": row["id"], "status": row["status"]}
-    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at,client_token) "
-                      "VALUES(?,?,?,?,?,?,'waiting',?,?)", (owner, units, est, mx, PRIOS[prio], note, now, token))
+    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at,client_token,whole) "
+                      "VALUES(?,?,?,?,?,?,'waiting',?,?,?)", (owner, units, est, mx, PRIOS[prio], note, now, token, whole))
     return {"id": cur.lastrowid, "status": "waiting"}
 
 
@@ -143,7 +147,7 @@ def query(con, lid: Optional[int] = None, active_only: bool = True) -> Any:
 def stats(con, since: float) -> List[Dict[str, Any]]:
     """每個 owner 的租約用量：幾張、平均要幾顆實體核、平均用量、低用量張數。"""
     rows = con.execute(
-        "SELECT owner, COUNT(*) n, AVG(units) units, AVG(util) util, "
+        "SELECT owner, COUNT(*) n, AVG(units) units, SUM(COALESCE(whole,0)) whole_n, AVG(util) util, "
         "SUM(CASE WHEN util IS NOT NULL AND util < ? THEN 1 ELSE 0 END) low, "
         "SUM(COALESCE(ended_at, granted_at) - granted_at) secs "
         "FROM leases WHERE granted_at IS NOT NULL AND granted_at >= ? GROUP BY owner ORDER BY owner",
@@ -179,18 +183,22 @@ class LeaseBook:
     def __init__(self, sched):
         self.s = sched
         self.held: Dict[int, List[int]] = {}      # 租約 id → 占著的邏輯核
+        self.whole: Dict[int, int] = {}           # 租約 id → 是不是整顆獨佔（1）
         self.term_sent: Dict[int, float] = {}     # 逾時已送 SIGTERM 的時間
         self.cpu: Dict[int, float] = {}           # 租約行程群組最近一次量到的累計 CPU 秒數
         self.block_prio: Optional[int] = None     # 排頭租約的有效優先序（核不夠時），比它低的新工作不派
         self._recovered = False
 
     def _recover(self):
-        """換版重啟：已核准的租約把核重新記成占用。"""
+        """換版重啟：已核准的租約把核重新記成占用。
+        整顆獨佔的照舊整顆占用；執行緒租約只占列出的執行緒（同核另一條的租約不受影響）。"""
         self._recovered = True
         for r in self.s.con.execute("SELECT * FROM leases WHERE status='granted'"):
             cores = [int(x) for x in (r["cores"] or "").split(",") if x]
-            if cores and self.s.pool.reserve(cores):
+            ok = bool(cores) and (self.s.pool.reserve(cores) if r["whole"] else self.s.pool.reserve_threads(cores))
+            if ok:
                 self.held[r["id"]] = cores
+                self.whole[r["id"]] = int(r["whole"] or 0)
             else:
                 _end(self.s.con, r["id"], "lost", self.s.clock(), "換版後核已被占用，收回")
 
@@ -207,7 +215,7 @@ class LeaseBook:
         for lid in list(self.held):
             r = rows.get(lid)
             if r is None or r["status"] != "granted":
-                s.pool.release(self.held.pop(lid))
+                self._drop(lid)
                 self.term_sent.pop(lid, None)
                 if r is not None:
                     self._finalize(lid)
@@ -231,26 +239,28 @@ class LeaseBook:
                         continue
                     _kill_group(r["pgid"], signal.SIGKILL)
                 _end(con, lid, "expired", now, f"超過最長 {int(r['max_s'])} 秒")
-                s.pool.release(self.held.pop(lid))
+                self._drop(lid)
                 self.term_sent.pop(lid, None)
                 self._finalize(lid)
             elif cfg.lease_heartbeat_s and now - hb > cfg.lease_heartbeat_s:
                 _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
-                s.pool.release(self.held.pop(lid))
+                self._drop(lid)
                 self._finalize(lid)
         # 2. 配核：照有效優先序、送出時間。排頭配不到核時不全停：後面的小單符合回填條件
         #    （預估結束早於大單預計開始、或授予後仍空得出大單要的單位、且大單等候未超過上限）就照派。
         self.block_prio = None
         waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
         waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
-        total = len(s.pool.segment_units("main")) if hasattr(s.pool, "segment_units") else len(s.pool.all)
         seg = "main" if cfg.background else None
+        total = self.s.pool.capacity(seg) if self._thread_mode() else (
+            len(s.pool.segment_units(seg)) if hasattr(s.pool, "segment_units") else len(s.pool.all))
 
         def grant(r, cores):
             mx = min(r["max_s"], cfg.lease_max_s)
             con.execute("UPDATE leases SET status='granted', cores=?, granted_at=?, deadline=?, heartbeat_at=? WHERE id=?",
                         (",".join(map(str, cores)), now, now + mx, now, r["id"]))
             self.held[r["id"]] = cores
+            self.whole[r["id"]] = int(r["whole"] or 0)
 
         head = None          # 第一張配不到核的排頭租約（row）
         shadow = None        # 它預計能開始的時間（epoch）
@@ -259,7 +269,7 @@ class LeaseBook:
                 _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
                 continue
             if head is None:
-                cores = s._acquire(r["units"], None, seg)
+                cores = self._take(r, seg)
                 if cores:
                     grant(r, cores)
                     continue
@@ -269,24 +279,60 @@ class LeaseBook:
                 continue
             if not self._backfill_ok(r, head, shadow, seg, now):
                 continue
-            cores = s._acquire(r["units"], None, seg)
+            cores = self._take(r, seg)
             if cores:
                 grant(r, cores)
 
+    def _drop(self, lid: int) -> None:
+        """租約結束：照它當初的語意放核（執行緒租約只放自己的執行緒，整顆的放整個實體核）。"""
+        cores = self.held.pop(lid, None)
+        whole = self.whole.pop(lid, 0)
+        if cores is None:
+            return
+        if whole or not self._thread_mode():
+            self.s.pool.release(cores)
+        else:
+            self.s.pool.release_threads(cores)
+
+    def _thread_mode(self) -> bool:
+        return getattr(self.s.cfg, "lease_unit", "thread") == "thread"
+
+    def _take(self, r, seg) -> List[int]:
+        """照租約語意拿核：執行緒模式拿 units 條執行緒（whole＝整顆獨佔）；實體模式照舊拿 units 顆實體核。"""
+        if self._thread_mode():
+            return self.s._acquire_threads(int(r["units"]), bool(r["whole"]), seg)
+        return self.s._acquire(int(r["units"]), None, seg)
+
+    def _free_threads(self, seg) -> int:
+        return self.s.pool.free_threads(seg)
+
+    def _threads_per_unit(self, seg) -> int:
+        p = self.s.pool
+        if not hasattr(p, "segment_units"):
+            return 1
+        us = p.segment_units(seg)
+        return max(1, sum(len(u) for u in us) // max(1, len(us)))
+
+    def _need_threads(self, r, seg) -> int:
+        u, tpu = int(r["units"]), self._threads_per_unit(seg)
+        if not self._thread_mode():
+            return u * tpu                     # 舊語意：一張租約占整顆實體核（全部執行緒）
+        return u * tpu if r["whole"] else u
+
     def _shadow_time(self, head, seg, now) -> float:
         """排頭大單預計能開始的時間：照已授予租約的 granted_at＋est 推算，
-        依結束時間先後累計它會還回來的單位數，補滿缺口（大單要的減掉現在空的）那一刻。"""
+        依結束時間先後累計它會還回來的執行緒數，補滿缺口（大單要的減掉現在空的）那一刻。"""
         s = self.s
-        free = s.pool.free_count(seg)
-        deficit = int(head["units"]) - free
+        free = self._free_threads(seg)
+        deficit = self._need_threads(head, seg) - free
         if deficit <= 0:
             return now                # 現在就夠，配不到是別的原因（碎片）：不回填
         events = []
         if self.held:
-            q = "SELECT granted_at, est_s, units FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
+            q = "SELECT granted_at, est_s, cores FROM leases WHERE id IN (%s)" % ",".join("?" * len(self.held))
             for r in s.con.execute(q, tuple(self.held)):
                 if r["granted_at"]:
-                    events.append((r["granted_at"] + float(r["est_s"]), int(r["units"])))
+                    events.append((r["granted_at"] + float(r["est_s"]), len((r["cores"] or "").split(","))))
         events.sort()
         got = 0
         for t, u in events:
@@ -297,7 +343,7 @@ class LeaseBook:
 
     def _backfill_ok(self, r, head, shadow, seg, now) -> bool:
         """小單 r 能不能在大單 head 之前先派：大單等候未超過上限，且（預估結束不晚於大單預計開始，
-        或授予後空閒單位仍 ≥ 大單要的數量）。"""
+        或授予後空閒執行緒仍夠大單要的數量）。"""
         cfg = self.s.cfg
         max_wait = getattr(cfg, "lease_backfill_max_wait_s", 1800)
         if not max_wait:
@@ -306,7 +352,8 @@ class LeaseBook:
             return False              # 等太久了：停回填，讓大單第一個拿到核，不餓死
         if now + float(r["est_s"]) <= shadow:
             return True
-        return self.s.pool.free_count(seg) - int(r["units"]) >= int(head["units"])
+        need_r = self._need_threads(r, seg)
+        return self._free_threads(seg) - need_r >= self._need_threads(head, seg)
 
     def _finalize(self, lid: int) -> None:
         """租約結束：算用量（客戶端回報的 CPU 秒數優先，沒有就用量到的），太低記一筆。"""

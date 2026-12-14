@@ -775,6 +775,17 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         finally:
             self.pool.busy -= added
 
+    def _acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
+        """租約用：拿 n 條執行緒（whole＝整顆實體核獨佔）。外人占用的核照 _acquire 的規則先記成忙。"""
+        if self._bad is None:
+            self._bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
+        added = self._bad - self.pool.busy
+        self.pool.busy |= added
+        try:
+            return self.pool.acquire_threads(n, whole, segment)
+        finally:
+            self.pool.busy -= added
+
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None) -> bool:

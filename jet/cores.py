@@ -74,6 +74,23 @@ class CorePool:
         seg = self._segment(segment)
         return sum(1 for c in seg if c not in self.busy)
 
+    # 租約的執行緒語意（cores.lease_unit="thread"）：邏輯核模式下單位本來就是執行緒
+    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
+        return self.acquire(n, segment=segment)
+
+    def reserve_threads(self, cores: Iterable[int]) -> bool:
+        return self.reserve(cores)
+
+    def release_threads(self, cores: Iterable[int]) -> None:
+        self.release(cores)
+
+    def free_threads(self, segment: Optional[str] = None) -> int:
+        return self.free_count(segment)
+
+    def capacity(self, segment: Optional[str] = None) -> int:
+        """這個核段有幾條執行緒可用（租約「要太大、永遠配不到」的判斷用）。"""
+        return len(self._segment(segment))
+
 
 def read_topology(root: str = "/sys/devices/system/cpu") -> Dict[int, FrozenSet[int]]:
     """每顆邏輯核 → 同一個實體核上的兄弟執行緒（含自己）。讀不到的核當作自己一個實體核。"""
@@ -109,6 +126,7 @@ class PhysicalPool(CorePool):
         self.spread = spread
         self._bg_cores = set(background)
         topo = read_topology() if topo is None else topo
+        self.topo = topo
         seen: Set[int] = set()
         self.units: List[Tuple[int, ...]] = []
         self.excluded: List[int] = []
@@ -166,6 +184,69 @@ class PhysicalPool(CorePool):
 
     def free_count(self, segment: Optional[str] = None) -> int:
         return len(self._free_units(segment))
+
+    # ---- 租約的執行緒語意（cores.lease_unit="thread"）----
+    def free_threads(self, segment: Optional[str] = None) -> int:
+        units = self.segment_units(segment)
+        return sum(len(u) for u in units) - len(self.busy & {c for u in units for c in u})
+
+    def capacity(self, segment: Optional[str] = None) -> int:
+        return sum(len(u) for u in self.segment_units(segment))
+
+    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
+        """拿 n 條執行緒（whole＝整顆：n 顆實體核的全部執行緒獨佔）。
+        一般：先填已經被用掉一條的實體核（不同工作共用同一顆，把機器填滿），再每顆空核先給一條，
+        最後才拿同一顆的第二條；同一個實體核的兄弟執行緒不給兩張不同的「整顆」租約。
+        不夠就整筆不給（回空清單、不部分給）。"""
+        if n < 1:
+            return []
+        units = self.segment_units(segment)
+        if whole:                                       # 整顆：每顆要完全空
+            free = [u for u in units if not (set(u) & self.busy)]
+            if len(free) < n:
+                return []
+            got: List[int] = []
+            for u in _pick(free, units, n, self._cursor, "whole:" + (segment or ""), self.spread):
+                self.busy.update(u)
+                got.extend(u)
+            return got
+        half = [u for u in units if len(set(u) & self.busy) == len(u) - 1]   # 別人用掉一條、剩一條
+        free = [u for u in units if not (set(u) & self.busy)]
+        got = []
+        for u in half:                                  # 1. 先補滿半顆（已付的核不浪費）
+            if len(got) >= n:
+                break
+            t = min(set(u) - self.busy)
+            self.busy.add(t)
+            got.append(t)
+        firsts = []
+        for u in free:                                  # 2. 空核各先給一條
+            if len(got) >= n:
+                break
+            self.busy.add(u[0])
+            got.append(u[0])
+            firsts.append(u)
+        for u in firsts:                                # 3. 最後才用同顆的第二條
+            if len(got) >= n:
+                break
+            self.busy.add(u[1])
+            got.append(u[1])
+        if len(got) < n:
+            self.release(got)
+            return []
+        return got
+
+    def reserve_threads(self, cores: Iterable[int]) -> bool:
+        """接管上一代的執行緒租約：只把列出的執行緒記成忙（同核另一條留給別的租約）。"""
+        cores = set(cores)
+        if not cores or not cores <= set(self.all) or cores & self.busy:
+            return False
+        self.busy.update(cores)
+        return True
+
+    def release_threads(self, cores: Iterable[int]) -> None:
+        """只放掉列出的執行緒（執行緒租約用；release() 會連整個實體核一起放，那是給 jet 自己的工作）。"""
+        self.busy.difference_update(cores)
 
 
 def proc_cpu_seconds(pid: int, proc_root: str = "/proc") -> float:
@@ -420,7 +501,9 @@ def pool_check(cfg, topo=None):
         bg, rest = len(cfg.background), len(cfg.pool) - len(cfg.background)
     else:
         pp = PhysicalPool(cfg.pool, cfg.threads, topo, background=cfg.background)
-        n, ex = len(pp.units), pp.excluded
+        n = len(pp.units)
+        # 兄弟是 forbidden 的（刻意保留給人）不算設定錯誤，不跳警告；其餘被排除的才提醒
+        ex = [c for c in pp.excluded if not (pp.topo.get(c, frozenset([c])) & set(cfg.forbidden))]
         exs = f"；因為兄弟執行緒不在池裡而被排除的核：{ex[:16]}{'…' if len(ex) > 16 else ''}（把兄弟也加進 cores.pool）" if ex else ""
         if n == 0:
             return [("fail", f"實體核模式下可用實體核是 0 顆，排隊器永遠派不出工作{exs}")]

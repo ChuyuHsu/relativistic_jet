@@ -16,7 +16,8 @@ export function checkSpec(b) {
   if (!b.branch && !b.commit) return ['branch 或 commit 至少給一個'];
   const cmd = b.cmd;
   if (!(typeof cmd === 'string' && cmd.trim()) && !(strs(cmd) && cmd.length)) return ['cmd 必填：字串或字串陣列'];
-  if (!isNum(b.cores, 1) || !Number.isInteger(b.cores)) return ['cores 必填：整數 ≥ 1（實體核）'];
+  if (!isNum(b.cores, 1) || !Number.isInteger(b.cores)) return ['cores 必填：整數 ≥ 1（執行緒；whole 時是實體核）'];
+  if (b.whole != null && typeof b.whole !== 'boolean') return ['whole 必須是 true 或 false'];
   if (!isNum(b.est_s, 1)) return ['est_s 必填：數字 ≥ 1'];
   if (b.max_s != null && !isNum(b.max_s, 1)) return ['max_s 必須是數字'];
   if (b.prio != null && !PRIOS.includes(b.prio)) return [`prio 只能是 ${PRIOS.join('／')}`];
@@ -24,7 +25,7 @@ export function checkSpec(b) {
   if (b.artifacts != null && !strs(b.artifacts)) return ['artifacts 必須是字串陣列'];
   if (b.env != null && (typeof b.env !== 'object' || Array.isArray(b.env) || !Object.values(b.env).every(v => typeof v === 'string'))) return ['env 必須是字串對字串'];
   if (b.tail != null && !isNum(b.tail, 0)) return ['tail 必須是數字'];
-  for (const k of ['cmd', 'cores', 'est_s', 'max_s', 'prio', 'capture', 'artifacts', 'env', 'tail', 'note']) if (b[k] != null) out[k] = b[k];
+  for (const k of ['cmd', 'cores', 'est_s', 'max_s', 'prio', 'capture', 'artifacts', 'env', 'tail', 'note', 'whole']) if (b[k] != null) out[k] = b[k];
   if (out.note) out.note = String(out.note).slice(0, 200);
   return [null, out];
 }

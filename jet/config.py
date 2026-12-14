@@ -28,6 +28,7 @@ class Config:
     batch_cores: int = 1
     reserve_for_selftest: int = 0
     core_unit: str = "logical"        # logical＝以邏輯核計；physical＝以實體核為單位配槽
+    lease_unit: str = "thread"        # 租約單位：thread＝邏輯 CPU（執行緒，預設新行為）；physical＝實體核（舊語意，過渡開關）
     one_thread_kinds: tuple = ()     # 這些種類的工作每顆實體核只用一條執行緒（另一條空著不給別人）：並行數減半、每個測試獨享一顆實體核，換不被兄弟執行緒拖慢；kind 例：baseline、loopprobe、nightly、point、probe、pretry
     threads: str = "all"             # physical 時：all＝實體核的兄弟執行緒都給同一個槽；one＝只給一條，另一條空著
     max_selftest_slots_with_batch: int = 0   # 有批測在跑或在等時，自測最多幾槽；0＝不另外限制
@@ -192,6 +193,7 @@ def parse(d: dict) -> Config:
         batch_cores=cores.get("batch_cores", 1),
         reserve_for_selftest=cores.get("reserve_for_selftest", 0),
         core_unit=cores.get("unit", "logical"),
+        lease_unit=cores.get("lease_unit", "thread"),
         threads=cores.get("threads", "all"),
         one_thread_kinds=tuple(str(x) for x in (cores.get("one_thread_kinds") or ())),
         max_selftest_slots=cores.get("max_selftest_slots", 0),
@@ -407,6 +409,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("cores.background 的核必須都在 cores.pool 裡")
     if c.core_unit not in ("logical", "physical") or c.threads not in ("all", "one"):
         raise ConfigError('cores.unit 要是 "logical" 或 "physical"，cores.threads 要是 "all" 或 "one"')
+    if c.lease_unit not in ("thread", "physical"):
+        raise ConfigError('cores.lease_unit 要是 "thread"（執行緒，預設）或 "physical"（實體核，舊語意）')
     if not isinstance(c.max_selftest_slots_with_batch, int) or c.max_selftest_slots_with_batch < 0:
         raise ConfigError("cores.max_selftest_slots_with_batch 不能是負的")
     if c.max_selftest_slots < 0:

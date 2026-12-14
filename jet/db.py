@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告�
   owner TEXT NOT NULL, units INTEGER NOT NULL, est_s REAL NOT NULL, max_s REAL NOT NULL,
   prio INTEGER NOT NULL, note TEXT,
   status TEXT NOT NULL,              -- waiting|granted|released|expired|lost|cancelled
-  cores TEXT, pgid INTEGER,
+  cores TEXT, pgid INTEGER, whole INTEGER NOT NULL DEFAULT 0,   -- whole=1：獨佔整顆實體核（兄弟執行緒不給別人）
   requested_at REAL NOT NULL, granted_at REAL, deadline REAL, heartbeat_at REAL,
   ended_at REAL, end_reason TEXT,
   cpu_s REAL, util REAL              -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
@@ -163,6 +163,8 @@ def migrate(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE leases ADD COLUMN {col} REAL")
     if "client_token" not in cols:        # 命令列送單時帶的憑證：回 202 拿不到 id 時用它查回租約
         con.execute("ALTER TABLE leases ADD COLUMN client_token TEXT")
+    if "whole" not in cols:               # 舊資料庫：整顆獨佔旗標，舊列是 0（執行緒租約）
+        con.execute("ALTER TABLE leases ADD COLUMN whole INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE INDEX IF NOT EXISTS leases_token ON leases(client_token)")
     if con.execute("SELECT 1 FROM meta WHERE key='instance_id'").fetchone() is None:
         import secrets

@@ -81,6 +81,10 @@ def parse_spec(text: Optional[str], cfg) -> Dict[str, Any]:
     if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
         raise SpecError("env 必須是字串對字串")
     out["env"] = env
+    whole = d.get("whole", False)
+    if not isinstance(whole, bool):
+        raise SpecError("whole 必須是 true 或 false")
+    out["whole"] = whole
     out["note"] = str(d.get("note") or "")[:200]
     return out
 
@@ -170,7 +174,7 @@ class JobRunner:
                 spec = json.loads(r["spec"])
                 lease = L.request(self.s.con, self.s.clock(), {"owner": f"job:{r['board_id']}"[:64], "cores": spec["cores"],
                                                                 "est_s": spec["est_s"], "max_s": spec["max_s"],
-                                                                "prio": spec["prio"], "note": spec.get("note", "")})
+                                                                "prio": spec["prio"], "note": spec.get("note", ""), "whole": 1 if spec.get("whole") else 0})
                 self.s.con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
                                    "VALUES(?,?,?,'queued',?,?,?,?)", (r["name"], r["sha"], r["target_sha"], self.s.clock(),
                                                                       r["spec"], lease["id"], r["board_id"]))
@@ -198,7 +202,8 @@ class JobRunner:
                 continue
             lease = L.request(con, self.s.clock(), {"owner": f"jetjob:{name}"[:64], "cores": spec["cores"],
                                                      "est_s": spec["est_s"], "max_s": spec["max_s"],
-                                                     "prio": spec["prio"], "note": spec["note"]})
+                                                     "prio": spec["prio"], "note": spec["note"],
+                                                     "whole": 1 if spec.get("whole") else 0})
             con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id) VALUES(?,?,?,'queued',?,?,?)",
                         (name, sha, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"]))
         # 工作分支被推新提交或被刪：還在排的舊版本取消
@@ -249,7 +254,8 @@ class JobRunner:
                 continue
             lease = L.request(con, self.s.clock(), {"owner": f"job:{bid}"[:64], "cores": spec["cores"],
                                                      "est_s": spec["est_s"], "max_s": spec["max_s"],
-                                                     "prio": spec["prio"], "note": spec["note"]})
+                                                     "prio": spec["prio"], "note": spec["note"],
+                                                     "whole": 1 if spec.get("whole") else 0})
             con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
                         "VALUES(?,?,?,'queued',?,?,?,?)",
                         (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
