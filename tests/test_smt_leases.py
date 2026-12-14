@@ -167,6 +167,68 @@ class BackfillThreadTest(Base):
         self.assertEqual(self.lease(small)["status"], "granted")       # 只剩 1 條，先給不拖晚大單的小單
 
 
+class RollbackTest(unittest.TestCase):
+    """熱修（v85 線上實例）：核不夠整筆退回時，只能放自己剛拿到的執行緒，
+    不准用整顆 release 把半忙實體核上別人的執行緒也清成空（會重複配發給下一張）。"""
+
+    def test_failed_acquire_keeps_other_holders_thread(self):
+        p = PhysicalPool(range(16), "all", TOPO)
+        a = p.acquire_threads(1)                       # 半顆：拿一條，兄弟還空著
+        self.assertEqual(len(a), 1)
+        busy_before = set(p.busy)
+        got = p.acquire_threads(16)                    # 只剩 15 條 → 整筆不給
+        self.assertEqual(got, [])
+        self.assertEqual(set(p.busy), busy_before)     # A 的執行緒還在 busy，沒有被回滾清掉
+        c = p.acquire_threads(1)                       # 下一張拿到的是別條（A 的兄弟），不是 A 那條
+        self.assertEqual(len(c), 1)
+        self.assertNotEqual(set(c), set(a))
+        self.assertEqual(set(p.busy), busy_before | set(c))
+        p.release_threads(a)
+        self.assertTrue(set(a).isdisjoint(p.busy))
+        self.assertFalse(set(c) & set(a))
+
+    def test_failed_whole_acquire_grants_nothing(self):
+        p = PhysicalPool(range(16), "all", TOPO)
+        a = p.acquire_threads(1)
+        busy_before = set(p.busy)
+        self.assertEqual(p.acquire_threads(8, whole=True), [])   # 只剩 7 顆完整的 → 不部分給
+        self.assertEqual(set(p.busy), busy_before)
+
+
+class ChurnTest(unittest.TestCase):
+    """壓力：隨機申請／釋放上千次（執行緒與整顆混用），全程沒有任何一條執行緒同時屬於兩張。"""
+
+    def test_no_thread_double_held(self):
+        import random
+        rng = random.Random(20261214)
+        p = PhysicalPool(range(16), "all", TOPO)
+        held = {}          # 執行緒 → 持有代號
+        live = []          # [(代號, [執行緒…], whole)]
+        seq = 0
+        for _ in range(4000):
+            if live and rng.random() < 0.45:
+                i = rng.randrange(len(live))
+                owner, threads, whole = live.pop(i)
+                for t in threads:
+                    self.assertEqual(held.pop(t), owner)
+                if whole:
+                    p.release(threads)                 # 整顆語意：放整個實體核（自己持有的那幾顆）
+                else:
+                    p.release_threads(threads)
+            else:
+                whole = rng.random() < 0.25
+                n = rng.randint(1, 4)
+                got = p.acquire_threads(n, whole=whole)
+                if not got:
+                    continue
+                seq += 1
+                for t in got:
+                    self.assertNotIn(t, held, f"執行緒 {t} 同時屬於兩張（第 {seq} 張）")
+                    held[t] = seq
+                live.append((seq, list(got), whole))
+            self.assertEqual({t for _, ts, _ in live for t in ts}, set(p.busy))   # 帳與池一致
+
+
 class SpecWholeTest(unittest.TestCase):
     def test_parse_spec_whole(self):
         from jet.jetjobs import parse_spec, SpecError
