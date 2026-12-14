@@ -157,7 +157,7 @@ class ReservedTest(Base):
 
 class BackfillThreadTest(Base):
     def test_small_backfills_behind_big_head_in_thread_mode(self):
-        self.mk()
+        self.mk(lease_reservation=False)     # 舊回填路徑才有此行為；預設預約路徑見 test_gate_queue
         hog = self.op("lease", owner="hog", cores=15, est_s=1000)["id"]
         self.s.tick()
         big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]

@@ -238,7 +238,7 @@ class BackfillTest(LeaseBase):
     """回填：排頭大單等核時，不拖晚它的小單先派；等太久停回填，大單不餓死。"""
 
     def test_small_backfills_behind_big_head(self):
-        self.mk()
+        self.mk(lease_reservation=False)     # 舊回填路徑（lease_reservation=false）才有此行為；預設改預約，見 test_gate_queue
         hog = self.op("lease", owner="hog", cores=6, est_s=1000)["id"]
         self.s.tick()
         big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
@@ -249,7 +249,7 @@ class BackfillTest(LeaseBase):
         self.assertFalse(set(self.lease(small)["cores"]) & set(self.lease(hog)["cores"]))
 
     def test_no_backfill_when_small_would_delay_head(self):
-        self.mk()
+        self.mk(lease_reservation=False)
         hog = self.op("lease", owner="hog", cores=6, est_s=100)["id"]
         self.s.tick()
         big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
@@ -258,7 +258,7 @@ class BackfillTest(LeaseBase):
         self.assertEqual(self.lease(small)["status"], "waiting")   # 會拖晚大單（大單在 hog 結束時就能開）
 
     def test_backfill_stops_after_max_wait_so_head_never_starves(self):
-        self.mk(lease_backfill_max_wait_s=100)
+        self.mk(lease_reservation=False, lease_backfill_max_wait_s=100)
         hog = self.op("lease", owner="hog", cores=6, est_s=10000, max_s=10000)["id"]
         self.s.tick()
         big = self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")["id"]
@@ -272,7 +272,7 @@ class BackfillTest(LeaseBase):
         self.assertEqual(self.lease(small)["status"], "waiting")
 
     def test_backfill_disabled_by_config(self):
-        self.mk(lease_backfill_max_wait_s=0)
+        self.mk(lease_reservation=False, lease_backfill_max_wait_s=0)
         hog = self.op("lease", owner="hog", cores=6, est_s=1000)["id"]
         self.s.tick()
         self.op("lease", owner="big", cores=8, est_s=60, prio="urgent")
