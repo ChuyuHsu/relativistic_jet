@@ -22,6 +22,11 @@ GATE_ITEMS = ["i1", "i2", "i3", "i4"]
 class ReportExecutor(FakeExecutor):
     """會寫報告檔的假執行器：讓排程器的沿用記錄讀得到項目清單（真執行器跑完也會寫 report.json）。"""
 
+    def adopt(self, job, pgid, remaining_s, elapsed_s=0.0):
+        h = type("H", (), {})()
+        h.job, h.left, h.pgid, h.proc = job, 0, pgid, None    # 接管來的 handle 沒有子行程
+        return h
+
     def poll(self, h):
         res = super().poll(h)
         if res is not None and getattr(h.job, "report_path", None):
@@ -257,6 +262,64 @@ class Samples(ReuseBase):
         print(f"REUSE_TEST bisect_real launched={len(kinds)} synth=0")
         self.assertIn("loopprobe", kinds)
         self.assertNotEqual(tested, "mX")
+
+
+    def test_adopted_partial_not_candidate(self):
+        """審查接管探針：真 _adopt_runs 接管的 partial run（only 遺失）不寫候選，毒化項照跑。"""
+        from jet.executor import Job, JobResult, exit_path_for
+        from jet.states import Event
+        self.mk_reuse()
+        self.seed_set("selftest", TREE_OLD, ITEMS)
+        self.repo.add("a", files=["src/a.py"])
+        self.repo.trees["m0>a"] = TREE_OLD
+        self.s._scan()
+        store.apply_event(self.con, "a", Event.SELFTEST_START)
+        wt = os.path.join(self.t.name, "wt_adopt")
+        os.makedirs(wt, exist_ok=True)
+        rep = os.path.join(self.t.name, "rep_adopted.json")
+        with open(rep, "w", encoding="utf-8") as f:
+            json.dump({"items": [{"id": "i3", "status": "pass"}]}, f)
+        logp = os.path.join(self.t.name, "adopted.log")
+        cur = self.con.execute(
+            "INSERT INTO runs(kind,branch,layer,commit_sha,base_sha,status,cores,pgid,workdir,report_path,log_path,"
+            "timeout_s,units,started_at) VALUES('selftest','a','selftest','m0>a','m0','running','2',424242,?,?,?,600,1,900)",
+            (wt, rep, logp))
+        rid = cur.lastrowid
+        _job = Job(layer="selftest", workdir=wt, cores=[2], timeout_s=600, report_path=rep, log_path=logp)
+        os.makedirs(os.path.dirname(exit_path_for(_job)), exist_ok=True)
+        with open(exit_path_for(_job), "w", encoding="utf-8") as f:
+            f.write("{}")
+        out = self.s._adopt_runs()
+        self.assertIn(rid, out)
+        self.assertEqual(self.con.execute("SELECT adopted FROM runs WHERE id=?", (rid,)).fetchone()[0], 1)
+        j = self.s.jobs.pop(rid)
+        self.s.pool.release(j.cores)
+        self.s._record_reuse(j, JobResult("pass", 0, []))
+        sets = self.rs.item_sets("selftest", self.tver, status="pass")
+        self.rs.record_bad(TREE_OLD, "i1", self.tver, cmd=self.cmd, run_id=9, source="run 9", commit_sha="other")
+        dec = reuse.plan_reuse(self.rs, self.repo, self.cfg, "selftest", "m0>a", TREE_OLD,
+                               ["src/a.py"], self.tver, cmd=self.cmd)
+        print(f"REUSE_TEST adopted_partial_skip sets={[s['items'] for s in sets]} remaining={dec['remaining'] if dec else None}")
+        self.assertEqual([s["items"] for s in sets], [ITEMS])
+        self.assertEqual(dec["remaining"], ["i1"])
+
+    def test_light_tier_not_candidate(self):
+        """light 層單項報告（run_all_light_tier）不寫候選。"""
+        from types import SimpleNamespace
+        from jet.executor import JobResult
+        self.mk_reuse()
+        rep = os.path.join(self.t.name, "rep_light.json")
+        with open(rep, "w", encoding="utf-8") as f:
+            json.dump({"items": [{"id": "run_all_light_tier", "status": "pass"}]}, f)
+        cur = self.con.execute(
+            "INSERT INTO runs(kind,branch,layer,commit_sha,base_sha,status,report_path,timeout_s,units,started_at)"
+            " VALUES('selftest','a','selftest','m0>a','m0','running',?,600,1,1000)", (rep,))
+        job = SimpleNamespace(run_id=cur.lastrowid, head_sha="a-1", kind="selftest", units=1,
+                              handle=SimpleNamespace(job=SimpleNamespace(only=None)))
+        self.s._record_reuse(job, JobResult("pass", 0, []))
+        print("REUSE_TEST light_skip ok=1")
+        self.assertEqual(self.rs.item_sets("selftest", self.tver), [])
+        self.assertIsNone(self.rs.lookup("tree:m0>a", "run_all_light_tier", self.tver, cmd=self.cmd))
 
 class StoreRules(unittest.TestCase):
     def test_bad_never_overwritten_by_pass(self):
