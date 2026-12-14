@@ -38,6 +38,8 @@ class CorePool:
     def __init__(self, cores: Iterable[int], spread: bool = False, background: Iterable[int] = ()):
         self.all: List[int] = sorted(cores)
         self.busy: Set[int] = set()
+        self.reserved: Set[int] = set()     # 預約圈住的執行緒：配核時跳過（圈內的人還在跑的不算，圈的是還空著的那幾條＋跑完就空的）
+        self.reserved_prio: Optional[int] = None   # 預約頭的有效優先序：只擋優先序比它低（數字大）的工作，高優先的照常能拿圈內核
         self.spread = spread
         self.bg: Set[int] = set(background) & set(self.all)     # 背景效能迴圈專用的核段（沒設就沒有分段）
         self._cursor: Dict[str, int] = {}
@@ -49,15 +51,39 @@ class CorePool:
             return [c for c in self.all if c not in self.bg]
         return self.all
 
-    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
-        """拿 n 顆空核；不夠就回空清單（不部分給）。segment＝bg／main：背景迴圈只拿 bg 核段，其他工作只拿其餘的。"""
+    def _reserved_applies(self, prio: Optional[int]) -> bool:
+        """這次配核要不要避開預約圈：同級與更低（數字同或大）的工作一律避圈；只有有效優先序
+        嚴格高於預約頭（數字更小）的工作可以進圈。預約頭本人走 take_exact／ignore_reserved，不經這裡。"""
+        if not self.reserved:
+            return False
+        return self.reserved_prio is None or prio is None or self.reserved_prio <= prio
+
+    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None,
+                prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
+        """拿 n 顆空核；不夠就回空清單（不部分給）。segment＝bg／main：背景迴圈只拿 bg 核段，其他工作只拿其餘的。
+        預約圈住的執行緒（reserved）跳過，不給同級與更低優先序的新工作（ignore_reserved 只給預約頭本人）。"""
         seg = self._segment(segment)
-        free = [c for c in seg if c not in self.busy]
+        held = self.busy | (self.reserved if self._reserved_applies(prio) and not ignore_reserved else set())
+        free = [c for c in seg if c not in held]
         if len(free) < n:
             return []
         got = _pick(free, seg, n, self._cursor, segment or "", self.spread)
         self.busy.update(got)
         return got
+
+    def set_reserved(self, cores: Iterable[int], prio: Optional[int] = None) -> None:
+        """圈下／改圈一組執行緒（排隊器層還在跑完、還沒空的核也在圈裡，配核時同樣跳過）。清圈時 prio 跟著清。"""
+        self.reserved = set(cores) & set(self.all)
+        self.reserved_prio = prio if self.reserved else None
+
+    def take_exact(self, cores: Iterable[int]) -> List[int]:
+        """把圈好的那組原樣拿走：全部還空著（不在 busy 裡）才給，給了就從預約圈拿掉。不夠就整筆不給。"""
+        cs = set(cores)
+        if not cs or not cs <= set(self.all) or cs & self.busy:
+            return []
+        self.busy.update(cs)
+        self.reserved.difference_update(cs)
+        return list(cores)
 
     def release(self, cores: Iterable[int]) -> None:
         self.busy.difference_update(cores)
@@ -75,8 +101,9 @@ class CorePool:
         return sum(1 for c in seg if c not in self.busy)
 
     # 租約的執行緒語意（cores.lease_unit="thread"）：邏輯核模式下單位本來就是執行緒
-    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
-        return self.acquire(n, segment=segment)
+    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None,
+                        prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
+        return self.acquire(n, segment=segment, prio=prio, ignore_reserved=ignore_reserved)
 
     def reserve_threads(self, cores: Iterable[int]) -> bool:
         return self.reserve(cores)
@@ -85,7 +112,7 @@ class CorePool:
         self.release(cores)
 
     def free_threads(self, segment: Optional[str] = None) -> int:
-        return self.free_count(segment)
+        return sum(1 for c in self._segment(segment) if c not in self.busy and c not in self.reserved)
 
     def capacity(self, segment: Optional[str] = None) -> int:
         """這個核段有幾條執行緒可用（租約「要太大、永遠配不到」的判斷用）。"""
@@ -152,11 +179,14 @@ class PhysicalPool(CorePool):
             return self.main_units
         return self.units
 
-    def _free_units(self, segment: Optional[str] = None) -> List[Tuple[int, ...]]:
-        return [u for u in self.segment_units(segment) if not (set(u) & self.busy)]
+    def _free_units(self, segment: Optional[str] = None, prio: Optional[int] = None,
+                    ignore_reserved: bool = False) -> List[Tuple[int, ...]]:
+        held = self.busy | (self.reserved if self._reserved_applies(prio) and not ignore_reserved else set())
+        return [u for u in self.segment_units(segment) if not (set(u) & held)]
 
-    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None) -> List[int]:
-        free = self._free_units(segment)
+    def acquire(self, n: int, threads: Optional[str] = None, segment: Optional[str] = None,
+                prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
+        free = self._free_units(segment, prio, ignore_reserved)
         if n < 1 or len(free) < n:
             return []
         th = threads or self.threads                  # 這次要的執行緒模式（沒指定就用池的預設）
@@ -188,12 +218,14 @@ class PhysicalPool(CorePool):
     # ---- 租約的執行緒語意（cores.lease_unit="thread"）----
     def free_threads(self, segment: Optional[str] = None) -> int:
         units = self.segment_units(segment)
-        return sum(len(u) for u in units) - len(self.busy & {c for u in units for c in u})
+        held = (self.busy | self.reserved) & {c for u in units for c in u}
+        return sum(len(u) for u in units) - len(held)
 
     def capacity(self, segment: Optional[str] = None) -> int:
         return sum(len(u) for u in self.segment_units(segment))
 
-    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None) -> List[int]:
+    def acquire_threads(self, n: int, whole: bool = False, segment: Optional[str] = None,
+                        prio: Optional[int] = None, ignore_reserved: bool = False) -> List[int]:
         """拿 n 條執行緒（whole＝整顆：n 顆實體核的全部執行緒獨佔）。
         一般：先填已經被用掉一條的實體核（不同工作共用同一顆，把機器填滿），再每顆空核先給一條，
         最後才拿同一顆的第二條；同一個實體核的兄弟執行緒不給兩張不同的「整顆」租約。
@@ -201,8 +233,9 @@ class PhysicalPool(CorePool):
         if n < 1:
             return []
         units = self.segment_units(segment)
-        if whole:                                       # 整顆：每顆要完全空
-            free = [u for u in units if not (set(u) & self.busy)]
+        held = self.busy | (self.reserved if self._reserved_applies(prio) and not ignore_reserved else set())   # 預約圈住的執行緒不給同級與更低優先的新工作
+        if whole:                                       # 整顆：每顆要完全空（忙的和圈住的都不行）
+            free = [u for u in units if not (set(u) & held)]
             if len(free) < n:
                 return []
             got: List[int] = []
@@ -210,13 +243,13 @@ class PhysicalPool(CorePool):
                 self.busy.update(u)
                 got.extend(u)
             return got
-        half = [u for u in units if len(set(u) & self.busy) == len(u) - 1]   # 別人用掉一條、剩一條
-        free = [u for u in units if not (set(u) & self.busy)]
+        half = [u for u in units if len(set(u) & held) == len(u) - 1]   # 別人用掉一條、剩一條（圈住的也算用掉）
+        free = [u for u in units if not (set(u) & held)]
         got = []
         for u in half:                                  # 1. 先補滿半顆（已付的核不浪費）
             if len(got) >= n:
                 break
-            t = min(set(u) - self.busy)
+            t = min(set(u) - held)
             self.busy.add(t)
             got.append(t)
         firsts = []
@@ -514,7 +547,7 @@ def pool_check(cfg, topo=None):
         out = [("warn", f"實體核模式：可用 {n} 顆實體核，另有 {len(ex)} 條邏輯核被排除{exs}")] if ex else \
             [("ok", f"實體核模式：可用 {n} 顆實體核")]
         bg, rest = len(pp.bg_units), len(pp.main_units)
-    if cfg.background:
+    if cfg.background and not getattr(cfg, "background_unified", True):
         unit = "實體核" if cfg.core_unit == "physical" else "核"
         if bg < bg_need:
             out.append(("fail", f"背景專用核段只有 {bg} 顆{unit}，背景工作（{'、'.join(cfg.background_kinds)}）一個要 {bg_need} 顆，永遠配不到核、不會派"))

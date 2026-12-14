@@ -66,7 +66,8 @@ class Config:
     lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
     lease_grace_s: int = 30           # 逾時先 SIGTERM，這麼久後還在就 SIGKILL
     lease_aging_s: int = 900          # 等超過這麼久升一級優先序；0＝不升
-    lease_backfill_max_wait_s: int = 1800  # 排頭租約等核超過這麼久就停止回填（保它不餓死）；0＝關回填（排頭擋住全部）
+    lease_backfill_max_wait_s: int = 1800  # 排頭租約等核超過這麼久就停止回填（保它不餓死）；0＝關回填（排頭擋住全部）。只在 lease_reservation=false 的舊路徑生效
+    lease_reservation: bool = True    # true＝預約：配不到核的排頭租約圈下一組具體執行緒／實體核（同時只圈一張），圈外照派、圈內不放新工作；false＝舊回填
     require_approval: bool = True
     test_cmd: List[str] = field(default_factory=list)
     classify_cmd: Optional[List[str]] = None
@@ -90,6 +91,8 @@ class Config:
     loop_rerun_green_until: int = 0      # 同一個 main 連續整輪綠不足 N 輪就再派一輪（湊滿停）；0＝關（綠了就停）
     loop_probe_parallel: int = 1      # 背景二分同時開幾個探測（1＝一次一個；2～3 讓二分更快、機器更滿）
     loop_timeout_s: int = 0           # 0＝同 limits 的批測逾時
+    loop_interval_s: int = 0          # 已測過的 main 距上次完成滿這麼久就再派一輪 baseline；0＝關（只在 main 變化／湊綠輪數時派）
+    loop_max_stale_s: int = 7200      # 背景整輪距上次完成超過這麼久就升 normal 優先序（防餓死）；0＝關
     nightly_at: str = ""              # 每日完整層時刻 "HH:MM"（本機時間）；空＝不跑。到點對 main 最新版跑 full 層一次，紅了只記錄、不擋 main、不二分
     nightly_cores: int = 0            # 完整層用的核數；0＝同 cores.batch_cores
     nightly_timeout_s: int = 0        # 完整層逾時；0＝同 limits 的批測逾時
@@ -97,6 +100,7 @@ class Config:
     nightly_keep_days: int = 7        # 完整層的 log 與報告留在 state_dir/nightly/<日期>/ 的天數
     spread: bool = False              # 配核輪流（不再每次從最低編號開始），把測試攤到整個核池
     background: List[int] = field(default_factory=list)   # 背景效能迴圈（background_kinds）專用的獨立核段；空＝不分段。必須在 pool 裡
+    background_unified: bool = True   # true＝背景整輪（baseline／loopprobe／nightly）與租約共用同一個池、不分段，one_thread_kinds 對這三種不生效；false＝舊分段行為
     background_kinds: tuple = ("baseline", "loopprobe")
     forbidden: List[int] = field(default_factory=list)   # 核池絕不能碰的核（例如給人用的核、別的開發線的核段）；pool 和它重疊就拒絕載入設定
     kill_orphans: bool = False        # 定期掃到孤兒測試行程（原主人已不在、還占著核）時是否自動殺；預設只回報事件
@@ -232,6 +236,7 @@ def parse(d: dict) -> Config:
         lease_grace_s=int(lim.get("lease_grace_s", 30)),
         lease_aging_s=int(lim.get("lease_aging_s", 900)),
         lease_backfill_max_wait_s=int(lim.get("lease_backfill_max_wait_s", 1800)),
+        lease_reservation=bool(lim.get("lease_reservation", True)),
         require_approval=pol.get("require_approval", True),
         test_cmd=_need(cmds, "test", list),
         classify_cmd=cmds.get("classify"),
@@ -253,6 +258,7 @@ def parse(d: dict) -> Config:
         kill_orphans=bool(cores.get("kill_orphans", False)),
         spread=bool(cores.get("spread", False)),
         background=bg,
+        background_unified=bool(cores.get("background_unified", True)),
         forbidden=forb,
         background_kinds=tuple(str(x) for x in (cores.get("background_kinds") or ("baseline", "loopprobe"))),
         workflow_mode=str((d.get("workflow") or {}).get("mode", "gate_batch")),
@@ -263,6 +269,8 @@ def parse(d: dict) -> Config:
         loop_rerun_green_until=int(((d.get("workflow") or {}).get("loop") or {}).get("rerun_green_until", 0)),
         loop_probe_parallel=int(((d.get("workflow") or {}).get("loop") or {}).get("probe_parallel", 1)),
         loop_timeout_s=int(((d.get("workflow") or {}).get("loop") or {}).get("timeout_s", 0)),
+        loop_interval_s=int(((d.get("workflow") or {}).get("loop") or {}).get("interval_s", 0)),
+        loop_max_stale_s=int(((d.get("workflow") or {}).get("loop") or {}).get("max_stale_s", 7200)),
         nightly_at=_nightly_at((((d.get("workflow") or {}).get("nightly") or {}).get("at", ""))),
         nightly_cores=int(((d.get("workflow") or {}).get("nightly") or {}).get("cores", 0)),
         nightly_timeout_s=int(((d.get("workflow") or {}).get("nightly") or {}).get("timeout_s", 0)),
@@ -419,6 +427,14 @@ def _validate(c: Config) -> None:
         raise ConfigError("limits.baseline_history 必須 ≥ 1")
     if isinstance(c.lease_backfill_max_wait_s, bool) or c.lease_backfill_max_wait_s < 0:
         raise ConfigError("limits.lease_backfill_max_wait_s 必須是 ≥0 的數字（0＝關回填）")
+    if not isinstance(c.lease_reservation, bool):
+        raise ConfigError("limits.lease_reservation 必須是 true 或 false")
+    if not isinstance(c.background_unified, bool):
+        raise ConfigError("cores.background_unified 必須是 true 或 false")
+    if isinstance(c.loop_interval_s, bool) or c.loop_interval_s < 0:
+        raise ConfigError("workflow.loop.interval_s 必須是 ≥0 的數字（0＝關）")
+    if isinstance(c.loop_max_stale_s, bool) or c.loop_max_stale_s < 0:
+        raise ConfigError("workflow.loop.max_stale_s 必須是 ≥0 的數字（0＝關）")
     if isinstance(c.drain_max_s, bool) or not isinstance(c.drain_max_s, (int, float)) or c.drain_max_s < 0:
         raise ConfigError("limits.drain_max_s 必須 ≥ 0（0＝一直等）")
     if not isinstance(c.handover, bool):

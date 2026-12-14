@@ -39,7 +39,7 @@ from tests.test_scheduler import Base
 class LaunchTest(Base):
     def test_launch_uses_one_thread_for_listed_kinds(self):
         s = self.mk(cores={"unit": "physical", "pool": "0-15", "selftest_cores": 2, "batch_cores": 4, "reserve_for_selftest": 8,
-                           "one_thread_kinds": ["baseline"]})
+                           "one_thread_kinds": ["baseline"], "background_unified": False})
         s.pool = PhysicalPool(self.cfg.pool, self.cfg.threads, TOPO)
         main = self.repo.main_sha()
         self.assertTrue(s._launch("baseline", "gate", main, 4, 100, base_sha=main))
