@@ -192,11 +192,14 @@ class SelftestMixin:
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
             dec = self._reuse_selftest_plan(res.prefixes[-1], self.cfg.selftest_cores * k, self.cfg.selftest_timeout_s)
-            if dec is not None and not dec.get("remaining"):
+            _shadow = bool(getattr(self.cfg, "reuse_shadow", False) and dec is not None and dec.get("reusable"))
+            if dec is not None and not dec.get("remaining") and not _shadow:
                 self._reuse_synth_selftest_pass(r, res.prefixes[-1], dec)   # 整批沿用：0 派工
                 continue
+            if _shadow:
+                self._shadow_remember(r["name"], dec)             # 影子對照：仍實跑整輪，收工比對
             only = None
-            if dec is not None and dec.get("reusable") and dec.get("remaining"):
+            if not _shadow and dec is not None and dec.get("reusable") and dec.get("remaining"):
                 only = ",".join(sorted(dec["remaining"]))          # 部分沿用：只跑剩餘項（查不到對照時 runner 整層重跑）
             if not self._launch("selftest", "selftest", res.prefixes[-1], self.cfg.selftest_cores * k,
                                 self.cfg.selftest_timeout_s, branch=r["name"],
