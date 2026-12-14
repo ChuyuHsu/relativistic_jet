@@ -934,6 +934,53 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self.con.execute("INSERT OR REPLACE INTO item_times(run_id,item,secs,start_ts,end_ts) VALUES(?,?,?,?,?)",
                              (j.run_id, item, secs, a, b))
 
+    def _record_reuse(self, j, res):
+        """把這跑的逐項結果記進沿用庫（tree 鑰匙）：整場成功才記綠、紅項記壞；讀不到報告項目就不記。
+        只記不擋：失敗只寫 log，不影響這跑的判定（核已歸還）。"""
+        from . import reuse as _reuse
+        if not getattr(self.cfg, "reuse_enabled", True):
+            return
+        if res.status in ("infra", "cancelled"):
+            return
+        row = self.con.execute("SELECT layer, commit_sha, base_sha, report_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
+        if row is None or not row["report_path"]:
+            return
+        tested_sha = row["commit_sha"] or j.head_sha
+        try:
+            with open(row["report_path"], encoding="utf-8") as f:
+                items = json.load(f).get("items") or []
+        except (OSError, ValueError):
+            return
+        ids = [str(it.get("id")) for it in items if isinstance(it, dict) and it.get("id")]
+        if not ids:
+            return
+        tree = self.repo.tree_hash_of(tested_sha) if hasattr(self.repo, "tree_hash_of") else None
+        if not tree:
+            return
+        tver = _reuse.tool_version(self.cfg)
+        store_r = _reuse.DbReuseStore(self.con)
+        by_id = {str(it.get("id")): str(it.get("status")) for it in items if isinstance(it, dict)}
+        whole_ok = (res.status == "pass" and res.exit_code == 0 and not res.failed_items
+                    and all(by_id.get(i) not in ("fail", "timeout") for i in ids))
+        src = f"run {j.run_id}"
+        for i in ids:
+            if by_id.get(i) in ("fail", "timeout"):
+                store_r.record_bad(tree, i, tver, run_id=j.run_id, source=src, commit_sha=tested_sha)
+            elif whole_ok and by_id.get(i) == "pass":
+                store_r.record_pass(tree, i, tver, run_id=j.run_id, source=src, commit_sha=tested_sha,
+                                    wall_s=getattr(res, "duration_s", None), cpu_s=getattr(res, "cpu_s", None))
+        for i in res.failed_items or []:
+            if str(i) not in ids:
+                store_r.record_bad(tree, str(i), tver, run_id=j.run_id, source=src, commit_sha=tested_sha)
+        try:
+            diff = sorted(self.repo.changed_files(tested_sha, row["base_sha"])) if row["base_sha"] else \
+                   sorted(self.repo.changed_files(tested_sha, tested_sha))
+        except Exception:
+            diff = []
+        store_r.record_item_set(row["layer"] or j.kind, tree, tested_sha, row["base_sha"], tver, ids, diff,
+                                res.status, run_id=j.run_id, source=src,
+                                wall_s=getattr(res, "duration_s", None), cpu_s=getattr(res, "cpu_s", None))
+
     def _record_loop_run(self, j, res):
         """背景 loop 一次測試的整體量測，並把摘要送看板（loop_perf）。"""
         c = self.con
@@ -968,7 +1015,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 result = "red" if set(res.failed_items) - self._known_red("gate", j.head_sha) else "known_red"
             elif res.status == "timeout":
                 result = "red"
-        store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "perf": {
+        _tree = self.repo.tree_hash_of(j.head_sha) if hasattr(self.repo, "tree_hash_of") else None
+        store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "tree_hash": _tree, "perf": {
             "kind": j.kind, "result": result, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
             "items": n, "top": top, "metrics": metrics}, "detail": f"背景測試耗時 {round(wall or 0)} 秒，{n} 項"}, force=True)
 
@@ -1024,6 +1072,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 except Exception as e:
                     log.warning("相對判定失敗（照舊判定）：%r", e)
             self._release_job(rid, res.status)
+            try:
+                self._record_reuse(j, res)          # 沿用庫記錄：只記不擋（核已歸還）
+            except Exception as e:
+                log.warning("記錄沿用結果失敗：%r", e)
             if res.status not in ("infra", "cancelled"):
                 self._infra_streak = 0
             if j.kind in ("baseline", "loopprobe") and res.status not in ("cancelled",):

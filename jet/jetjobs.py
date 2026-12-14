@@ -430,7 +430,33 @@ class JobRunner:
         if r["lease_id"]:
             L._end(con, r["lease_id"], "released", now, "工作結束")
         started = r["started_at"]
-        res = {"name": r["name"], "sha": r["sha"], "target_sha": r["target_sha"], "status": status, "exit_code": rc,
+        tree = None
+        if getattr(self.cfg, "reuse_enabled", True):
+            try:
+                from . import reuse as _reuse
+                tree = self.s.repo.tree_hash_of(r["target_sha"]) if hasattr(self.s.repo, "tree_hash_of") else None
+                if tree:
+                    last: Dict[str, str] = {}
+                    for _ln in list(caps) + list(tail):
+                        _m = re.match(r"\s*RESULT (PASS|FAIL|TIMEOUT) (\S+)", str(_ln))
+                        if _m:
+                            last[_m.group(2)] = _m.group(1)
+                    _tver = _reuse.tool_version(self.cfg)
+                    _store_r = _reuse.DbReuseStore(con)
+                    _src = f"board {r['board_id'] or r['name']}"
+                    _whole_ok = (status == "pass" and rc == 0
+                                 and not any("SCRIPT ERROR" in str(x) for x in list(caps) + list(tail)))
+                    for _item, _st in last.items():
+                        if _st in ("FAIL", "TIMEOUT"):
+                            _store_r.record_bad(tree, _item, _tver, source=_src, commit_sha=r["target_sha"])
+                        elif _whole_ok:
+                            _store_r.record_pass(tree, _item, _tver, source=_src,
+                                                 commit_sha=r["target_sha"],
+                                                 wall_s=(now - started) if started else None)
+            except Exception as e:
+                log.warning("記錄看板單沿用結果失敗：%r", e)
+        res = {"name": r["name"], "sha": r["sha"], "target_sha": r["target_sha"], "tree_hash": tree,
+               "status": status, "exit_code": rc,
                "reason": why, "cores": r["cores"], "queued_at": r["queued_at"], "started_at": started, "finished_at": now,
                "seconds": round(now - started, 1) if started else None, "captured": caps, "tail": tail,
                "artifacts": sorted(files), "cmd": spec.get("cmd"), "log_on_host": log_p}

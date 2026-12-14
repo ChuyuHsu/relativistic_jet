@@ -1,0 +1,221 @@
+"""照程式內容（tree）沿用已全綠的測試結果。
+
+原則：鑰匙＝(tree hash, 正規化後的指令／測試項, 工具版本)，不看提交 hash，只看內容。
+兩次跑的提交不同、但內容（tree）完全相同時，先前整場綠過的項目可沿用、不必重跑；
+只差文件的差分（落在管制清單之外）也算內容等價。同一鑰匙曾經紅過（FAIL／TIMEOUT／
+偶發紅）就永久不沿用：壞紀錄不會被後來的綠紀錄蓋掉。
+
+存放先放本機狀態庫（DbReuseStore）；ReuseStore 介面（Protocol）寫成可換存放處，
+日後要搬到共用的物件儲存時只換實作，呼叫端（排程器）不用改。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from typing import Dict, Iterable, List, Optional, Protocol
+
+VERSION = "reuse1"
+
+
+def normalize_cmd(argv) -> str:
+    """指令正規化：陣列／字串都切成 canonical 字串（空白併一、去空詞）。"""
+    if argv is None:
+        return ""
+    if isinstance(argv, (list, tuple)):
+        toks = [str(x) for x in argv]
+    else:
+        toks = str(argv).split()
+    return " ".join(t for t in toks if t != "")
+
+
+def normalize_item(item) -> str:
+    return " ".join(str(item or "").split())
+
+
+def tool_version(cfg) -> str:
+    """工具版本：指令模板＋模組版號的 sha 前綴（模板或解析方式改了鑰匙自動換代）。"""
+    payload = {"v": VERSION, "test_cmd": [str(x) for x in (getattr(cfg, "test_cmd", None) or [])]}
+    h = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"{VERSION}:{h[:12]}"
+
+
+def make_key(tree_hash: str, item: str, tver: str) -> str:
+    payload = {"tree": str(tree_hash or "").strip().lower(), "item": normalize_item(item),
+               "tool": str(tver)}
+    canon = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def denied_hit(files: Iterable[str], deny_prefixes) -> Optional[str]:
+    """差分檔案裡第一個落在管制清單內的路徑；沒有回 None。"""
+    deny = tuple(d for d in (deny_prefixes or ()) if d)
+    for f in files or ():
+        for d in deny:
+            p = d if d.endswith("/") else d + "/"
+            if f == d.rstrip("/") or f.startswith(p):
+                return f
+    return None
+
+
+def docs_equivalent(files, deny_prefixes) -> bool:
+    """只差文件才算等價：差分非空、且全部落在管制清單之外。清單為空＝不認等價（只認 tree 完全相同）。"""
+    files = list(files or ())
+    if not files or not deny_prefixes:
+        return False
+    return denied_hit(files, deny_prefixes) is None
+
+
+def plan_reuse(store_r, repo, cfg, layer, cur_commit, cur_tree, cur_diff, tver, allow_any_diff=False):
+    """找得到候選項目集合才回決策，找不到回 None（照舊實跑）。
+
+    候選＝同層、同工具版本、最近的項目集合，且滿足其一：
+    - tree 完全相同；
+    - 只差文件（與要測提交的差分檔案全部落在 deny_prefixes 管制清單之外）。
+    selftest 層還要求 diff 檔案清單與這次相同（同一批選法選出的項目才可比），
+    gate 這類固定層 allow_any_diff=True 只比項目集合本身。
+    回 {"set": 候選, "src_tree": 來源 tree, "reusable": {項目: 紀錄}, "remaining": [要實跑的項目]}。
+    """
+    if not cur_tree:
+        return None
+    deny = getattr(cfg, "reuse_deny_prefixes", ()) or ()
+    cur_diff = sorted({str(x) for x in (cur_diff or ())})
+    for cand in store_r.item_sets(layer, tver, limit=30):
+        if not cand.get("items"):
+            continue
+        if not allow_any_diff and sorted(cand.get("diff_files") or []) != cur_diff:
+            continue
+        src_tree = cand.get("tree_hash") or ""
+        if src_tree != cur_tree:
+            fb = getattr(repo, "files_between", None)
+            try:
+                between = fb(cand.get("commit_sha"), cur_commit) if fb else []
+            except Exception:
+                between = []
+            if not docs_equivalent(between, deny):
+                continue
+        reusable, remaining = {}, []
+        for item in cand["items"]:
+            if store_r.has_bad(src_tree, item, tver) or store_r.has_bad(cur_tree, item, tver):
+                remaining.append(item)
+                continue
+            row = store_r.lookup(cur_tree, item, tver) or store_r.lookup(src_tree, item, tver)
+            if row:
+                reusable[item] = row
+            else:
+                remaining.append(item)
+        return {"set": cand, "src_tree": src_tree, "reusable": reusable, "remaining": remaining}
+    return None
+
+
+def reuse_lines(dec) -> List[str]:
+    """決策的沿用標示行：沿用 <來源>＠tree <前 9 碼>（逐來源一群一行，來源＝run 幾號或看板單號）。"""
+    by_src: Dict[str, str] = {}
+    for item, row in (dec.get("reusable") or {}).items():
+        src = row.get("source") or (f"run {row.get('run_id')}" if row.get("run_id") else "run ?")
+        by_src.setdefault(src, row.get("tree_hash") or dec.get("src_tree") or "")
+    return [f"沿用 {src}＠tree {(t or '')[:9]}" for src, t in sorted(by_src.items())]
+
+
+class ReuseStore(Protocol):
+    """存放介面：本張用本機狀態庫實作（DbReuseStore），之後可換共用儲存。"""
+
+    def record_pass(self, tree, item, tver, run_id=None, source="", commit_sha="", wall_s=None, cpu_s=None, at=None) -> bool: ...
+    def record_bad(self, tree, item, tver, run_id=None, source="", commit_sha="", at=None) -> bool: ...
+    def lookup(self, tree, item, tver) -> Optional[dict]: ...
+    def has_bad(self, tree, item, tver) -> bool: ...
+    def record_item_set(self, layer, tree, commit_sha, base_sha, tver, items, diff_files, status,
+                        run_id=None, source="", wall_s=None, cpu_s=None, at=None) -> int: ...
+    def item_sets(self, layer, tver, status=None, limit=20) -> List[dict]: ...
+
+
+def _now(at):
+    return float(at) if at is not None else time.time()
+
+
+class DbReuseStore:
+    """本機狀態庫實作：reuse_results（逐項綠／壞）＋reuse_item_sets（每跑的項目集合）。"""
+
+    def __init__(self, con):
+        self.con = con
+
+    def _row(self, key):
+        r = self.con.execute(
+            "SELECT key,tree_hash,item,tool_version,status,run_id,source,commit_sha,wall_s,cpu_s,at"
+            " FROM reuse_results WHERE key=?", (key,)).fetchone()
+        return dict(r) if r else None
+
+    def record_pass(self, tree, item, tver, run_id=None, source="", commit_sha="", wall_s=None, cpu_s=None, at=None) -> bool:
+        if not tree or not normalize_item(item):
+            return False
+        key = make_key(tree, item, tver)
+        old = self._row(key)
+        if old is not None and old["status"] == "bad":
+            return False                                      # 曾紅過：綠紀錄不蓋掉壞紀錄
+        self.con.execute(
+            "INSERT INTO reuse_results(key,tree_hash,item,tool_version,status,run_id,source,commit_sha,wall_s,cpu_s,at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET status='pass',run_id=excluded.run_id,source=excluded.source,"
+            "commit_sha=excluded.commit_sha,wall_s=excluded.wall_s,cpu_s=excluded.cpu_s,at=excluded.at",
+            (key, str(tree), normalize_item(item), str(tver), "pass", run_id, str(source or ""),
+             str(commit_sha or ""), wall_s, cpu_s, _now(at)))
+        return True
+
+    def record_bad(self, tree, item, tver, run_id=None, source="", commit_sha="", at=None) -> bool:
+        if not tree or not normalize_item(item):
+            return False
+        key = make_key(tree, item, tver)
+        self.con.execute(
+            "INSERT INTO reuse_results(key,tree_hash,item,tool_version,status,run_id,source,commit_sha,wall_s,cpu_s,at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET status='bad',run_id=excluded.run_id,source=excluded.source,"
+            "commit_sha=excluded.commit_sha,at=excluded.at",
+            (key, str(tree), normalize_item(item), str(tver), "bad", run_id, str(source or ""),
+             str(commit_sha or ""), None, None, _now(at)))
+        return True
+
+    def lookup(self, tree, item, tver) -> Optional[dict]:
+        if not tree:
+            return None
+        r = self._row(make_key(tree, item, tver))
+        return r if r is not None and r["status"] == "pass" else None
+
+    def has_bad(self, tree, item, tver) -> bool:
+        if not tree:
+            return False
+        r = self._row(make_key(tree, item, tver))
+        return bool(r is not None and r["status"] == "bad")
+
+    def record_item_set(self, layer, tree, commit_sha, base_sha, tver, items, diff_files, status,
+                        run_id=None, source="", wall_s=None, cpu_s=None, at=None) -> int:
+        cur = self.con.execute(
+            "INSERT INTO reuse_item_sets(layer,tree_hash,commit_sha,base_sha,tool_version,items,diff_files,status,"
+            "run_id,source,wall_s,cpu_s,at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (str(layer), str(tree), str(commit_sha or ""), str(base_sha or ""), str(tver),
+             json.dumps([normalize_item(x) for x in items], ensure_ascii=False),
+             json.dumps(sorted({str(x) for x in (diff_files or ())}), ensure_ascii=False),
+             str(status), run_id, str(source or ""), wall_s, cpu_s, _now(at)))
+        return int(cur.lastrowid)
+
+    def item_sets(self, layer, tver, status=None, limit=20) -> List[dict]:
+        sql = ("SELECT id,layer,tree_hash,commit_sha,base_sha,tool_version,items,diff_files,status,run_id,"
+               "source,wall_s,cpu_s,at FROM reuse_item_sets WHERE layer=? AND tool_version=?")
+        args: list = [str(layer), str(tver)]
+        if status:
+            sql += " AND status=?"
+            args.append(str(status))
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        out = []
+        for r in self.con.execute(sql, args).fetchall():
+            d = dict(r)
+            try:
+                d["items"] = json.loads(d.pop("items") or "[]")
+            except ValueError:
+                d["items"] = []
+            try:
+                d["diff_files"] = json.loads(d.pop("diff_files") or "[]")
+            except ValueError:
+                d["diff_files"] = []
+            out.append(d)
+        return out

@@ -125,6 +125,16 @@ CREATE TABLE IF NOT EXISTS audit(      -- 所有寫入操作留紀錄
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at REAL NOT NULL, actor TEXT, action TEXT NOT NULL, args TEXT
 );
+CREATE TABLE IF NOT EXISTS reuse_results(   -- 照 tree 沿用的逐項紀錄：key＝(tree, 項目, 工具版本) 的 sha；status=pass|bad（bad 不被 pass 蓋掉）
+  key TEXT PRIMARY KEY, tree_hash TEXT NOT NULL, item TEXT NOT NULL, tool_version TEXT NOT NULL,
+  status TEXT NOT NULL, run_id INTEGER, source TEXT, commit_sha TEXT, wall_s REAL, cpu_s REAL, at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reuse_results_tree ON reuse_results(tree_hash, tool_version);
+CREATE TABLE IF NOT EXISTS reuse_item_sets( -- 每跑記一筆項目集合（給沿用時知道這批要跑哪些）
+  id INTEGER PRIMARY KEY AUTOINCREMENT, layer TEXT NOT NULL, tree_hash TEXT NOT NULL,
+  commit_sha TEXT, base_sha TEXT, tool_version TEXT NOT NULL, items TEXT NOT NULL, diff_files TEXT NOT NULL,
+  status TEXT NOT NULL, run_id INTEGER, source TEXT, wall_s REAL, cpu_s REAL, at REAL NOT NULL
+);
 """
 
 
