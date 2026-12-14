@@ -17,6 +17,7 @@ ACTIVE = ("waiting", "granted")
 LOW_UTIL = 0.3          # 用量低於三成算多要了核
 LOW_UTIL_MIN_S = 60     # 跑不到這麼久的不評
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+GROUP_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")   # 群組：不透明字串（呼叫端自己定義，如卡號），排隊器只照字串比先後
 
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
@@ -40,6 +41,44 @@ def _num(args, key, default=None, lo=None):
     return v
 
 
+def _group(args: Dict[str, Any]) -> Optional[str]:
+    """群組欄位（group／內部 grp）：去空白後空的當沒有；格式不合回錯誤。"""
+    v = args.get("group", args.get("grp"))
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise LeaseError("group 必須是字串")
+    v = v.strip()
+    if not v:
+        return None
+    if not GROUP_RE.match(v):
+        raise LeaseError("group 格式不對（英數字與 . _ / -，64 字內）")
+    return v
+
+
+def _row_group(row) -> Optional[str]:
+    try:
+        return row["grp"] if "grp" in row.keys() else None
+    except Exception:
+        return None
+
+
+def _group_times(con) -> Dict[str, float]:
+    """群組 → 第一次出現時間（整張表一次載入）。舊庫沒這張表就當空的（排序退回送出時間）。"""
+    try:
+        return {r[0]: float(r[1]) for r in con.execute("SELECT grp, first_seen_at FROM lease_groups")}
+    except Exception:
+        return {}
+
+
+def _sort_key(row, now, aging_s, groups: Dict[str, float]):
+    """等待佇列排序：有效優先序 → 群組開工時間 → 送出時間 → id。
+    沒有群組的單，群組時間＝自己送出時間（與舊 FIFO 相同）。"""
+    g = _row_group(row)
+    first = groups.get(g, float(row["requested_at"])) if g else float(row["requested_at"])
+    return (_eff_prio(row, now, aging_s), first, float(row["requested_at"]), int(row["id"]))
+
+
 def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     owner = str(args.get("owner") or "").strip()
     if not owner or len(owner) > 64:
@@ -56,13 +95,19 @@ def request(con, now: float, args: Dict[str, Any]) -> Dict[str, Any]:
     if whole not in (0, 1, True, False):
         raise LeaseError("whole 只能是 true 或 false")
     whole = 1 if whole in (1, True) else 0
+    grp = _group(args)
     token = _token(args)
     if token:                              # 同一個憑證只建一張：重送不會多出一張
         row = con.execute("SELECT id, status FROM leases WHERE client_token=?", (token,)).fetchone()
         if row is not None:
             return {"id": row["id"], "status": row["status"]}
-    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,status,requested_at,client_token,whole) "
-                      "VALUES(?,?,?,?,?,?,'waiting',?,?,?)", (owner, units, est, mx, PRIOS[prio], note, now, token, whole))
+    if grp:                                # 群組開工時間：第一次出現才記，之後同群組不再改（重啟後還在資料庫裡）
+        try:
+            con.execute("INSERT OR IGNORE INTO lease_groups(grp, first_seen_at) VALUES(?,?)", (grp, now))
+        except Exception:
+            pass
+    cur = con.execute("INSERT INTO leases(owner,units,est_s,max_s,prio,note,grp,status,requested_at,client_token,whole) "
+                      "VALUES(?,?,?,?,?,?,?,'waiting',?,?,?)", (owner, units, est, mx, PRIOS[prio], note, grp, now, token, whole))
     return {"id": cur.lastrowid, "status": "waiting"}
 
 
@@ -129,6 +174,7 @@ def _end(con, lid, status, now, reason):
 
 def describe(row, now: Optional[float] = None) -> Dict[str, Any]:
     d = {k: row[k] for k in row.keys()}
+    d["group"] = _row_group(row)
     d["prio"] = PRIO_NAMES.get(row["prio"], row["prio"])
     d["cores"] = [int(x) for x in row["cores"].split(",")] if row["cores"] else []
     return d
@@ -257,7 +303,8 @@ class LeaseBook:
         #    （預估結束早於大單預計開始、或授予後仍空得出大單要的單位、且大單等候未超過上限）就照派。
         self.block_prio = None
         waiting = list(con.execute("SELECT * FROM leases WHERE status='waiting'"))
-        waiting.sort(key=lambda r: (_eff_prio(r, now, cfg.lease_aging_s), r["requested_at"], r["id"]))
+        _groups = _group_times(con)
+        waiting.sort(key=lambda r: _sort_key(r, now, cfg.lease_aging_s, _groups))
         unified = getattr(cfg, "background_unified", True)
         seg = "main" if (cfg.background and not unified) else None
         total = self.s.pool.capacity(seg) if self._thread_mode() else (
@@ -411,6 +458,8 @@ class LeaseBook:
         aging = cfg.lease_aging_s
         # 背景整輪升 normal（hold）時：優先序不比它高的租約先不授予；它的預約（若有）讓給整輪，先撤圈
         eff_of = {r["id"]: _eff_prio(r, now, aging) for r in waiting}
+        _groups = _group_times(con)
+        key_of = {r["id"]: _sort_key(r, now, aging, _groups) for r in waiting}
         if self.reserved_id is not None:
             owner = next((r for r in waiting if r["id"] == self.reserved_id), None)
             if owner is None:
@@ -461,9 +510,10 @@ class LeaseBook:
             if owner is None:
                 self._clear_reserved()
             else:
-                higher = next((r for r in eligible if eff_of[r["id"]] < eff_of[owner["id"]]), None)
-                if higher is not None:         # 有效優先序最高的那張才是預約頭
-                    self._make_reservation(higher, seg, now)
+                # 排序排在預約頭前面的那張才是新排頭：優先序嚴格更高、或同優先序但群組開工更早
+                head = eligible[0] if eligible else None   # eligible 照新排序的佇列順序保留
+                if head is not None and key_of[head["id"]] < key_of[owner["id"]]:
+                    self._make_reservation(head, seg, now)
         if eligible and self.reserved_id is None:
             self._make_reservation(eligible[0], seg, now)
         if remaining:
@@ -566,8 +616,14 @@ class LeaseBook:
     def info(self) -> Dict[str, Any]:
         reserved = None
         if self.reserved_id is not None:
+            grp = None
+            try:
+                _r = self.s.con.execute("SELECT grp FROM leases WHERE id=?", (self.reserved_id,)).fetchone()
+                grp = _r[0] if _r else None
+            except Exception:
+                pass
             reserved = {"id": self.reserved_id, "cores": list(self.reserved_cores),
-                        "since": self.reserved_since, "predicted": self.reserved_predicted}
+                        "since": self.reserved_since, "predicted": self.reserved_predicted, "group": grp}
         return {"held": {str(k): v for k, v in self.held.items()},
                 "block_prio": PRIO_NAMES.get(self.block_prio) if self.block_prio is not None else None,
                 "hold_prio": PRIO_NAMES.get(self.hold_prio) if self.hold_prio is not None else None,

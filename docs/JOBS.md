@@ -48,6 +48,7 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 | est_s | 是 | 預估秒數 |
 | max_s | 否 | 最長秒數，預設預估兩倍；到了整個行程群組先 TERM 再 KILL，結果記 `timeout` |
 | prio | 否 | `urgent`／`selftest`／`normal`／`background` |
+| group | 否 | 群組（不透明字串）：同優先序時照群組第一次出現的時間排（見 `docs/LEASES.md`） |
 | capture | 否 | log 裡含這些字的行原樣抄進結果（最多 400 行），預設 `RESULT VERDICT FAIL "SCRIPT ERROR" PRESSURE_STAT` |
 | tail | 否 | log 最後幾行（最多 400，預設 80） |
 | artifacts | 否 | 跑完要帶回的小檔（worktree 內相對路徑 glob；單檔 ≤ `jobs.max_artifact_kb`） |
