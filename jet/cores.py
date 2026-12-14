@@ -226,13 +226,15 @@ class PhysicalPool(CorePool):
             self.busy.add(u[0])
             got.append(u[0])
             firsts.append(u)
-        for u in firsts:                                # 3. 最後才用同顆的第二條
+        for u in firsts:                                # 3. 最後才用同顆還空著的執行緒
             if len(got) >= n:
                 break
-            self.busy.add(u[1])
-            got.append(u[1])
+            rest = sorted(set(u) - self.busy)
+            if rest:
+                self.busy.add(rest[0])
+                got.append(rest[0])
         if len(got) < n:
-            self.release(got)
+            self.release_threads(got)                   # 回滾只放自己剛拿到的執行緒；整顆 release 會把半忙核上別人的執行緒也清掉（重複配發）
             return []
         return got
 
