@@ -15,6 +15,8 @@ class FakeRepo:
         self.branches = {}      # name → {"sha","reds","files","conflict_main","conflict_with"}
         self.deleted = []
         self.main_files = {}    # main sha → 該次更動的檔案（給純文件判斷）
+        self.trees = {}         # sha → tree hash（沿用判斷用；沒定的用 sha 本身當 tree）
+        self.between = {}       # (a, b) → 差分檔案清單（files_between 用，兩個方向同一份）
         self.merged = {}
         self.ff_log = []
         self.drop_res = {}      # 分支 → drop_check 回傳（或要丟的例外）
@@ -58,9 +60,23 @@ class FakeRepo:
         n, b = self._by_sha(sha)
         return f"{n}:{sorted(b['reds'])}:{sorted(b['gate_reds'])}:{b['files']}"
 
+    def tree_hash_of(self, sha):
+        return self.trees.get(sha, f"tree:{sha}")
+
+    def files_between(self, a, b):
+        return list(self.between.get((a, b), self.between.get((b, a), [])))
+
     def changed_files(self, sha, base):
         if sha in self.main_files or sha == self.main:
             return list(self.main_files.get(sha, []))
+        if ">" in sha:      # 疊出來的壓合提交：檔案＝成員們的檔案聯集
+            out = []
+            for n in self.stack_names_of(sha):
+                b = self.branches[n] if n in self.branches else self.merged[n]
+                for f in b["files"]:
+                    if f not in out:
+                        out.append(f)
+            return out
         return self._by_sha(sha)[1]["files"]
 
     def conflicts_with(self, sha, base):

@@ -93,6 +93,49 @@ class SelftestMixin:
         hot = 0 if "hotfix" in r["name"].lower() else 1
         return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
 
+    # ---------- 照 tree 沿用已全綠結果（設定關閉或判不出就照舊實跑） ----------
+    def _reuse_selftest_plan(self, prefix):
+        from . import reuse as _reuse
+        if not getattr(self.cfg, "reuse_enabled", True):
+            return None
+        try:
+            tree = self.repo.tree_hash_of(prefix)
+            if not tree:
+                return None
+            cur_diff = sorted(self.repo.changed_files(prefix, self.main))
+            dec = _reuse.plan_reuse(_reuse.DbReuseStore(self.con), self.repo, self.cfg,
+                                    "selftest", prefix, tree, cur_diff, _reuse.tool_version(self.cfg))
+            if dec:
+                dec["tree"] = tree
+            return dec
+        except Exception as e:
+            log.warning("沿用判斷失敗（照舊實跑）：%r", e)
+            return None
+
+    def _reuse_synth_selftest_pass(self, r, prefix, dec):
+        """整批沿用：不派工，合成一筆 pass run 並照走 SELFTEST_START→SELFTEST_PASS。"""
+        from . import reuse as _reuse
+        c = self.con
+        now = self.clock()
+        cur = c.execute(
+            "INSERT INTO runs(kind,branch,layer,commit_sha,base_sha,status,cores,started_at,finished_at,"
+            "exit_code,timeout_s,units,approved_sha,retest) VALUES('selftest',?,?,?,?,?,?,?,?,0,?,?,?,?)",
+            (r["name"], "selftest", prefix, self.main, "pass", "", now, now,
+             self.cfg.selftest_timeout_s, 0, r["approved_sha"], r["retest"]))
+        rid = cur.lastrowid
+        lines = _reuse.reuse_lines(dec)
+        with store.event_ctx(r["name"], r["approved_sha"], r["retest"]):
+            store.apply_event(c, r["name"], Event.SELFTEST_START)
+            store.emit(c, "selftest_started", r["name"],
+                       {"run_id": rid, "cores": "", "tree_hash": dec.get("tree"),
+                        "reuse": lines}, commit_sha=r["head_sha"])
+            for ln in lines:
+                store.add_info_event(c, "reuse", r["name"], ln)
+            store.add_info_event(c, "reuse", r["name"],
+                                 f"彙總：沿用 {len(dec.get('reusable') or {})} 項＠tree {(dec.get('tree') or '')[:9]}，實跑 0 項")
+            store.apply_event(c, r["name"], Event.SELFTEST_PASS)
+        self._note_selftest_result(r["name"], r["head_sha"], False)
+
     def _dispatch_selftests(self):
         c = self.con
         if self._nightly_starving():
@@ -146,10 +189,21 @@ class SelftestMixin:
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
+            dec = self._reuse_selftest_plan(res.prefixes[-1])
+            if dec is not None and not dec.get("remaining"):
+                self._reuse_synth_selftest_pass(r, res.prefixes[-1], dec)   # 整批沿用：0 派工
+                continue
+            only = None
+            if dec is not None and dec.get("reusable") and dec.get("remaining"):
+                only = ",".join(sorted(dec["remaining"]))          # 部分沿用：只跑剩餘項（查不到對照時 runner 整層重跑）
             if not self._launch("selftest", "selftest", res.prefixes[-1], self.cfg.selftest_cores * k,
                                 self.cfg.selftest_timeout_s, branch=r["name"],
-                                base_sha=self.main, head_sha=r["head_sha"]):
+                                base_sha=self.main, head_sha=r["head_sha"], only=only):
                 break
+            if only:
+                from . import reuse as _reuse
+                for _ln in _reuse.reuse_lines(dec):
+                    store.add_info_event(c, "reuse", r["name"], _ln + "（部分沿用，只跑剩餘項）")
             store.apply_event(c, r["name"], Event.SELFTEST_START)
             jr = next((j for j in self.jobs.values() if j.branch == r["name"] and j.kind == "selftest"), None)
             if jr is not None:

@@ -115,6 +115,8 @@ class Config:
     order: str = "parallel"           # review_first＝先審後測；parallel＝不分先後
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
+    reuse_enabled: bool = True        # 照 tree 沿用已全綠結果；false＝一鍵關掉（不記錄、不查詢，照舊實跑）
+    reuse_deny_prefixes: tuple = ()   # 管制路徑前綴：差分碰到就不沿用（只差清單外的文件才等價沿用）；空＝只認 tree 完全相同
 
 
 def _nightly_at(v):
@@ -166,6 +168,8 @@ def parse(d: dict) -> Config:
     lim = d.get("limits", {})
     dk = d.get("disk") or {}
     pol = d.get("policy", {})
+    if (d.get("reuse") or {}).get("store", "db") != "db":
+        raise ConfigError("reuse.store 目前只支援 db（本機狀態庫）")
     cmds = _need(d, "commands", dict)
     notify = d.get("notify", {})
     api = d.get("api", {})
@@ -284,6 +288,8 @@ def parse(d: dict) -> Config:
         relative_value_re=str(pol.get("relative_value_re", r"ms=(\d+(?:\.\d+)?)")),
         source=_parse_source(d.get("source")),
         compose_regen=_parse_regen((d.get("compose") or {}).get("regen")),
+        reuse_enabled=bool((d.get("reuse") or {}).get("enabled", True)),
+        reuse_deny_prefixes=_parse_reuse_deny((d.get("reuse") or {}).get("deny_prefixes")),
     )
     _validate(cfg)
     return cfg
@@ -295,6 +301,21 @@ def _parse_destinations(d):
         return _n.check_destinations(d)
     except _n.NotifyError as ex:
         raise ConfigError(f"notify.destinations：{ex}")
+
+
+def _parse_reuse_deny(v):
+    if v is None:
+        return ()
+    if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+        raise ConfigError("reuse.deny_prefixes 必須是非空字串的陣列")
+    out = []
+    for x in v:
+        x = x.strip()
+        if x.startswith("/") or ".." in x.split("/") or "*" in x or "?" in x:
+            raise ConfigError(f"reuse.deny_prefixes 只能是相對路徑前綴（不用萬用字元）：{x!r}")
+        if x not in out:
+            out.append(x)
+    return tuple(out)
 
 
 def _parse_source(e):

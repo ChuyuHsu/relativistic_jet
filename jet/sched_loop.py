@@ -254,6 +254,53 @@ class LoopMixin:
         cores = self.cfg.loop_cores or self.cfg.batch_cores
         return cores, (self.cfg.loop_timeout_s or self.cfg.batch_timeout_s)
 
+    # ---------- 背景整輪照 tree 沿用已全綠結果 ----------
+    def _reuse_loop_plan(self, main):
+        from . import reuse as _reuse
+        if not getattr(self.cfg, "reuse_enabled", True):
+            return None
+        try:
+            tree = self.repo.tree_hash_of(main)
+            if not tree:
+                return None
+            dec = _reuse.plan_reuse(_reuse.DbReuseStore(self.con), self.repo, self.cfg,
+                                    "gate", main, tree, [], _reuse.tool_version(self.cfg),
+                                    allow_any_diff=True)
+            if dec:
+                dec["tree"] = tree
+            return dec
+        except Exception as e:
+            log.warning("背景整輪沿用判斷失敗（照舊實跑）：%r", e)
+            return None
+
+    def _reuse_synth_loop_green(self, main, dec):
+        """整輪沿用：不派工，合成一輪綠（同一 tree 只算一輪，不灌連續綠輪數）。"""
+        from . import reuse as _reuse
+        c = self.con
+        tree = dec.get("tree") or ""
+        lines = _reuse.reuse_lines(dec)
+        n_reuse = len(dec.get("reusable") or {})
+        detail = ("背景測試：主線沒有新紅項（" + "；".join(lines) +
+                  f"，沿用 {n_reuse} 項＠tree {tree[:9]}，實跑 0 項）")
+        store.set_meta(c, "loop_tested", main)
+        store.set_meta(c, "loop_green", main)
+        store.set_meta(c, "loop_bisect", "")
+        store.set_meta(c, "loop_last_done_at", str(self.clock()))
+        if store.get_meta(c, "loop_reuse_tree") != tree:
+            store.set_meta(c, "loop_streak", "1")          # 同一 tree 合成綠只算一輪（湊滿 N 輪不靠同一結果灌水）
+        store.set_meta(c, "loop_reuse_tree", tree)
+        store.set_meta(c, "loop_reuse_main", main)
+        self._set_baseline_all(main, set())
+        store.emit(c, "loop_green", None, {"main_sha": main, "tree_hash": tree,
+                                            "reused_items": n_reuse, "detail": detail}, force=True)
+        store.emit(c, "loop_perf", None, {"main_sha": main, "tree_hash": tree, "perf": {
+            "kind": "baseline", "result": "green", "wall_s": 0.0, "cores": 0, "cpu_util": None,
+            "items": len(dec.get("set", {}).get("items") or []), "top": [], "metrics": None},
+            "detail": detail}, force=True)
+        for ln in lines:
+            store.add_info_event(c, "reuse", None, ln)
+        self._wf_status("green", main_sha=main, last_run_at=self.clock(), last_result="green")
+
     def _loop_step(self):
         """背景 loop：一次只跑一個；先處理二分，沒有二分就測最新 main（測過的 main 不重測）。"""
         if not self.cfg.loop_enabled:
@@ -341,6 +388,13 @@ class LoopMixin:
                 inflight.add(sha)
             return
         main = self.main
+        if (store.get_meta(self.con, "loop_tested") == main
+                and store.get_meta(self.con, "loop_reuse_main") == main):
+            prev = self._wf_prev()       # 這顆 main 已合成綠（整輪沿用）：不再清 loop_tested 重派同一結果
+            self._wf_status("green" if store.get_meta(self.con, "loop_green") == main else "idle", main_sha=main,
+                            last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
+                            failed_items=prev.get("failed_items", []))
+            return
         if (store.get_meta(self.con, "loop_tested") == main and store.get_meta(self.con, "loop_green") == main
                 and self.cfg.loop_rerun_green_until and self._loop_streak() < self.cfg.loop_rerun_green_until):
             store.set_meta(self.con, "loop_tested", "")          # 同一個 main 綠了但連續綠還不夠：再跑一輪（湊滿 N 輪停）
@@ -348,7 +402,17 @@ class LoopMixin:
                 and self.clock() - self._loop_last_done() >= self.cfg.loop_interval_s):
             store.set_meta(self.con, "loop_tested", "")          # 固定間隔到：同一個 main 也再跑一輪背景整輪
         if store.get_meta(self.con, "loop_tested") != main:
-            self._launch("baseline", "gate", main, cores, to, base_sha=main)
+            dec = self._reuse_loop_plan(main)
+            if dec is not None and not dec.get("remaining"):
+                self._reuse_synth_loop_green(main, dec)        # 整輪沿用：0 派工
+                return
+            only = None
+            if dec is not None and dec.get("reusable") and dec.get("remaining"):
+                only = ",".join(sorted(dec["remaining"]))      # 部分沿用：只跑剩餘項
+            if self._launch("baseline", "gate", main, cores, to, base_sha=main, only=only) and only:
+                from . import reuse as _reuse
+                for _ln in _reuse.reuse_lines(dec):
+                    store.add_info_event(self.con, "reuse", None, _ln + "（部分沿用，只跑剩餘項）")
         else:
             prev = self._wf_prev()
             self._wf_status("green" if store.get_meta(self.con, "loop_green") == main else "idle", main_sha=main,
@@ -365,6 +429,8 @@ class LoopMixin:
     def _loop_baseline_due(self) -> bool:
         """現在要不要派一輪 baseline：main 還沒測過、湊綠輪數未滿、或距上次完成滿固定間隔。"""
         main = self.main
+        if store.get_meta(self.con, "loop_reuse_main") == main:
+            return False                                    # 已合成綠（整輪沿用）：不再派同一結果
         if store.get_meta(self.con, "loop_tested") != main:
             return True
         if (store.get_meta(self.con, "loop_green") == main and self.cfg.loop_rerun_green_until
@@ -494,6 +560,8 @@ class LoopMixin:
             return False
         store.set_meta(self.con, "loop_bisect", "")
         store.set_meta(self.con, "loop_tested", "")
+        store.set_meta(self.con, "loop_reuse_main", "")     # 沿用合成綠也一併清（重置就是要下一輪實跑）
+        store.set_meta(self.con, "loop_reuse_tree", "")
         for rid, j in list(self.jobs.items()):
             if j.kind == "loopprobe":
                 try:

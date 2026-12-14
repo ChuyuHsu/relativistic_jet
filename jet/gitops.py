@@ -81,6 +81,8 @@ class Repo(Protocol):
         """在 work_dir 檢出 sha 的唯讀副本，離開時清掉。"""
     def fast_forward_main(self, sha: str, expect_main: str) -> None:
         """推 main：遠端 main 必須仍是 expect_main，否則丟 MainMoved。絕不 force。"""
+    def tree_hash_of(self, sha: str) -> Optional[str]:
+        """提交的 tree hash（內容指紋）；解不到回 None。沿用判斷只看 tree、不看提交 hash。"""
     def is_ancestor(self, a: str, b: str) -> bool:
         """a 是不是 b 的祖先（含相同）。復原時用來看批測的終點有沒有已經進了 main。"""
     def delete_branch(self, name: str, expect_sha: str) -> None:
@@ -149,6 +151,13 @@ class GitRepo:
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
         raise GitError(f"找不到提交：{rev}")
+
+    def tree_hash_of(self, sha: str) -> Optional[str]:
+        if not sha:
+            return None
+        r = self._git("rev-parse", "--verify", "-q", f"{sha}^{{tree}}", check=False)
+        t = r.stdout.strip() if r.returncode == 0 else ""
+        return t or None
 
     def compose_dry(self, onto: str, branch: str, merge_base: Optional[str] = None) -> Dict[str, object]:
         """乾跑：把 branch 疊到 onto（可指定共同祖先），照 compose.regen 重產；不推任何 ref。"""
