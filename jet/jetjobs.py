@@ -441,16 +441,18 @@ class JobRunner:
                         _m = re.match(r"\s*RESULT (PASS|FAIL|TIMEOUT) (\S+)", str(_ln))
                         if _m:
                             last[_m.group(2)] = _m.group(1)
-                    _tver = _reuse.tool_version(self.cfg)
+                    _cmd_norm = _reuse.normalize_cmd(spec.get("cmd"))
+                    _tver = self.s._reuse_tver(r["target_sha"], int(spec.get("cores") or 0),
+                                               spec.get("max_s")) if hasattr(self.s, "_reuse_tver") else _reuse.tool_version(self.cfg)
                     _store_r = _reuse.DbReuseStore(con)
                     _src = f"board {r['board_id'] or r['name']}"
                     _whole_ok = (status == "pass" and rc == 0
                                  and not any("SCRIPT ERROR" in str(x) for x in list(caps) + list(tail)))
                     for _item, _st in last.items():
                         if _st in ("FAIL", "TIMEOUT"):
-                            _store_r.record_bad(tree, _item, _tver, source=_src, commit_sha=r["target_sha"])
+                            _store_r.record_bad(tree, _item, _tver, cmd=_cmd_norm, source=_src, commit_sha=r["target_sha"])
                         elif _whole_ok:
-                            _store_r.record_pass(tree, _item, _tver, source=_src,
+                            _store_r.record_pass(tree, _item, _tver, cmd=_cmd_norm, source=_src,
                                                  commit_sha=r["target_sha"],
                                                  wall_s=(now - started) if started else None)
             except Exception as e:
