@@ -217,6 +217,14 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 out[r["id"]] = Running(h, self.repo.adopt_worktree(wd) if hasattr(self.repo, "adopt_worktree") else _NoCtx(),
                                        cores, r["id"], kind, branch, head, r["size"], r["batch_id"],
                                        r["units"] or len(cores), r["approved_sha"], r["retest"], wd)
+                try:
+                    c.execute("UPDATE runs SET adopted=1 WHERE id=?", (r["id"],))
+                    _ad = getattr(self, "_adopted_run_ids", None)
+                    if _ad is None:
+                        _ad = self._adopted_run_ids = set()
+                    _ad.add(r["id"])
+                except Exception:
+                    pass        # 標記失敗不擋接管（_record_reuse 另有 handle.proc 為 None 的判讀）
             except Exception as e:                 # 接不起來的當沒接管，走舊辦法（殺掉重排）
                 log.warning("接管 run %s 失敗：%r", r["id"], e)
         self.jobs.update(out)
@@ -861,6 +869,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self.con.execute("UPDATE runs SET approved_sha=?, retest=? WHERE id=?", (row["approved_sha"], row["retest"], rid))
         self.jobs[rid] = Running(handle, ctx, cores, rid, kind, branch, head_sha or sha, size, batch_id, ncores,
                                  row["approved_sha"] if row else None, row["retest"] if row else None, wd)
+        _launched = getattr(self, "_launched_run_ids", None)   # 本行程派過的 run 名單（沿用候選只認這種；跨換版接管的不在內）
+        if _launched is None:
+            _launched = self._launched_run_ids = set()
+        _launched.add(rid)
         return True
 
     def _release_job(self, rid, status):
@@ -980,15 +992,16 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         """把這跑的逐項結果記進沿用庫（tree 鑰匙）。
 
         候選宇宙只來自「非 partial 的完整全綠整輪」：有 only 的跑（部分沿用、
-        recheck、pretry）一律不記 item_set、也不記 pass；紅項照常以整輪指令的
-        鑰匙記壞（毒化到完整跑的查詢）。讀不到報告項目就不記。只記不擋。
+        recheck、pretry）、被換版接管過的 run（only 已遺失）、light 層單項報告
+        一律不記 item_set、也不記 pass；紅項照常以整輪指令的鑰匙記壞
+        （毒化到完整跑的查詢）。讀不到報告項目就不記。只記不擋。
         """
         from . import reuse as _reuse
         if not getattr(self.cfg, "reuse_enabled", True):
             return
         if res.status in ("infra", "cancelled"):
             return
-        row = self.con.execute("SELECT layer, commit_sha, base_sha, report_path, timeout_s, units"
+        row = self.con.execute("SELECT layer, commit_sha, base_sha, report_path, timeout_s, units, adopted"
                                " FROM runs WHERE id=?", (j.run_id,)).fetchone()
         if row is None or not row["report_path"]:
             return
@@ -1010,7 +1023,15 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         tver = self._reuse_tver(tested_sha, ncores, timeout_s)
         cmd = _reuse.expanded_cmd(self.cfg, layer, ncores)          # 整輪指令（only 空）
         job_only = getattr(getattr(j.handle, "job", None), "only", None)
-        partial = bool(job_only) or j.kind in ("recheck", "pretry")
+        # 跨換版接管的 run（only 已遺失、子集合可能被當完整）與 light 層單項報告：
+        # 一律不寫沿用候選（裁定縮範圍，不修 only 保存）。接管判讀三路：DB adopted 欄、
+        # 本行程接管名單、真 handle 的 proc 為 None（接管來的 Handle 沒有子行程）。
+        _adopted = bool(row["adopted"]) if "adopted" in row.keys() else False
+        _adopted = _adopted or j.run_id in getattr(self, "_adopted_run_ids", set())
+        _adopted = _adopted or (hasattr(j.handle, "proc") and j.handle.proc is None)
+        _adopted = _adopted or j.run_id not in getattr(self, "_launched_run_ids", set())
+        _light_single = ids == ["run_all_light_tier"]
+        partial = bool(job_only) or j.kind in ("recheck", "pretry") or _adopted or _light_single
         store_r = _reuse.DbReuseStore(self.con)
         by_id = {str(it.get("id")): str(it.get("status")) for it in items if isinstance(it, dict)}
         whole_ok = (res.status == "pass" and res.exit_code == 0 and not res.failed_items

@@ -178,6 +178,9 @@ def migrate(con: sqlite3.Connection) -> None:
     if "whole" not in cols:               # 舊資料庫：整顆獨佔旗標，舊列是 0（執行緒租約）
         con.execute("ALTER TABLE leases ADD COLUMN whole INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE INDEX IF NOT EXISTS leases_token ON leases(client_token)")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(runs)")]
+    if cols and "adopted" not in cols:        # 被換版接管（_adopt_runs）過的 run：沿用候選排除用（only 已遺失）
+        con.execute("ALTER TABLE runs ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0")
     cols = [r[1] for r in con.execute("PRAGMA table_info(reuse_results)")]
     if cols and "cmd" not in cols:        # 舊庫的沿用表補欄（舊紀錄鑰匙是舊版，無此欄一律不命中）
         con.execute("ALTER TABLE reuse_results ADD COLUMN cmd TEXT NOT NULL DEFAULT ''")
