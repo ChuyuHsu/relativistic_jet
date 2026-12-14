@@ -1057,6 +1057,47 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                                 res.status, cmd=cmd, complete=True, run_id=j.run_id, source=src,
                                 wall_s=getattr(res, "duration_s", None), cpu_s=getattr(res, "cpu_s", None))
 
+    def _shadow_remember(self, key, dec):
+        pend = getattr(self, "_shadow_pending", None)
+        if pend is None:
+            pend = self._shadow_pending = {}
+        pend[key] = {"items": sorted((dec.get("reusable") or {}).keys()),
+                     "tree": dec.get("tree") or dec.get("src_tree") or ""}
+
+    def _shadow_compare(self, j, res):
+        """影子對照收工比對：沿用假設（pass）對這跑報告的實際結果，逐項寫 reuse_shadow 事件。
+        infra/cancelled 算無法比對（actual=infra、不判不一致）；其餘非 pass 或報告缺項都算不一致。"""
+        if not getattr(self.cfg, "reuse_shadow", False):
+            return
+        pend_all = getattr(self, "_shadow_pending", None) or {}
+        key = ("loop", j.head_sha) if j.kind == "baseline" else j.branch
+        pend = pend_all.pop(key, None)
+        if not pend:
+            return
+        actual_map = {}
+        if res.status not in ("infra", "cancelled"):
+            row = self.con.execute("SELECT report_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
+            try:
+                with open(row["report_path"] or "", encoding="utf-8") as f:
+                    for it in (json.load(f).get("items") or []):
+                        if isinstance(it, dict) and it.get("id"):
+                            actual_map[str(it["id"])] = str(it.get("status"))
+            except (OSError, ValueError, TypeError):
+                actual_map = {}
+        mismatches = []
+        for item in pend["items"]:
+            actual = "infra" if res.status in ("infra", "cancelled") else actual_map.get(item, "missing")
+            store.add_info_event(self.con, "reuse_shadow", j.branch,
+                                 f"reuse_shadow item={item} tree={(pend['tree'] or '')[:9]} assumed=pass actual={actual} run={j.run_id}")
+            if actual not in ("pass", "infra"):
+                mismatches.append(item)
+        if mismatches:
+            store.set_meta(self.con, "reuse_shadow_mismatch",
+                           json.dumps({"at": self.clock(), "branch": j.branch, "run_id": j.run_id,
+                                       "items": mismatches}, ensure_ascii=False))
+            log.error("影子對照不一致：run %s %s 項沿用假設 pass、實跑非 pass：%s",
+                      j.run_id, j.kind, ",".join(mismatches))
+
     def _record_loop_run(self, j, res):
         """背景 loop 一次測試的整體量測，並把摘要送看板（loop_perf）。"""
         c = self.con
@@ -1152,6 +1193,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 self._record_reuse(j, res)          # 沿用庫記錄：只記不擋（核已歸還）
             except Exception as e:
                 log.warning("記錄沿用結果失敗：%r", e)
+            try:
+                self._shadow_compare(j, res)
+            except Exception as e:
+                log.warning("影子對照失敗：%r", e)
             if res.status not in ("infra", "cancelled"):
                 self._infra_streak = 0
             if j.kind in ("baseline", "loopprobe") and res.status not in ("cancelled",):

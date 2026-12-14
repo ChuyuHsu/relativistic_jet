@@ -418,11 +418,14 @@ class LoopMixin:
             store.set_meta(self.con, "loop_tested", "")          # 固定間隔到：同一個 main 也再跑一輪背景整輪
         if store.get_meta(self.con, "loop_tested") != main:
             dec = None if blocked else self._reuse_loop_plan(main, cores, to)   # 二分／湊輪／間隔輪一律實跑
-            if dec is not None and not dec.get("remaining"):
+            _shadow = bool(getattr(self.cfg, "reuse_shadow", False) and dec is not None and dec.get("reusable"))
+            if dec is not None and not dec.get("remaining") and not _shadow:
                 self._reuse_synth_loop_green(main, dec)        # 整輪沿用：0 派工
                 return
+            if _shadow:
+                self._shadow_remember(("loop", main), dec)     # 影子對照：仍實跑整輪，收工比對
             only = None
-            if dec is not None and dec.get("reusable") and dec.get("remaining"):
+            if not _shadow and dec is not None and dec.get("reusable") and dec.get("remaining"):
                 only = ",".join(sorted(dec["remaining"]))      # 部分沿用：只跑剩餘項
             if self._launch("baseline", "gate", main, cores, to, base_sha=main, only=only):
                 if blocked:

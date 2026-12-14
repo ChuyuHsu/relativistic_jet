@@ -43,9 +43,9 @@ class ReportExecutor(FakeExecutor):
 
 
 class ReuseBase(Base):
-    def mk_reuse(self, enabled=True, deny=("src/",), loop=False, rerun_until=0):
+    def mk_reuse(self, enabled=True, deny=("src/",), loop=False, rerun_until=0, shadow=False):
         self.mk(workflow={"mode": "direct_merge", "loop": {"enabled": loop, "rerun_green_until": rerun_until}},
-                reuse={"enabled": enabled, "deny_prefixes": list(deny)})
+                reuse={"enabled": enabled, "shadow": shadow, "deny_prefixes": list(deny)})
         self.ex = ReportExecutor(self.repo, 0)
         self.s.executor = self.ex
         self.tver = self.s._reuse_tver("m0>a", 1, 600)
@@ -320,6 +320,36 @@ class Samples(ReuseBase):
         print("REUSE_TEST light_skip ok=1")
         self.assertEqual(self.rs.item_sets("selftest", self.tver), [])
         self.assertIsNone(self.rs.lookup("tree:m0>a", "run_all_light_tier", self.tver, cmd=self.cmd))
+
+
+    def test_shadow_match_still_runs(self):
+        """影子模式：判定可沿用仍實跑整輪，收工 reuse_shadow 三項皆 actual=pass、不判不一致。"""
+        self.mk_reuse(shadow=True)
+        self.seed_set("selftest", TREE_OLD, ITEMS)
+        self.setup_branch(TREE_OLD)
+        self.go(until=lambda: self.state("a") == "merged")
+        launched = len(self.launch_self())
+        rows = [r["detail"] for r in self.con.execute("SELECT detail FROM events WHERE kind='reuse_shadow'")]
+        print(f"REUSE_TEST shadow_match launched={launched} shadow_lines={len(rows)}")
+        self.assertEqual(launched, 1)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all("actual=pass" in r for r in rows), rows)
+        self.assertFalse(store.get_meta(self.con, "reuse_shadow_mismatch"))
+
+    def test_shadow_mismatch_recorded(self):
+        """影子模式不一致：沿用假設 pass 但實跑 i2 紅 → reuse_shadow 記 actual=fail 並留 mismatch。"""
+        self.mk_reuse(shadow=True)
+        self.seed_set("selftest", TREE_OLD, ITEMS)
+        self.repo.add("a", reds={"i2"}, files=["src/a.py"])
+        self.repo.trees["m0>a"] = TREE_OLD
+        self.s.tick()
+        self.approve_all("a")
+        self.go(until=lambda: self.state("a") == "rejected")
+        rows = [r["detail"] for r in self.con.execute("SELECT detail FROM events WHERE kind='reuse_shadow'")]
+        mm = store.get_meta(self.con, "reuse_shadow_mismatch")
+        print(f"REUSE_TEST shadow_mismatch lines={len(rows)} mismatch={bool(mm)}")
+        self.assertTrue(any("item=i2" in r and "actual=fail" in r for r in rows), rows)
+        self.assertTrue(mm)
 
 class StoreRules(unittest.TestCase):
     def test_bad_never_overwritten_by_pass(self):

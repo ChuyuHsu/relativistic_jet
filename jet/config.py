@@ -116,6 +116,7 @@ class Config:
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
     reuse_enabled: bool = True        # 照 tree 沿用已全綠結果；false＝一鍵關掉（不記錄、不查詢，照舊實跑）
+    reuse_shadow: bool = False        # 影子對照：判定可沿用時仍實跑整輪，收工比對沿用假設與實跑結果（reuse_shadow 事件）
     reuse_deny_prefixes: tuple = ()   # 保留欄位（白名單判讀下不再用；只差文件改白名單認定）
     reuse_tool_files: tuple = ()      # 工具版本組成：這些 repo 相對路徑的內容在被測提交的雜湊進鑰匙（變了就不沿用）
     reuse_godot_version: str = ""     # 工具版本組成：Godot 版本字串（沒給就跑 reuse_godot_version_cmd 取）
@@ -292,6 +293,7 @@ def parse(d: dict) -> Config:
         source=_parse_source(d.get("source")),
         compose_regen=_parse_regen((d.get("compose") or {}).get("regen")),
         reuse_enabled=bool((d.get("reuse") or {}).get("enabled", True)),
+        reuse_shadow=bool((d.get("reuse") or {}).get("shadow", False)),
         reuse_deny_prefixes=_parse_reuse_deny((d.get("reuse") or {}).get("deny_prefixes")),
         reuse_tool_files=_parse_reuse_files((d.get("reuse") or {}).get("tool_files")),
         reuse_godot_version=str((d.get("reuse") or {}).get("godot_version") or ""),
