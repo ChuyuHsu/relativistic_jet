@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS shas(       -- 看過的每個提交對應的內容�
 CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告要幾顆核、跑多久
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   owner TEXT NOT NULL, units INTEGER NOT NULL, est_s REAL NOT NULL, max_s REAL NOT NULL,
-  prio INTEGER NOT NULL, note TEXT,
+  prio INTEGER NOT NULL, note TEXT, grp TEXT,     -- grp：群組（不透明字串），同優先序照群組第一次出現時間排
   status TEXT NOT NULL,              -- waiting|granted|released|expired|lost|cancelled
   cores TEXT, pgid INTEGER, whole INTEGER NOT NULL DEFAULT 0,   -- whole=1：獨佔整顆實體核（兄弟執行緒不給別人）
   requested_at REAL NOT NULL, granted_at REAL, deadline REAL, heartbeat_at REAL,
@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS leases(     -- 資源池租約：外部工作宣告�
   cpu_s REAL, util REAL              -- 實際用掉的 CPU 秒數、用量（cpu_s ÷（時間 × 邏輯核數））
 );
 CREATE INDEX IF NOT EXISTS leases_status ON leases(status);
+CREATE TABLE IF NOT EXISTS lease_groups(     -- 每個群組第一次出現的時間（群組開工時間，持久保存）
+  grp TEXT PRIMARY KEY, first_seen_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jetjobs(    -- 測試工作分支（jetjob/*）每個提交一筆
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL, sha TEXT NOT NULL, target_sha TEXT, spec TEXT,
@@ -177,6 +180,8 @@ def migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE leases ADD COLUMN client_token TEXT")
     if "whole" not in cols:               # 舊資料庫：整顆獨佔旗標，舊列是 0（執行緒租約）
         con.execute("ALTER TABLE leases ADD COLUMN whole INTEGER NOT NULL DEFAULT 0")
+    if "grp" not in cols:                 # 舊資料庫：群組欄，舊列是 NULL（無群組，照送出時間排）
+        con.execute("ALTER TABLE leases ADD COLUMN grp TEXT")
     con.execute("CREATE INDEX IF NOT EXISTS leases_token ON leases(client_token)")
     cols = [r[1] for r in con.execute("PRAGMA table_info(runs)")]
     if cols and "adopted" not in cols:        # 被換版接管（_adopt_runs）過的 run：沿用候選排除用（only 已遺失）

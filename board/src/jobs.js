@@ -21,11 +21,12 @@ export function checkSpec(b) {
   if (!isNum(b.est_s, 1)) return ['est_s 必填：數字 ≥ 1'];
   if (b.max_s != null && !isNum(b.max_s, 1)) return ['max_s 必須是數字'];
   if (b.prio != null && !PRIOS.includes(b.prio)) return [`prio 只能是 ${PRIOS.join('／')}`];
+  if (b.group != null && (typeof b.group !== 'string' || !/^[A-Za-z0-9._\/-]{1,64}$/.test(b.group))) return ['group 格式不對（英數字與 . _ / -，64 字內）'];
   if (b.capture != null && !strs(b.capture)) return ['capture 必須是字串陣列'];
   if (b.artifacts != null && !strs(b.artifacts)) return ['artifacts 必須是字串陣列'];
   if (b.env != null && (typeof b.env !== 'object' || Array.isArray(b.env) || !Object.values(b.env).every(v => typeof v === 'string'))) return ['env 必須是字串對字串'];
   if (b.tail != null && !isNum(b.tail, 0)) return ['tail 必須是數字'];
-  for (const k of ['cmd', 'cores', 'est_s', 'max_s', 'prio', 'capture', 'artifacts', 'env', 'tail', 'note', 'whole']) if (b[k] != null) out[k] = b[k];
+  for (const k of ['cmd', 'cores', 'est_s', 'max_s', 'prio', 'capture', 'artifacts', 'env', 'tail', 'note', 'whole', 'group']) if (b[k] != null) out[k] = b[k];
   if (out.note) out.note = String(out.note).slice(0, 200);
   return [null, out];
 }
@@ -34,7 +35,7 @@ const view = (r, full) => {
   const o = { id: r.id, branch: r.branch, commit: r.commit_sha, actor: r.actor, status: r.status, created_at: r.created_at,
     started_at: r.started_at, finished_at: r.finished_at, ran_sha: r.ran_sha };
   let spec = {}; try { spec = JSON.parse(r.spec); } catch { /* 壞值 */ }
-  o.note = spec.note || null; o.cores = spec.cores; o.est_s = spec.est_s;
+  o.note = spec.note || null; o.cores = spec.cores; o.est_s = spec.est_s; o.group = spec.group || null;
   if (full) { o.spec = spec; o.notify_thread = r.notify_thread; try { o.result = r.result ? JSON.parse(r.result) : null; } catch { o.result = null; } }
   return o;
 };

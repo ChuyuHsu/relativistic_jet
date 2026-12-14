@@ -477,6 +477,8 @@ def cmd_supervise(args):
 
 def _lease_body(args, token: Optional[str] = None) -> dict:
     b = {"owner": args.owner, "cores": args.cores, "est_s": args.est, "prio": args.prio}
+    if getattr(args, "group", None):
+        b["group"] = args.group
     if getattr(args, "whole", False):
         b["whole"] = True
     if token:
@@ -541,9 +543,10 @@ def cmd_lease(args):
         pct = lambda u: "-" if u is None else f"{int(u * 100)}%" + ("⚠" if u < 0.3 else "")
         return _out(args, rows, _table([[str(r["id"]), r["owner"], r["status"], r["prio"],
                                           f'{r["units"]} {_lease_mode(r, unit)}',
-                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util"))]
+                                          ",".join(map(str, r["cores"])) or "-", str(int(r["est_s"])), pct(r.get("util")),
+                                          r.get("group") or "-"]
                                          for r in rows],
-                                        ["id", "owner", "狀態", "優先", "需求", "核", "預估秒", "用量"]))
+                                        ["id", "owner", "狀態", "優先", "需求", "核", "預估秒", "用量", "群組"]))
     if args.action == "stats":
         rows = c.get(f"/leases/stats?days={args.days}")
         return _out(args, rows, _table([[r["owner"], str(r["n"]), f"{r['units']:.1f}", str(r.get("whole_n") or 0),
@@ -725,7 +728,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--whole", action="store_true", help="獨佔整顆實體核（計時敏感的測試用；兄弟執行緒不給別人）")
     sp.add_argument("--est", type=float, default=600, help="預估秒數"); sp.add_argument("--max", type=float, help="最長秒數（預設預估的兩倍）")
     sp.add_argument("--prio", default="normal", choices=["urgent", "selftest", "normal", "background"])
-    sp.add_argument("--note"); sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")
+    sp.add_argument("--note"); sp.add_argument("--group", help="群組（不透明字串）：同優先序時照群組第一次出現的時間排，先開工的群組先派")
+    sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")
     sp.add_argument("--wait-s", type=float, default=0, help="最多等幾秒（0＝一直等）"); sp.add_argument("--all", action="store_true", help="list：含已結束的")
     sp = add("compose", cmd_compose, "乾跑：把一個提交疊到另一個上、照 compose.regen 重產，印結果（不推任何 ref）")
     sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--onto", required=True); sp.add_argument("--branch", required=True)
