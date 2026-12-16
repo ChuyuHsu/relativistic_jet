@@ -339,13 +339,18 @@ def op_resume_docs(con, now, actor, args):
 
 
 def op_main_red_ack(con, now, actor, args):
-    """人確認 main 自己紅的狀況已處理（或接受）：解除「不推批次」的擋；誰、何時留在 audit。"""
+    """人確認 main 自己紅的狀況已處理（或接受）：解除「不推批次」的擋（含急修守門）；誰、何時留在 audit。"""
     raw = store.get_meta(con, "main_red")
-    if not raw:
+    guard_raw = store.get_meta(con, "hotfix_guard")
+    if not raw and not guard_raw:
         raise OpError("目前沒有 main 自己紅的紀錄")
-    d = json.loads(raw)
-    d["acked"] = True
-    store.set_meta(con, "main_red", json.dumps(d, ensure_ascii=False))
+    if raw:
+        d = json.loads(raw)
+        d["acked"] = True
+        store.set_meta(con, "main_red", json.dumps(d, ensure_ascii=False))
+    if guard_raw:
+        store.set_meta(con, "hotfix_guard", "")
+        store.add_info_event(con, "hotfix_cleared", None, f"{actor} 以 main-red-ack 解除急修守門")
     return {"main_red_acked": True}
 
 

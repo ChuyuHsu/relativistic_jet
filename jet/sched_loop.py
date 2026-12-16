@@ -29,6 +29,9 @@ class LoopMixin:
             r = store.get_branch(c, r["name"])
             if r is None or r["state"] != S.QUEUED.value or r["parent"] is not None:
                 continue                                   # 父卡還沒合：等它合完（_after_merge 會把子卡脫離）
+            if self._approved_sha_mismatch(r):
+                self._note_approved_mismatch(r)
+                continue                                   # 要合的版本不是放行版本：留在待處理，不合入
             if not self._approved(r) or not self._tracked_ok(r["name"]) or r["name"] in self._blocked \
                     or self._blocked_by_main_red(r):
                 continue
@@ -304,6 +307,7 @@ class LoopMixin:
         store.set_meta(c, "loop_last_done_at", str(self.clock()))
         store.set_meta(c, "loop_reuse_tree", tree)          # 合成綠不動 loop_streak（不算進三連綠）
         store.set_meta(c, "loop_reuse_main", main)
+        self._clear_hotfix_guard("背景整輪沿用判定全綠（內容與已綠版本相同）")
         self._set_baseline_all(main, set())
         store.emit(c, "loop_green", None, {"main_sha": main, "tree_hash": tree,
                                             "reused_items": n_reuse, "detail": detail}, force=True)
@@ -504,6 +508,8 @@ class LoopMixin:
         store.set_meta(c, "loop_tested", sha)
         new_red = set(res.failed_items) - self._known_red("gate", sha) if res.status != "pass" else set()
         if res.status == "pass" or not new_red:
+            if res.status == "pass":
+                self._clear_hotfix_guard("背景整輪零失敗全綠")   # 已知紅項還在時不解除守門
             store.set_meta(c, "loop_green", sha)
             store.set_meta(c, "loop_bisect", "")
             # 連續綠只算零失敗項的整輪（status pass）；沒有新紅但有已知紅的不算綠、斷連續
@@ -623,11 +629,17 @@ class LoopMixin:
         sha = st["cands"][st["hi"]]
         row = c.execute("SELECT name FROM branches WHERE merged_sha=? LIMIT 1", (sha,)).fetchone()
         who = row["name"] if row else None
+        hotfix_id = "HOTFIX-" + sha[:8]
         store.emit(c, "loop_culprit", who, {"culprit_branch": who, "culprit_commit": sha, "failed_items": st["items"],
-                                            "main_sha": self.main, "hotfix_id": "HOTFIX-" + sha[:8],
+                                            "main_sha": self.main, "hotfix_id": hotfix_id,
                                             "detail": f"背景測試找到兇手：提交 {sha[:9]}（{who or '不明分支'}）讓 {','.join(st['items'])[:300]} 變紅"}, force=True)
         self._wf_status("red", main_sha=self.main, last_result="red", failed_items=st["items"])
         store.set_meta(c, "loop_bisect", "")
+        # 急修卡就是這裡開的（看板靠 loop_culprit 建 HOTFIX 卡）：立刻宣告 main 紅並立守門，
+        # 證據（兇手提交重測仍紅）到手才宣告；守門不綁 main 版本，main 前進也不失效，
+        # 直到背景整輪全綠證明修好、或總指揮 ack。非修紅燈的卡在此期間一律不合入。
+        self._declare_main_red(set(st["items"]), who or sha[:9])
+        self._declare_hotfix_guard(set(st["items"]), hotfix_id, sha, who)
 
 
     def _recent_merges(self, n=8) -> List[str]:
@@ -667,8 +679,44 @@ class LoopMixin:
         if mr:
             mr["fixers"][name] = head_sha
             store.set_meta(self.con, "main_red", json.dumps(mr, ensure_ascii=False))
+        g = self._hotfix_guard()
+        if g:
+            g.setdefault("fixers", {})[name] = head_sha
+            store.set_meta(self.con, "hotfix_guard", json.dumps(g, ensure_ascii=False))
+
+    def _hotfix_guard(self) -> Optional[dict]:
+        """急修守門：背景循環點名兇手（同時開急修卡）時立下，main 前進不失效；
+        背景整輪零失敗全綠或總指揮 ack 才解除。"""
+        raw = store.get_meta(self.con, "hotfix_guard")
+        if not raw:
+            return None
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            return None
+        return d if d.get("items") else None
+
+    def _declare_hotfix_guard(self, items: Set[str], hotfix_id: str, culprit_commit: str, culprit_branch: Optional[str]):
+        g = self._hotfix_guard() or {"items": [], "fixers": {}, "at": self.clock()}
+        g["items"] = sorted(set(g.get("items") or []) | set(items))
+        g.setdefault("fixers", {})
+        g["hotfix_id"] = hotfix_id
+        g["culprit_commit"] = culprit_commit
+        g["culprit_branch"] = culprit_branch
+        g["at"] = self.clock()
+        store.set_meta(self.con, "hotfix_guard", json.dumps(g, ensure_ascii=False))
+        log.error("急修守門生效（%s）：紅項 %s 修好之前，只准合能讓它們轉綠的卡", hotfix_id, "、".join(g["items"]))
+
+    def _clear_hotfix_guard(self, why: str):
+        if self._hotfix_guard() is None:
+            return
+        store.set_meta(self.con, "hotfix_guard", "")
+        store.add_info_event(self.con, "hotfix_cleared", None, "急修守門解除：" + why)
 
     def _blocked_by_main_red(self, r) -> bool:
-        """main 自己紅著時，只有「自測時這些紅項是綠的」那個版本的卡可以進批。"""
+        """main 自己紅著（自測宣告或急修守門）時，只有「自測時這些紅項是綠的」那個版本的卡可以進批／合入。"""
         mr = self._main_red()
-        return bool(mr) and mr["fixers"].get(r["name"]) != r["head_sha"]
+        if mr and mr["fixers"].get(r["name"]) != r["head_sha"]:
+            return True
+        g = self._hotfix_guard()
+        return bool(g) and (g.get("fixers") or {}).get(r["name"]) != r["head_sha"]

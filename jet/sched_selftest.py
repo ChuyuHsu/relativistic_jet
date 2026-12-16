@@ -277,7 +277,9 @@ class SelftestMixin:
             store.add_event(c, "rejected", j.branch, why)
         else:
             mr = self._main_red()
-            if mr and not (set(res.failed_items) & set(mr["items"])):     # main 自己紅著，這張卡的自測沒有這些紅項：它能修
+            g = self._hotfix_guard()
+            red_items = (set(mr["items"]) if mr else set()) | (set(g["items"]) if g else set())
+            if red_items and not (set(res.failed_items) & red_items):     # main 自己紅著，這張卡的自測沒有這些紅項：它能修
                 self._mark_fixer(j.branch, row["head_sha"])
             store.apply_event(c, j.branch, Event.SELFTEST_PASS)
 

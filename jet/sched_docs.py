@@ -79,5 +79,10 @@ class DocsMixin:
 
     def _guard_info(self) -> dict:
         mr = self._main_red()
-        return {"main_red": ({"items": mr["items"], "fixers": sorted(mr["fixers"]), "since": mr["at"]} if mr else None),
-                "docs_paused": self._docs_paused()}
+        if mr:
+            info = {"items": mr["items"], "fixers": sorted(mr["fixers"]), "since": mr["at"]}
+        else:
+            g = self._hotfix_guard()               # main 已前進、自測宣告失效時，急修守門仍在，看板要看得到
+            info = ({"items": g["items"], "fixers": sorted((g.get("fixers") or {}).keys()), "since": g.get("at"),
+                     "hotfix_id": g.get("hotfix_id"), "culprit_commit": g.get("culprit_commit")} if g else None)
+        return {"main_red": info, "docs_paused": self._docs_paused()}

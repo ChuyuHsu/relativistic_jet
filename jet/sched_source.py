@@ -63,10 +63,18 @@ class SourceMixin:
             d = json.loads(raw) if raw else None
         except ValueError:
             d = None
+        g = self._hotfix_guard()
+        guard_fresh = bool(g and not d) or bool(g and d and ack["at"] >= (d.get("at") or 0))
         if not d or d.get("acked") or d.get("main") != self.main or ack["at"] < d.get("at", 0):
+            if guard_fresh and ack["at"] >= (g.get("at") or 0):
+                self._clear_hotfix_guard(f"{ack['actor']} 在看板解除（main-red-ack）")
+                store.audit(self.con, ack["actor"], "main-red-ack", {"via": "board", "id": ack["id"], "hotfix_guard": True})
+                store.add_info_event(self.con, "main_red_acked", None, f"{ack['actor']} 在看板解除了急修守門")
             return
         d["acked"] = True
         store.set_meta(self.con, "main_red", json.dumps(d, ensure_ascii=False))
+        if g and ack["at"] >= (g.get("at") or 0):
+            self._clear_hotfix_guard(f"{ack['actor']} 在看板解除（main-red-ack）")
         store.audit(self.con, ack["actor"], "main-red-ack", {"via": "board", "id": ack["id"]})
         store.add_info_event(self.con, "main_red_acked", None, f"{ack['actor']} 在看板解除了 main 自己紅的擋（不推批次）")
 
@@ -190,10 +198,11 @@ class SourceMixin:
                 return "no" if now - since >= UNKNOWN_GRACE_S else "unknown"
         if cid == row["content_id"]:
             return "yes"
-        # 內容指紋不同，但可能只是 rebase／解衝突（上下文變了、加減的行沒變）或父卡 rebase 帶動：比「每個提交只看加減的行」的指紋，
-        # 現在的頭相對 main 的每個提交都出現在放行版本裡（沒有新增、沒有改過）就沿用放行（JET-12）
-        if self._same_patches(row, ap):
-            return "yes"
+        # 內容指紋不同就不同，不再用「每個提交的加減行子集」沿用放行：合併 main 解衝突的改動活在合併提交裡，
+        # 「不含合併提交」的比法看不見它；放行版本的補丁集合又會混進 main 上放行版本沒有的提交，
+        # 兩邊一湊就誤判成同一份內容（實例：放行後併 main 解衝突多出來的行沒人審就被當已放行）。
+        # 純 rebase（加減的行完全一樣）由上面內容指紋相等放行去測；就算測了，合入前另有嚴格守門
+        # （_approved_sha_mismatch）：要合的版本必須就是放行版本。
         return "no"
 
     def _same_patches(self, row, ap) -> bool:
@@ -226,6 +235,37 @@ class SourceMixin:
             except Exception:
                 d[sha] = False
         return d[sha]
+
+    def _approved_sha_mismatch(self, row) -> bool:
+        """合入前嚴格比對（只在外部來源模式）：要合的分支頭必須就是清單上的放行版本。
+        內容指紋相同（純 rebase）可以先測，但沒拿到放行版本的新頭不准合——
+        併 main 解衝突、補提交都會產生新頭，那些改動要重新送審放行才算數。"""
+        if self.source is None:
+            return False
+        def get(k):
+            try:
+                return row[k]
+            except Exception:
+                return None
+        ap, head = get("approved_sha"), get("head_sha") or ""
+        if not ap:
+            return False                       # 沒放行版本由 _approved／判定處理，不用這條重複擋
+        if ap.lower() == head.lower():
+            return False
+        return not (7 <= len(ap) < 40 and head.lower().startswith(ap.lower()))
+
+    def _note_approved_mismatch(self, row):
+        """要合的版本不是放行版本：記一次待處理事件（同一對版本只記一次，之後靜默擋住）。"""
+        name, head, ap = row["name"], row["head_sha"] or "", row["approved_sha"] or ""
+        key = f"apm:{name}"
+        val = f"{head}:{ap}"
+        if store.get_meta(self.con, key) == val:
+            return
+        store.set_meta(self.con, key, val)
+        msg = (f"要合的版本 {head[:9]} 不是放行版本 {ap[:9]}：先不合入，留待處理；"
+               "請送審目前版本並重新放行（併 main 解衝突後的新提交也一樣，要審過才合）")
+        log.warning("%s（%s）", msg, name)
+        store.add_event(self.con, "queue_error", name, msg[:500])
 
     def _apply_source_approvals(self):
         """清單 → 每條分支的放行記號、重測計數、父卡擋住。清單是唯一依據；每輪都對一次。"""

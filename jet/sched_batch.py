@@ -26,7 +26,8 @@ class BatchMixin:
             sp = self._src_parent(name)
             before = {x[0] for x in b.members[:i]}
             ok = (r is not None and r["state"] == S.BATCHING.value and r["content_id"] == cid
-                  and self._approved(r) and self._tracked_ok(name) and name not in self._blocked
+                  and self._approved(r) and not self._approved_sha_mismatch(r)
+                  and self._tracked_ok(name) and name not in self._blocked
                   and not self._stale_parent(r) and (not sp or sp in before)
                   and (not r["parent"] or r["parent"] in before or
                        (store.get_branch(c, r["parent"]) or {"state": "merged"})["state"] == S.MERGED.value))
@@ -92,6 +93,13 @@ class BatchMixin:
         """依順序挑最多 N 條；子一定在父後面、而且父也被選上。"""
         rows = [r for r in store.list_branches(self.con, S.QUEUED.value) if not self._direct_docs(r)]
         rows = [r for r in rows if not self._blocked_by_main_red(r)]       # main 自己紅著：只有能修它的卡可以進批
+        kept = []
+        for r in rows:
+            if self._approved_sha_mismatch(r):
+                self._note_approved_mismatch(r)                            # 不是放行版本：不進批，留待處理
+            else:
+                kept.append(r)
+        rows = kept
         rows.sort(key=lambda r: (-r["prio_override"], self._board_prio(r["name"]), r["queued_at"] or 0, r["name"]))
         chosen: List = []
         names: Set[str] = set()
@@ -284,9 +292,18 @@ class BatchMixin:
             if m2 < m:
                 log.info("推 main 前重拉清單：只推前 %d 條（原本 %d 條）", m2, m)
             m = m2
-            if m > 0 and self._main_red() and any(self._blocked_by_main_red(store.get_branch(self.con, n) or {"name": n, "head_sha": h})
-                                                  for n, _, h in b.members[:m]):
-                self._abort_batch("測批途中發現 main 自己紅了：這批先不推（只有能修它的卡可以進）")
+            blocked_member = False
+            for n, _, h in b.members[:m]:
+                mr_ = store.get_branch(self.con, n) or {"name": n, "head_sha": h}
+                if self._approved_sha_mismatch(mr_):
+                    self._note_approved_mismatch(mr_)
+                    blocked_member = True
+                    break
+                if self._blocked_by_main_red(mr_):
+                    blocked_member = True
+                    break
+            if m > 0 and blocked_member:
+                self._abort_batch("測批途中發現 main 自己紅了或要合的版本不是放行版本：這批先不推（只有能修它的卡、且版本是放行的可以進）")
                 return
         final = b.prefixes[m - 1] if m > 0 else None
         if m > 0:
