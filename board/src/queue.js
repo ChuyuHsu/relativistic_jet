@@ -97,7 +97,14 @@ export async function handleHook(req, env, ctx) {
       }
       if (kind === 'workflow_status') {   // 排隊器回報：{mode, loop:{state,last_run_at,last_result,main_sha,failed_items,culprit,next_run_at,...}}；整份取代，不需要對應到卡
         if (!['gate_batch', 'direct_merge'].includes(e.mode)) { stale++; hl(e, 'workflow_status 的 mode 要是 gate_batch 或 direct_merge'); return; }
-        const val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null }).slice(0, 4000);
+        const blk = e.blocked && e.blocked.blocked === 'disk' ? {   // blocked: disk：超額又有單在排、等太久還不派單（用量／額度／等了幾分鐘／刪不掉名單）；恢復時排隊器回 null 就清掉
+          blocked: 'disk', usage_mb: Number(e.blocked.usage_mb) || null, quota_mb: Number(e.blocked.quota_mb) || null,
+          waited_min: Number(e.blocked.waited_min) || 0,
+          undeletable: (Array.isArray(e.blocked.undeletable) ? e.blocked.undeletable : []).slice(0, 20).map(u => ({ path: String((u && u.path) || u || '').slice(0, 200), reason: String((u && u.reason) || '').slice(0, 120) })),
+        } : null;
+        let val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk });
+        while (val.length > 4000 && blk && blk.undeletable.length) { blk.undeletable.pop(); val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk }); }
+        val = val.slice(0, 4000);
         q("INSERT INTO meta(key,value,updated_at) VALUES('workflow',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", val, T);
         if (e.loop && (e.loop.state === 'green')) q("DELETE FROM meta WHERE key='main_red'");
         applied++; return;

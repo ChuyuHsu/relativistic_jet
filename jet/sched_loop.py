@@ -218,7 +218,9 @@ class LoopMixin:
             loop.update(previous_result=loop["last_result"], previous_run_at=loop["last_run_at"],
                         previous_sha=kw.get("previous_sha"), running_sha=loop["main_sha"],
                         last_result=None, last_run_at=None)
-        d = {"mode": self.cfg.workflow_mode, "loop": loop}
+        dsk = getattr(self, "disk", None)
+        blocked = kw.get("blocked", getattr(dsk, "blocked_info", None))   # blocked: disk（超額排隊等太久）一起給看板，恢復時回 None
+        d = {"mode": self.cfg.workflow_mode, "loop": loop, "blocked": blocked}
         key = json.dumps(d, sort_keys=True, ensure_ascii=False)
         if store.get_meta(self.con, "wf_status") != key:
             store.set_meta(self.con, "wf_status", key)

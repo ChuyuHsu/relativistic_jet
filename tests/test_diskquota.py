@@ -1,5 +1,7 @@
 """磁碟額度與自動清理（jet/diskquota.py）。"""
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -10,9 +12,38 @@ from jet.diskquota import DiskGuard, _in_use_by_procs
 
 def cfg(**kw):
     d = dict(disk_quota_mb=100, disk_measure_paths=[], disk_idle_globs=[], disk_idle_exclude=[], disk_idle_marker=[], disk_target_ratio=0.9,
-             disk_floor_free_mb=0, disk_sweep_s=600, disk_min_age_s=1800, disk_idle_age_s=86400, disk_idle_owner_up=2)
+             disk_floor_free_mb=0, disk_sweep_s=600, disk_min_age_s=1800, disk_idle_age_s=86400, disk_idle_owner_up=2,
+             disk_worktree_globs=[], disk_worktree_exclude=[], disk_worktree_remote="origin",
+             disk_worktree_min_age_s=86400, disk_worktree_target_ratio=0.95, disk_blocked_after_s=600)
     d.update(kw)
     return SimpleNamespace(**d)
+
+
+class FakeGit:
+    """假 git：預設乾淨＋已推上遠端；dirty／unpushed 用路徑集合控制（第二階段五條件反例用）。"""
+
+    def __init__(self):
+        self.dirty = set()
+        self.unpushed = {}      # 路徑 → 未推提交數（字串）
+        self.no_remote = set()  # 路徑：沒有遠端對應
+
+    def __call__(self, argv):
+        p, args = argv[2], argv[3:]
+        if args[:2] == ["rev-parse", "--is-inside-work-tree"]:
+            return (0, "true\n")
+        if args[:1] == ["status"]:
+            return (0, " M f\n") if p in self.dirty else (0, "")
+        if args[:1] == ["symbolic-ref"]:
+            return (0, "dev/x\n")
+        if "@{upstream}" in args:
+            return (1, "") if p in self.no_remote else (0, "origin/dev/x\n")
+        if args[:1] == ["show-ref"]:
+            return (1, "")
+        if args[:1] == ["rev-list"]:
+            return (0, self.unpushed.get(p, "0") + "\n")
+        if args[:1] == ["worktree"]:
+            return (0, "")
+        return (1, "")
 
 
 def mk(path, old_s=0.0):
@@ -38,9 +69,24 @@ class T(unittest.TestCase):
         p = os.path.abspath(p)
         return sum(v for k, v in self.sizes.items() if k == p or k.startswith(p + os.sep))
 
-    def guard(self, procs=(), **kw):
-        g = DiskGuard(cfg(**kw), self.wt, procs=lambda: list(procs), du=self.du, free_mb=lambda p: 10 ** 7)
+    def guard(self, procs=(), git=None, clock=None, **kw):
+        g = DiskGuard(cfg(**kw), self.wt, clock=clock or time.time, procs=lambda: list(procs), du=self.du,
+                      free_mb=lambda p: 10 ** 7, git_run=git or FakeGit())
         return g
+
+    def tree(self, name, age_h, size_mb, root=None):
+        """建一棵假 worktree（名稱, 幾小時前動過, 假用量 MB），回 (路徑, 根目錄)。"""
+        root = root or os.path.join(self.tmp, "trees")
+        p = os.path.join(root, name)
+        mk(p, age_h * 3600)
+        self.sizes[os.path.abspath(p)] = size_mb
+        return p, root
+
+    def wt_guard(self, fake=None, procs=(), **kw):
+        root = os.path.join(self.tmp, "trees")
+        kw.setdefault("disk_measure_paths", [root])
+        kw.setdefault("disk_worktree_globs", [os.path.join(root, "wt_*")])
+        return self.guard(procs=procs, git=fake or FakeGit(), **kw)
 
     def test_orphan_wt_removed_but_protected_kept(self):
         a, b, c, d = (os.path.join(self.wt, x) for x in "abcd")
@@ -133,6 +179,152 @@ class T(unittest.TestCase):
         mk(a, 7200)
         g.step([], wait=True)                        # 沒到時間：不跑
         self.assertTrue(os.path.exists(a))
+
+
+    # ---------- 第二階段：整棵刪閒置 worktree ----------
+    def test_worktree_stage2_oldest_first_stops_under_95pct(self):
+        old, root = self.tree("wt_old", 50, 40)
+        mid, _ = self.tree("wt_mid", 40, 40, root)
+        new, _ = self.tree("wt_new", 30, 40, root)
+        g = self.wt_guard()                       # 用量 120 > 額度 100；刪最舊 40 → 80 ≤ 95 就停
+        g.sweep(set())
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(mid))
+        self.assertTrue(os.path.exists(new))
+        self.assertEqual(g.last_worktree_removed, [old])
+        self.assertEqual(g.undeletable_worktrees, [])
+        self.assertLessEqual(g.usage_mb, 95)
+
+    def test_worktree_stage2_not_run_under_quota(self):
+        p, _r = self.tree("wt_a", 50, 80)         # 80 ≤ 100：不超額，第二階段不跑
+        g = self.wt_guard()
+        g.sweep(set())
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(g.undeletable_worktrees, [])
+
+    def _one_blocked_tree(self, *, age_h=50, setup=None, procs=(), prot=(), kw=None):
+        p, _r = self.tree("wt_a", age_h, 150)
+        fake = FakeGit()
+        if setup:
+            setup(fake, p)
+        g = self.wt_guard(fake=fake, procs=procs, **(kw or {}))
+        g.sweep({os.path.realpath(p)} if prot else set())
+        return g, p
+
+    def test_worktree_stage2_keeps_leased_or_queued(self):
+        g, p = self._one_blocked_tree(prot=True)
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(g.undeletable_worktrees[0]["path"], p)
+        self.assertIn("租約或排隊", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_keeps_live_process(self):
+        p, _r = self.tree("wt_a", 50, 150)
+        g = self.wt_guard(procs=[p + "/sub"])         # 活行程 cwd 指到工作樹裡面
+        g.sweep(set())
+        self.assertTrue(os.path.exists(p))
+        self.assertIn("活行程", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_keeps_recently_modified(self):
+        g, p = self._one_blocked_tree(age_h=1)        # 1 小時前才動過，未滿 24 小時
+        self.assertTrue(os.path.exists(p))
+        self.assertIn("沒有檔案改動", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_dirty_git_kept_and_listed(self):
+        g, p = self._one_blocked_tree(setup=lambda f, x: f.dirty.add(x))
+        self.assertTrue(os.path.exists(p))
+        self.assertIn("不乾淨", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_unpushed_kept_and_listed(self):
+        g, p = self._one_blocked_tree(setup=lambda f, x: f.unpushed.__setitem__(x, "2"))
+        self.assertTrue(os.path.exists(p))
+        self.assertIn("未推上遠端", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_no_remote_ref_kept(self):
+        g, p = self._one_blocked_tree(setup=lambda f, x: f.no_remote.add(x))
+        self.assertTrue(os.path.exists(p))
+        self.assertIn("沒有遠端對應", g.undeletable_worktrees[0]["reason"])
+
+    def test_worktree_stage2_real_git_dirty_unpushed_kept_clean_removed(self):
+        if not shutil.which("git"):
+            self.skipTest("沒有 git")
+        trees = os.path.join(self.tmp, "trees")
+        os.makedirs(trees)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+        def git(cwd, *a):
+            subprocess.run(["git"] + list(a), cwd=cwd, check=True, env=env,
+                           capture_output=True, text=True)
+
+        bare = os.path.join(self.tmp, "origin.git")
+        subprocess.run(["git", "init", "--bare", "-q", "-b", "main", bare], check=True, env=env)
+        seed = os.path.join(self.tmp, "seed")
+        git(self.tmp, "clone", "-q", bare, seed)
+        with open(os.path.join(seed, "f"), "w") as fh:
+            fh.write("x\n")
+        git(seed, "add", ".")
+        git(seed, "commit", "-q", "-m", "init")
+        git(seed, "push", "-q", "origin", "main")
+        main = os.path.join(self.tmp, "mainrepo")
+        git(self.tmp, "clone", "-q", bare, main)
+        made = {}
+        for name, br in (("wt_clean", "dev/clean"), ("wt_dirty", "dev/dirty"), ("wt_unp", "dev/unp")):
+            p = os.path.join(trees, name)
+            git(main, "worktree", "add", "-q", "-b", br, p, "main")
+            git(p, "push", "-q", "-u", "origin", br)
+            made[name] = p
+            self.sizes[os.path.abspath(p)] = 80
+        with open(os.path.join(made["wt_dirty"], "f"), "w") as fh:
+            fh.write("dirty\n")                       # 未提交改動
+        with open(os.path.join(made["wt_unp"], "g"), "w") as fh:
+            fh.write("new\n")
+        git(made["wt_unp"], "add", ".")
+        git(made["wt_unp"], "commit", "-q", "-m", "local only")   # 已提交但沒推
+        for p in made.values():                       # 全部老化超過 24 小時
+            t = time.time() - 25 * 3600
+            for r, ds, fs in os.walk(p):
+                for n in ds + fs:
+                    os.utime(os.path.join(r, n), (t, t))
+                os.utime(r, (t, t))
+            os.utime(p, (t, t))
+        g = DiskGuard(cfg(disk_measure_paths=[trees], disk_worktree_globs=[os.path.join(trees, "wt_*")]),
+                      self.wt, procs=lambda: [], du=self.du, free_mb=lambda p: 10 ** 7)   # 真 git
+        g.sweep(set())                                # 假用量 240 > 100；只有 clean 那棵五條件全過
+        self.assertFalse(os.path.exists(made["wt_clean"]))
+        self.assertTrue(os.path.exists(made["wt_dirty"]))
+        self.assertTrue(os.path.exists(made["wt_unp"]))
+        reasons = {os.path.basename(u["path"]): u["reason"] for u in g.undeletable_worktrees}
+        self.assertIn("不乾淨", reasons["wt_dirty"])
+        self.assertIn("未推上遠端", reasons["wt_unp"])
+        listed = subprocess.run(["git", "-C", main, "worktree", "list", "--porcelain"],
+                                capture_output=True, text=True, env=env).stdout
+        self.assertNotIn("wt_clean", listed)          # git 登記也清掉了
+
+    # ---------- blocked: disk ----------
+    def test_blocked_disk_appears_after_10min_and_clears(self):
+        now = [100000.0]
+        g = self.guard(clock=lambda: now[0])
+        g.usage_mb = 150
+        g.undeletable_worktrees = [{"path": "/x/wt_a", "reason": "git status 不乾淨（有未提交改動）"}]
+        self.assertIsNone(g.note_blocked(0))          # 沒有排隊單不叫
+        self.assertIsNone(g.note_blocked(3))          # 剛開始超額又有單：還沒滿 10 分鐘
+        now[0] += 599
+        self.assertIsNone(g.note_blocked(3))
+        now[0] += 1
+        b = g.note_blocked(3)
+        self.assertEqual(b["blocked"], "disk")
+        self.assertEqual((b["usage_mb"], b["quota_mb"], b["waited_min"]), (150, 100, 10))
+        self.assertEqual(b["undeletable"][0]["path"], "/x/wt_a")
+        self.assertEqual(g.info()["blocked"]["blocked"], "disk")
+        now[0] += 120
+        self.assertEqual(g.note_blocked(3)["waited_min"], 12)
+        g.usage_mb = 90                               # 降回額度內：出警自動消失
+        self.assertIsNone(g.note_blocked(3))
+        self.assertIsNone(g.blocked_info)
+        g.usage_mb = 150                              # 再超額、單被派走（pending=0）也清
+        g.note_blocked(3)
+        self.assertIsNone(g.note_blocked(0))
+        self.assertIsNone(g.blocked_info)
 
 
 if __name__ == "__main__":

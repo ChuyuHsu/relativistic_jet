@@ -1090,3 +1090,28 @@ class ShortHashApproval(Base):
         row = {"name": "a", "head_sha": "abcdef0123456789abcdef0123456789abcdef01", "content_id": "x"}
         self.assertEqual(s._judge_approved(row, "abcdef0123"), "yes")
         self.assertEqual(s._judge_approved(row, "abcdef0123456789abcdef0123456789abcdef01"), "yes")
+
+
+class DiskBlocked(Base):
+    def test_disk_step_publishes_blocked_then_clears(self):
+        s = self.mk(disk={"quota_mb": 100, "blocked_after_seconds": 600})
+        now = [1000.0]
+        s.disk.clock = lambda: now[0]
+        s.disk.step = lambda prot: None                       # 這一格只測 _disk_step 的接線，背景清理不跑
+        s.disk.usage_mb = 150
+        s.disk.undeletable_worktrees = [{"path": "/x/wt_a", "reason": "分支 dev/x 有 1 個提交未推上遠端"}]
+        s.con.execute("INSERT INTO runs(kind, layer, commit_sha, status) VALUES('adhoc','selftest','abc','queued')")
+        s._disk_step()
+        self.assertIsNone(json.loads(store.get_meta(s.con, "obs_disk"))["blocked"])   # 剛超額，還沒滿 10 分鐘
+        now[0] += 600
+        s._disk_step()
+        wf = json.loads(s.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        self.assertEqual(wf["blocked"]["blocked"], "disk")
+        self.assertEqual((wf["blocked"]["usage_mb"], wf["blocked"]["quota_mb"], wf["blocked"]["waited_min"]), (150, 100, 10))
+        self.assertEqual(wf["blocked"]["undeletable"][0]["path"], "/x/wt_a")
+        self.assertEqual(json.loads(store.get_meta(s.con, "obs_disk"))["blocked"]["blocked"], "disk")
+        s.disk.usage_mb = 90                                  # 降回額度內（恢復派單）：告警清掉並送出
+        s._disk_step()
+        wf = json.loads(s.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        self.assertIsNone(wf["blocked"])
+        self.assertIsNone(json.loads(store.get_meta(s.con, "obs_disk"))["blocked"])

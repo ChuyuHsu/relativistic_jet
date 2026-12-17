@@ -222,7 +222,7 @@ async function handleInner(req, env, ctx, gated = false) {
     if (loop && loop.state === 'running' && !('previous_result' in loop)) {
       loop = { ...loop, previous_result: loop.last_result ?? null, previous_run_at: loop.last_run_at ?? null, running_sha: loop.main_sha ?? null, last_result: null, last_run_at: null };
     }
-    return json({ mode: wf?.mode ?? null, loop, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
+    return json({ mode: wf?.mode ?? null, loop, blocked: wf?.blocked ?? null, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
   }
   let m;
   if (req.method === 'GET' && path === '/api/cards') {

@@ -14,6 +14,26 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(c.batch_max, 16)
         self.assertTrue(c.require_approval)
 
+    def test_disk_worktree_defaults_and_parse(self):
+        c = config.parse(GOOD)
+        self.assertEqual(c.disk_worktree_globs, [])
+        self.assertEqual(c.disk_worktree_remote, "origin")
+        self.assertEqual(c.disk_worktree_min_age_s, 86400)
+        self.assertEqual(c.disk_worktree_target_ratio, 0.95)
+        self.assertEqual(c.disk_blocked_after_s, 600)
+        d = json.loads(json.dumps(GOOD))
+        d["disk"] = {"quota_mb": 100, "worktree_globs": ["/x/wt_*"], "worktree_exclude": ["/x/keep"],
+                     "worktree_remote": "upstream", "worktree_min_age_seconds": 3600,
+                     "worktree_target_ratio": 0.9, "blocked_after_seconds": 300}
+        c2 = config.parse(d)
+        self.assertEqual(c2.disk_worktree_globs, ["/x/wt_*"])
+        self.assertEqual(c2.disk_worktree_exclude, ["/x/keep"])
+        self.assertEqual(c2.disk_worktree_remote, "upstream")
+        self.assertEqual((c2.disk_worktree_min_age_s, c2.disk_worktree_target_ratio, c2.disk_blocked_after_s), (3600, 0.9, 300))
+        d["disk"]["worktree_target_ratio"] = 1.5
+        with self.assertRaises(config.ConfigError):
+            config.parse(d)
+
     def test_missing_test_cmd(self):
         with self.assertRaises(config.ConfigError):
             config.parse({"git": {"remote": "x"}, "cores": {"pool": "2"}, "commands": {}})

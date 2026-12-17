@@ -8,6 +8,12 @@
   2. disk.idle_globs 符合的目錄（例：別處 worktree 的 game/.godot 匯入快取），閒置超過 idle_age_s 一律清。
   3. 還超過 target（quota 的 target_ratio）就從最舊的閒置目錄開始清，直到降到 target 以下；
      這一步只清閒置超過 min_age_s 的。
+  4. 第二階段：快取清完還是超過 quota，就整棵刪 disk.worktree_globs 裡完全閒置的 worktree
+     （不在租約／排隊工作、沒有活行程指到、超過 worktree_min_age_seconds 沒有檔案改動、
+     git status 乾淨、目前分支沒有未推上遠端的提交），從最舊的刪起，刪到 quota×
+     worktree_target_ratio（預設 95%）就停；刪不掉的（含原因）留在名單上印出來。
+清不下去要叫：超額又有排隊單、等超過 blocked_after_seconds 還不派新單，note_blocked 回
+``blocked: disk``（用量／額度／等了幾分鐘／刪不掉名單），恢復時自動清掉。
 「在用」的判斷（任何一條成立就不動）：
   · 資料庫裡 queued／running 的工作的 workdir，或排隊器記得的執行中工作目錄；
   · extra_protected_paths 快照裡的路徑（主行程算好放進來，例如還不能清的測試單 log）——
@@ -95,6 +101,27 @@ def live_process_paths(proc: str = "/proc") -> List[str]:
     return out
 
 
+def newest_mtime_full(path: str) -> float:
+    """整棵目錄樹最新的修改時間（第二階段判「多久沒檔案改動」用，不走深度上限）。"""
+    best = 0.0
+    for root, dirs, files in os.walk(path):
+        for p in [root] + [os.path.join(root, n) for n in dirs + files]:
+            try:
+                best = max(best, os.lstat(p).st_mtime)
+            except OSError:
+                pass
+    return best
+
+
+def _run_git(argv: List[str]) -> Tuple[int, str]:
+    """跑 git 指令回 (rc, 輸出)；跑不起來回 (-1, "")，不往上丟。"""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        return r.returncode, (r.stdout or "") + ("" if r.returncode == 0 else (r.stderr or ""))
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+
+
 def _mentions(s: str, p: str) -> bool:
     """s（cwd 或指令列）是不是指到 p 或 p 底下。"""
     i = s.find(p)
@@ -114,7 +141,8 @@ def _in_use_by_procs(path: str, procs: Iterable[str]) -> bool:
 class DiskGuard:
     def __init__(self, cfg, wt_root: str, clock: Callable[[], float] = time.time,
                  procs: Callable[[], List[str]] = live_process_paths, du: Callable[[str], int] = du_mb,
-                 free_mb: Optional[Callable[[str], Optional[int]]] = None):
+                 free_mb: Optional[Callable[[str], Optional[int]]] = None,
+                 git_run: Optional[Callable[[List[str]], Tuple[int, str]]] = None):
         self.cfg = cfg
         self.wt_root = os.path.abspath(wt_root)
         self.clock = clock
@@ -128,6 +156,12 @@ class DiskGuard:
         self.last_removed: List[str] = []
         self.total_removed = 0
         self.last_error = ""
+        self._git_run = git_run or _run_git
+        self.undeletable_worktrees: List[Dict] = []  # 第二階段刪不掉的 worktree（path＋原因），每輪 sweep 重算
+        self.last_worktree_removed: List[str] = []   # 上一輪第二階段整棵刪掉的 worktree
+        self.over_quota_since: Optional[float] = None   # 量到的用量第一次超過額度的時間（blocked 計時用）
+        self.blocked_info: Optional[Dict] = None     # 目前 blocked: disk 資訊（沒有就 None）
+        self._pending_since: Optional[float] = None  # 超額期間第一次看到有排隊單的時間
         self.extra_protected_paths: List[str] = []   # 主行程每輪更新的保護快照（路徑清單）；背景清理只讀不算
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -168,6 +202,9 @@ class DiskGuard:
         return {"enabled": self.enabled, "quota_mb": self.quota_mb, "usage_mb": self.usage_mb, "free_mb": self.free_mb,
                 "last_sweep": self.last_sweep, "last_freed_mb": self.last_freed_mb,
                 "last_removed": self.last_removed[-20:], "total_removed": self.total_removed, "error": self.last_error,
+                "blocked": self.blocked_info,
+                "undeletable_worktrees": self.undeletable_worktrees[-50:],
+                "last_worktree_removed": self.last_worktree_removed[-20:],
                 "running": bool(self._thread and self._thread.is_alive())}
 
     # ---------- 主迴圈呼叫 ----------
@@ -222,9 +259,9 @@ class DiskGuard:
             p = os.path.dirname(p)
         return p
 
-    def _excluded(self, p: str) -> bool:
+    def _excluded(self, p: str, attr: str = "disk_idle_exclude") -> bool:
         rp = os.path.realpath(p)
-        for e in getattr(self.cfg, "disk_idle_exclude", None) or []:
+        for e in getattr(self.cfg, attr, None) or []:
             e = os.path.realpath(os.path.expanduser(e))
             if rp == e or rp.startswith(e + os.sep):
                 return True
@@ -246,6 +283,156 @@ class DiskGuard:
                 return True
             rp = os.path.dirname(rp)
         return False
+
+    # ---------- 第二階段：整棵刪閒置 worktree（快取清完還超額才跑）----------
+    def _git(self, path: str, *args: str) -> Tuple[int, str]:
+        return self._git_run(["git", "-C", path] + list(args))
+
+    def _worktree_candidates(self) -> List[str]:
+        """worktree_globs 符合的目錄：在 measure_paths 底下（刪了才降得到用量）、不在 self.wt_root（那是第一階段的地盤）、不在排除清單。"""
+        measured = self.measure_paths()
+        out: List[str] = []
+        seen: Set[str] = set()
+        for g in getattr(self.cfg, "disk_worktree_globs", None) or []:
+            for p in sorted(glob.glob(os.path.expanduser(str(g)))):
+                p = os.path.abspath(p)
+                if p in seen or not os.path.isdir(p) or os.path.islink(p):
+                    continue
+                if p == self.wt_root or p.startswith(self.wt_root + os.sep):
+                    continue
+                if measured and not any(p == m or p.startswith(m + os.sep) for m in measured):
+                    continue
+                if self._excluded(p) or self._excluded(p, "disk_worktree_exclude"):
+                    continue
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _git_reason(self, p: str) -> Optional[str]:
+        """git 兩關：status 乾淨、目前分支（或 HEAD）已推上遠端。過回 None，沒過回原因（查不到一律當沒過）。"""
+        rc, out = self._git(p, "rev-parse", "--is-inside-work-tree")
+        if rc != 0 or out.strip() != "true":
+            return "不是 git 工作樹，無法確認狀態乾淨"
+        rc, out = self._git(p, "status", "--porcelain")
+        if rc != 0:
+            return "git status 查不到，無法確認乾淨"
+        if out.strip():
+            return "git status 不乾淨（有未提交改動）"
+        remote = str(getattr(self.cfg, "disk_worktree_remote", "origin") or "origin")
+        rc, branch = self._git(p, "symbolic-ref", "--short", "-q", "HEAD")
+        branch = branch.strip()
+        if branch:
+            ref = ""
+            rc1, up = self._git(p, "rev-parse", "--abbrev-ref", "@{upstream}")
+            if rc1 == 0 and up.strip():
+                ref = up.strip()
+            else:
+                cand = f"{remote}/{branch}"
+                rc2, _x = self._git(p, "show-ref", "--verify", "-q", f"refs/remotes/{cand}")
+                if rc2 == 0:
+                    ref = cand
+            if not ref:
+                return f"分支 {branch} 沒有遠端對應，無法確認已推上遠端"
+            rc3, cnt = self._git(p, "rev-list", "--count", f"{ref}..HEAD")
+            if rc3 != 0:
+                return "查不到未推提交數，無法確認已推上遠端"
+            if cnt.strip() not in ("", "0"):
+                return f"分支 {branch} 有 {cnt.strip()} 個提交未推上遠端"
+            return None
+        rc, out = self._git(p, "branch", "-r", "--contains", "HEAD")
+        if rc != 0 or not out.strip():
+            return "目前 HEAD 不在任何遠端分支上（未推上遠端）"
+        return None
+
+    def _worktree_reason(self, p: str, prot: Set[str], procs: List[str], now: float) -> Tuple[Optional[str], float]:
+        """五個條件全過才回 (None, 最新修改時間)；沒過回 (原因, 最新修改時間)。"""
+        mt = newest_mtime_full(p)
+        rp = os.path.realpath(p)
+        for q in prot:
+            if q == rp or q.startswith(rp + os.sep) or rp.startswith(q + os.sep):
+                return "租約或排隊工作仍在用", mt
+        if _in_use_by_procs(p, procs):
+            return "有活行程的 cwd 或指令列指到它", mt
+        v = getattr(self.cfg, "disk_worktree_min_age_s", 86400)
+        min_age = 86400 if v is None else int(v)
+        if now - mt < min_age:
+            return f"未超過 {min_age} 秒沒有檔案改動（最近改動約 {max(0, int(now - mt))} 秒前）", mt
+        return self._git_reason(p), mt
+
+    def _remove_worktree(self, path: str) -> int:
+        sz = self._du(path)
+        try:
+            self._git(path, "worktree", "remove", "--force", path)
+        except Exception:
+            log.exception("git worktree remove 失敗：%s", path)
+        if os.path.exists(path):
+            shutil.rmtree(path, ignore_errors=True)
+        log.info("磁碟清理第二階段：清掉工作樹 %s（約 %d MB）", path, sz)
+        return sz
+
+    def _sweep_worktrees(self, prot: Set[str], procs: List[str], usage: int, now: float,
+                           cands: List[str]) -> Tuple[int, int, List[str]]:
+        """從最舊的刪起，刪到 quota×worktree_target_ratio 以下就停。回 (freed, 新用量, 刪掉的路徑)。"""
+        ratio_v = getattr(self.cfg, "disk_worktree_target_ratio", 0.95)
+        ratio = 0.95 if ratio_v is None else float(ratio_v)
+        target = int(self.quota_mb * ratio)
+        und: List[Dict] = []
+        elig: List[Tuple[float, str]] = []
+        for p in cands:
+            if not os.path.isdir(p):
+                continue
+            reason, mt = self._worktree_reason(p, prot, procs, now)
+            if reason:
+                und.append({"path": p, "reason": reason})
+            else:
+                elig.append((mt, p))
+        removed: List[str] = []
+        freed = 0
+        for _mt, p in sorted(elig):            # 最舊的（最新改動最久以前）先刪
+            if usage <= target:
+                break
+            if self._protected(p, prot, self._procs()):   # 分類到刪之間花了時間，刪之前再確認一次
+                und.append({"path": p, "reason": "租約或排隊工作仍在用"})
+                continue
+            sz = self._remove_worktree(p)
+            freed += sz
+            usage = max(0, usage - sz)
+            removed.append(p)
+        self.undeletable_worktrees = und
+        self.last_worktree_removed = removed
+        if und:
+            log.warning("磁碟清理第二階段：刪不掉的工作樹 %d 棵：%s", len(und),
+                        "；".join(f"{u['path']}（{u['reason']}）" for u in und)[:4000])
+        return freed, usage, removed
+
+    # ---------- blocked: disk（清不下去要叫）----------
+    def note_blocked(self, pending: int) -> Optional[Dict]:
+        """排隊器主行程每輪餵「還排著幾單」。超額＋有排隊單＋等超過 disk_blocked_after_s → 回 blocked 資訊；
+        用量降回額度內、或沒有排隊單（恢復派單）就清掉回 None。"""
+        now = self.clock()
+        u = self.usage_mb
+        over = bool(self.enabled and u is not None and u > self.quota_mb)
+        if over and self.over_quota_since is None:
+            self.over_quota_since = now
+        if not over:
+            self.over_quota_since = None
+        if not over or pending <= 0:
+            self._pending_since = None
+            self.blocked_info = None
+            return None
+        if self._pending_since is None:
+            self._pending_since = now
+        start = max(self._pending_since, self.over_quota_since or self._pending_since)
+        waited = now - start
+        v = getattr(self.cfg, "disk_blocked_after_s", 600)
+        after = 600 if v is None else int(v)
+        if waited < after:
+            self.blocked_info = None
+            return None
+        self.blocked_info = {"blocked": "disk", "usage_mb": int(u), "quota_mb": int(self.quota_mb),
+                             "waited_min": int(waited // 60), "since": float(start),
+                             "undeletable": list(self.undeletable_worktrees)}
+        return self.blocked_info
 
     def sweep(self, prot: Set[str]) -> List[str]:
         now = self.clock()
@@ -278,6 +465,19 @@ class DiskGuard:
             freed += sz
             usage = max(0, usage - sz)
             removed.append(p)
+        self.undeletable_worktrees = []
+        self.last_worktree_removed = []
+        wt_cands = self._worktree_candidates()
+        if usage > self.quota_mb and wt_cands:      # 第二階段：快取清完還是超額才整棵刪工作樹
+            f2, usage, removed2 = self._sweep_worktrees(prot, procs, usage, now, wt_cands)
+            freed += f2
+            removed += removed2
+        if usage > self.quota_mb:
+            if self.over_quota_since is None:
+                self.over_quota_since = now
+        else:
+            self.over_quota_since = None
+            self.blocked_info = None
         with self._lock:
             self.usage_mb = usage
             self.free_mb = self._free(self.wt_root)
