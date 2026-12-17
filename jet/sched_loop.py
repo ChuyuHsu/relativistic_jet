@@ -270,6 +270,36 @@ class LoopMixin:
                 store.set_meta(self.con, "loop_bisect", "")
                 store.set_meta(self.con, "loop_tested", "")
                 store.add_info_event(self.con, "loop_regate", None, "嫌疑已回報、main 已前進：停止二分，改對最新 main 跑一次閘門確認")
+        raw1 = store.get_meta(self.con, "loop_bisect")
+        if raw1:
+            try:
+                st_b = json.loads(raw1)
+            except ValueError:
+                st_b = None
+            if st_b and not st_b.get("docs_filtered") and hasattr(self.repo, "commit_files"):
+                # 二分進行中：只動文件的提交不可能讓測試變紅，把它們從候選名單去掉（每個狀態只做一次，之後記 docs_filtered 不再逐 tick 讀 git）
+                filtered, dropped = self._drop_docs_from_bisect(st_b)
+                if filtered is None:
+                    store.set_meta(self.con, "loop_bisect", "")
+                    store.set_meta(self.con, "loop_tested", "")
+                    for rid, j in list(self.jobs.items()):
+                        if j.kind == "loopprobe":
+                            try:
+                                self.executor.cancel(j.handle)
+                            except Exception:
+                                pass
+                            finally:
+                                self._release_job(rid, "cancelled")
+                    msg = f"二分候選 {dropped} 個全是只改文件的提交，跳過二分、不開探測"
+                    log.info(msg)
+                    store.add_info_event(self.con, "loop_bisect_docs_dropped", None, msg)
+                else:
+                    filtered["docs_filtered"] = True
+                    store.set_meta(self.con, "loop_bisect", json.dumps(filtered))
+                    if dropped:
+                        msg = f"二分候選去掉 {dropped} 個只改文件的提交（剩 {len(filtered['cands'])} 個）"
+                        log.info(msg)
+                        store.add_info_event(self.con, "loop_bisect_docs_dropped", None, msg)
         probes = [j for j in self.jobs.values() if j.kind == "loopprobe"]
         base_running = any(j.kind == "baseline" for j in self.jobs.values())
         par = max(1, self.cfg.loop_probe_parallel)
@@ -359,6 +389,45 @@ class LoopMixin:
         except ValueError:
             return 0
 
+    def _drop_docs_from_bisect(self, st):
+        """已存的二分狀態再過濾一次只動文件的候選（舊版排的、或狀態存進來時還沒過濾到）。
+
+        回 (新狀態或 None, 去掉幾個)。None＝候選全是文件提交（或區間裡只剩文件提交），
+        呼叫端清掉二分狀態、不開探測。lo／hi 照「culprit 在 (lo, hi]」的語意對映到新名單：
+        hi 本身是文件提交時，紅只能是 hi 之前某個非文件提交造成的，hi 收斂到它之前最後一個候選。
+        """
+        cands = list(st.get("cands") or [])
+        if not cands or not hasattr(self.repo, "commit_files"):
+            return st, 0
+        from .sched_common import docs_only_files
+        keep = []
+        for i, c in enumerate(cands):
+            try:
+                files = self.repo.commit_files(c)
+            except Exception:
+                files = []
+            if not docs_only_files(files):
+                keep.append(i)
+        dropped = len(cands) - len(keep)
+        if not dropped:
+            return st, 0
+        if not keep:
+            return None, dropped
+        pos = {old: new for new, old in enumerate(keep)}
+        lo_old = st.get("lo", -1)
+        lo = max([pos[i] for i in keep if i <= lo_old], default=-1)
+        hi_old = st.get("hi", len(cands) - 1)
+        if hi_old in pos:
+            hi = pos[hi_old]
+        else:
+            before = [pos[i] for i in keep if i < hi_old]
+            hi = max(before) if before else -1
+        if hi <= lo:
+            return None, dropped
+        out = dict(st, cands=[cands[i] for i in keep], lo=lo, hi=hi,
+                   queue=[q for q in (st.get("queue") or []) if q in {cands[i] for i in keep}])
+        return out, dropped
+
     def _loop_result(self, sha, res, summ=None):
         """對最新 main 的一次 gate 結果：沒有新紅就記為綠；有新紅就從上次綠的 main 到這個 sha 二分找兇手。"""
         c = self.con
@@ -375,8 +444,15 @@ class LoopMixin:
         store.set_meta(c, "loop_streak", "0")
         green = store.get_meta(c, "loop_green")
         cands = self.repo.commits_between(green, sha) if green and hasattr(self.repo, "commits_between") else []
+        n_cands_raw = len(cands)
         cands = self._drop_docs_commits(cands)
-        store.emit(c, "loop_red", None, {"main_sha": sha, "failed_items": sorted(new_red), "detail": f"{len(cands)} 個提交待二分"}, force=True)
+        if n_cands_raw and not cands:
+            # 候選全是只動文件的提交：不可能讓測試變紅，不排二分（狀態清掉避免舊二分殘留），下一輪對最新 main 重跑確認
+            detail = f"候選 {n_cands_raw} 個提交全是只動文件的，跳過二分"
+            store.set_meta(c, "loop_bisect", "")
+        else:
+            detail = f"{len(cands)} 個提交待二分"
+        store.emit(c, "loop_red", None, {"main_sha": sha, "failed_items": sorted(new_red), "detail": detail}, force=True)
         self._wf_status("bisecting" if len(cands) > 1 else "red", main_sha=sha, last_run_at=self.clock(),
                         last_result="red", failed_items=sorted(new_red))
         if len(cands) > 1:
@@ -505,11 +581,79 @@ class LoopMixin:
             return None
         return d if d.get("main") == self.main and not d.get("acked") else None
 
+    MAINRED_CLEAR_PASSES = 2       # 同一項在現 main 頭連續重跑幾次全過，就清掉該項的 main 紅標記
+
+    def _mainred_pass_state(self):
+        try:
+            d = json.loads(store.get_meta(self.con, "mainred_pass") or "{}")
+        except ValueError:
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    def _reset_mainred_pass(self, items):
+        """宣告（或再次宣告）紅項時，把這些項的「連續過」計數歸零：它們剛在 main 上紅過，不能拿更早的過次數湊兩遍。"""
+        st = self._mainred_pass_state()
+        if st.get("main") == self.main and st.get("items"):
+            kept = {k: v for k, v in st["items"].items() if k not in set(items)}
+            store.set_meta(self.con, "mainred_pass", json.dumps({"main": self.main, "items": kept}, ensure_ascii=False) if kept else "")
+
+    def _note_main_pass(self, sha, tested, failed, ref):
+        """記一次「在現 main 頭上跑完」的結果，湊滿兩遍就清掉該項紅標記。
+
+        tested＝這次真有測的項目（None＝整輪全測）；failed＝這次紅的項目。
+        計數只認現 main 頭（sha 要等於現在的 main）：別的提交上過、或 main 已經前進，都不算。
+        中途該項再紅就歸零，要重新連續兩遍。清掉時記一行 log（哪項、在哪兩張單過的）加一筆 main_red_cleared 事件。
+        """
+        if not sha or sha != getattr(self, "main", None):
+            return
+        raw = store.get_meta(self.con, "main_red")
+        if not raw:
+            return
+        try:
+            mr = json.loads(raw)
+        except ValueError:
+            return
+        if not mr or mr.get("main") != sha or mr.get("acked") or not mr.get("items"):
+            return
+        failed = set(failed or ())
+        st = self._mainred_pass_state()
+        if st.get("main") != sha:
+            st = {"main": sha, "items": {}}
+        counts = st.get("items") or {}
+        cleared = []
+        for item in list(mr["items"]):
+            if tested is not None and item not in tested:
+                continue                                    # 這次沒測到這一項，不算過也不歸零
+            ent = counts.get(item)
+            if item in failed:
+                if ent:
+                    counts.pop(item, None)
+                continue
+            ent = {"n": (ent or {}).get("n", 0) + 1, "runs": list((ent or {}).get("runs") or []) + [ref]}
+            counts[item] = ent
+            if ent["n"] >= self.MAINRED_CLEAR_PASSES:
+                cleared.append(item)
+        if cleared:
+            for item in cleared:
+                ent = counts.pop(item, {})
+                runs = ent.get("runs") or []
+                mr["items"] = [i for i in mr["items"] if i != item]
+                for layer in ("gate", "selftest"):          # 基準裡當初跟著寫進去的這項也拿掉，免得下次自測把它當已知紅放過
+                    b = store.get_baseline(self.con, sha, layer)
+                    if b and item in b:
+                        store.set_baseline(self.con, sha, layer, b - {item}, copied=True)
+                msg = f"main 紅項 {item} 在現 main {sha[:9]} 連續重跑全過（單號 {','.join(runs)}），清掉紅標記"
+                log.info(msg)
+                store.add_info_event(self.con, "main_red_cleared", None, msg)
+            store.set_meta(self.con, "main_red", json.dumps(mr, ensure_ascii=False) if mr["items"] else "")
+        store.set_meta(self.con, "mainred_pass", json.dumps({"main": sha, "items": counts}, ensure_ascii=False) if counts else "")
+
     def _declare_main_red(self, items: Set[str], trigger: str):
         mr = self._main_red() or {"main": self.main, "items": [], "fixers": {}, "at": self.clock()}
         new = sorted(set(items) - set(mr["items"]))
         mr["items"] = sorted(set(mr["items"]) | set(items))
         store.set_meta(self.con, "main_red", json.dumps(mr, ensure_ascii=False))
+        self._reset_mainred_pass(set(items))
         for layer in ("gate", "selftest"):                    # 寫進這個 main 的基準（不算進歷史；main 一動就失效）
             b = store.get_baseline(self.con, self.main, layer) or set()
             store.set_baseline(self.con, self.main, layer, b | set(items), copied=True)

@@ -58,6 +58,16 @@ class FakeRepo:
         n, b = self._by_sha(sha)
         return f"{n}:{sorted(b['reds'])}:{sorted(b['gate_reds'])}:{b['files']}"
 
+    def commit_files(self, sha):
+        """這個提交改了哪些檔：main 推進時的 main_files、分支／已合入分支的 files；認不得的回空（呼叫端當「不知道」）。"""
+        if sha in self.main_files:
+            return list(self.main_files[sha])
+        for pool in (self.branches, self.merged):
+            for b in pool.values():
+                if b["sha"] == sha:
+                    return list(b["files"])
+        return []
+
     def changed_files(self, sha, base):
         if sha in self.main_files or sha == self.main:
             return list(self.main_files.get(sha, []))

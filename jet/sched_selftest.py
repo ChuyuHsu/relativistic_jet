@@ -287,6 +287,11 @@ class SelftestMixin:
                         store.add_event(c, "rejected", j.branch, why)
                 return
             main_red = (set(res.failed_items) & rec["new_red"]) if res.status in ("fail", "pass") else set()
+            if rec.get("mode") != "retry" and res.status in ("pass", "fail"):
+                # 在乾淨 main 上單獨重跑這些紅項：過了記一遍（湊滿兩遍清 main 紅標記），還紅歸零（下面 _declare 也會歸零）
+                self._note_main_pass(getattr(j, "base_sha", None) or self.main, set(rec.get("new_red") or ()),
+                                     set(res.failed_items or ()),
+                                     f"recheck#{j.run_id}" if getattr(j, "run_id", None) else "recheck")
             import re
             pats = list(self.cfg.main_red_ignore)
             if self.cfg.gate_registry_dir:         # 登記檔標 gate:false 的店（施工中、每晚才跑）：項目名含店 id 的不擋
