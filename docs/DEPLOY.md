@@ -46,6 +46,30 @@ python3 -m jet supervise --root $JET_HOME --config $JET_HOME/jet.json   # 長駐
 
 只想前景跑（除錯）：`python3 -m jet serve --config $JET_HOME/jet.json`。
 
+### 設定檔分成兩份：底＋覆寫（選配，不用就照舊一份）
+
+專案庫裡那份完整設定當**底**，部署機本機只放一份**覆寫檔**（只寫跟底不同的鍵），合併後就是實際生效的設定。
+底不用整份複製到部署機，底檔改了（例如多了新段）本機也不會漏掉——覆寫沒寫的段與鍵全用底的，深層合併：
+同段只改一個鍵時，該段其他鍵還是底的值；陣列類的值整份覆蓋。
+
+底路徑三種給法（擇一即可）：覆寫檔裡的欄位、環境變數、啟動旗標（旗標在有子行程的 `serve`／`supervise` 也會帶下去）：
+
+```json
+{ "base_config": "/path/to/project/jet.json",
+  "cores": { "pool": "4-47" } }
+```
+
+```sh
+JET_BASE_CONFIG=/path/to/project/jet.json python3 -m jet supervise --root $JET_HOME --config $JET_HOME/jet.json
+# 或
+python3 -m jet supervise --root $JET_HOME --config $JET_HOME/jet.json --base-config /path/to/project/jet.json
+```
+
+- 欄位與環境變數的**相對路徑**以覆寫檔所在目錄為準；旗標的相對路徑以執行當下工作目錄為準（旗標會先轉成絕對路徑）。
+- 兩份都在時，載入會在 log 印一行 `config_diff keys=...`，列出覆寫跟底實際不同的**鍵名**（值相同或覆寫沒寫的不列；只印鍵名、不印值），沒不同就印 `keys=`。
+- 熱重載同時監看兩份：底改了、就算覆寫檔沒動，也會重新合併載入（要重啟才能改的欄位照舊拒絕整份）。
+- 底檔讀不到或格式壞就沿用舊設定（熱重載時）／直接報錯（開機時），不會默默只用覆寫檔那份殘缺設定。
+
 ## 4. 保活
 
 守護本身要有人拉起來。crontab（`supervise` 同一時間只該有一份，建議用 `flock`）：

@@ -7,6 +7,8 @@
 
 連線資訊從設定檔來（--config，或環境變數 JET_CONFIG，預設 ./jet.json）：位址用 api.listen，
 鑰匙用 api.read_key_file／write_key_file。也可以用 --url 與 --read-key-file／--write-key-file 蓋過。
+設定可分兩份：--base-config（或環境變數 JET_BASE_CONFIG，或覆寫檔的 base_config 欄位）指底設定檔，
+覆寫檔只寫跟底不同的鍵，載入時深層合併並在 log 印 config_diff 差異鍵名。
 加 --json 輸出原始 JSON。
 """
 import argparse
@@ -151,6 +153,7 @@ def _verbose_lines(sc: dict, now: float) -> List[str]:
 
 def cmd_doctor(args):
     from . import doctor
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")   # 開機載入的 config_diff 差異行要看得到（stderr）
     try:
         cfg = config.load(_cfg_path(args))
     except (config.ConfigError, OSError) as e:
@@ -336,6 +339,7 @@ def cmd_start(args):
 
 
 def cmd_check_config(args):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")   # config_diff 差異行開機要看得到（stderr）
     try:
         cfg = config.load(args.path)
     except (config.ConfigError, OSError) as e:
@@ -682,6 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="jet", description="合併佇列加測試調度器")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", help="設定檔（預設環境變數 JET_CONFIG 或 ./jet.json）")
+    common.add_argument("--base-config", help="底設定檔路徑（完整的那份；預設用覆寫檔的 base_config 欄位或環境變數 JET_BASE_CONFIG）")
     common.add_argument("--url", help="排隊器網址（預設用設定檔的 api.listen）")
     common.add_argument("--read-key-file")
     common.add_argument("--write-key-file")
@@ -731,8 +736,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--onto", required=True); sp.add_argument("--branch", required=True)
     sp.add_argument("--merge-base"); sp.add_argument("--work-dir", help="主行程的 work_dir（預設設定檔的 paths.work_dir）")
     add("serve", cmd_serve, "啟動排隊器主行程")
-    sp = sub.add_parser("cores", help="印出設定檔裡的核池（pool／background／main／forbidden）"); sp.add_argument("path"); sp.set_defaults(fn=cmd_cores)
-    sp = sub.add_parser("check-config", help="檢查設定檔格式"); sp.add_argument("path"); sp.set_defaults(fn=cmd_check_config)
+    sp = sub.add_parser("cores", help="印出設定檔裡的核池（pool／background／main／forbidden）"); sp.add_argument("path")
+    sp.add_argument("--base-config", help="底設定檔路徑（完整的那份；預設用覆寫檔的 base_config 欄位或環境變數 JET_BASE_CONFIG）"); sp.set_defaults(fn=cmd_cores)
+    sp = sub.add_parser("check-config", help="檢查設定檔格式"); sp.add_argument("path")
+    sp.add_argument("--base-config", help="底設定檔路徑（完整的那份；預設用覆寫檔的 base_config 欄位或環境變數 JET_BASE_CONFIG）"); sp.set_defaults(fn=cmd_check_config)
     sp = add("init-keys", cmd_init_keys, "產生讀、寫鑰匙檔"); sp.add_argument("--force", action="store_true")
     add("backup", cmd_backup, "立刻做一份備份（唯讀快照）")
     add("list-backups", cmd_list_backups, "列出備份")
@@ -756,6 +763,8 @@ def main(argv=None) -> int:
         argv, tail = argv[:i], argv[i + 1:]
     args = build_parser().parse_args(argv)
     args.command = tail
+    if getattr(args, "base_config", None):   # 旗標轉環境變數：serve／supervise 帶的子行程與熱重載都吃得到同一條底路徑
+        os.environ[config.BASE_ENV] = os.path.abspath(os.path.expanduser(str(args.base_config)))
     try:
         return int(args.fn(args) or 0)
     except ClientError as e:

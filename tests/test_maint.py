@@ -200,6 +200,28 @@ class ConfigWatcherTest(unittest.TestCase):
         self.assertIs(cfg, self.cfg)
         self.assertIn("listen", err or "")
 
+    def test_base_file_change_reloads_even_if_override_unchanged(self):
+        # 底＋覆寫兩份：覆寫檔沒動、底檔改了 batch_max，熱重載也要跟著換（合併後的設定指紋一起監看）
+        base_p = os.path.join(self.d, "base.json")
+        over_p = os.path.join(self.d, "over.json")
+        base = {"git": {"remote": "x"}, "cores": {"pool": "2-9"},
+                "limits": {"batch_max": 16}, "commands": {"test": ["t"]}}
+        with open(base_p, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        with open(over_p, "w", encoding="utf-8") as f:
+            json.dump({"base_config": "base.json", "cores": {"pool": "4-7"}}, f)
+        cfg = config.load(over_p)
+        w = maintenance.ConfigWatcher(over_p, cfg)
+        self.assertEqual(w.poll(), (cfg, None))                     # 沒變：不重載
+        base["limits"]["batch_max"] = 8
+        with open(base_p, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        new, err = w.poll()                                         # 只動底檔也要觸發
+        self.assertIsNone(err)
+        self.assertIsNot(new, cfg)
+        self.assertEqual(new.batch_max, 8)                          # 新值來自底
+        self.assertEqual(new.pool, [4, 5, 6, 7])                    # 覆寫的 pool 還在
+
 
 class GuardTest(unittest.TestCase):
     def setUp(self):
