@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from jet.gitops import GitError, GitRepo, StaleBranch, MainMoved
@@ -395,6 +396,86 @@ class Writes(Base):
         with self.repo.worktree(top):
             pass
         self.assertEqual(sh(self.dev, "ls-remote", self.remote), before)
+
+
+class PushRetryTest(Base):
+    """推 main 失敗的退避重試：初次失敗後最多重試 4 次（間隔 2、4、8、16 秒）；
+    遠端 main 沒動才重試，已經動了就立即 MainMoved、不重試。"""
+
+    def _top(self):
+        s = self.make("f", {"b.txt": "retry\n"})
+        m = self.repo.main_sha()
+        top = self.repo.stack(m, [("f", s)]).prefixes[0]
+        return top, m
+
+    def _flaky_push(self, fails, on_fail=None):
+        """假遠端：前 fails 次推 main 都回 fatal 失敗（不真的推），之後照常推。
+        on_fail 在每次假失敗當下執行（模擬失敗期間遠端被別人推動）。"""
+        orig = self.repo._git
+        state = {"pushes": 0}
+
+        def wrapped(*args, **kw):
+            if args[:1] == ("push",) and \
+                    any(str(a).endswith(f"refs/heads/{self.repo.main}") for a in args):
+                state["pushes"] += 1
+                if state["pushes"] <= fails:
+                    if on_fail is not None:
+                        on_fail()
+                    return subprocess.CompletedProcess(list(args), 1, "", "fatal: fake remote error\n")
+            return orig(*args, **kw)
+
+        self.repo._git = wrapped
+        return state
+
+    def _advance_remote_main(self):
+        sh(self.dev, "checkout", "-q", self.repo.main)
+        self.write("c.txt", "moved while pushing\n")
+        self.commit("別人先推了")
+        sh(self.dev, "push", "-q", "origin", self.repo.main)
+        return sh(self.dev, "rev-parse", "HEAD")
+
+    def test_default_sleep_is_time_sleep(self):
+        self.assertIs(self.repo.push_retry_sleep, time.sleep)
+
+    def test_push_fails_twice_then_succeeds(self):
+        top, _m = self._top()
+        state = self._flaky_push(2)
+        delays = []
+        self.repo.push_retry_sleep = delays.append
+        self.repo.fast_forward_main(top, _m)
+        self.assertEqual(state["pushes"], 3)          # 初次失敗＋重試，前兩次失敗、第三次成功
+        self.assertEqual(delays, [2, 4])
+        self.assertEqual(sh(self.dev, "ls-remote", self.remote, "refs/heads/main").split()[0], top)
+
+    def test_push_fails_all_retries_then_errors(self):
+        top, m = self._top()
+        state = self._flaky_push(99)
+        delays = []
+        self.repo.push_retry_sleep = delays.append
+        with self.assertRaises(GitError) as cm:
+            self.repo.fast_forward_main(top, m)
+        self.assertNotIsInstance(cm.exception, MainMoved)
+        self.assertIn("推 main 失敗", str(cm.exception))
+        self.assertEqual(state["pushes"], 5)          # 初次＋重試 4 次，四次重試都失敗才報錯
+        self.assertEqual(delays, [2, 4, 8, 16])
+        self.assertEqual(sh(self.dev, "ls-remote", self.remote, "refs/heads/main").split()[0], m)
+
+    def test_main_moved_after_push_failure_no_retry(self):
+        top, m = self._top()
+        moves = []
+
+        def move_once():
+            if not moves:
+                moves.append(self._advance_remote_main())
+
+        state = self._flaky_push(99, on_fail=move_once)
+        delays = []
+        self.repo.push_retry_sleep = delays.append
+        with self.assertRaises(MainMoved):
+            self.repo.fast_forward_main(top, m)
+        self.assertEqual(state["pushes"], 1)          # 遠端已動：立即 MainMoved，零重試
+        self.assertEqual(delays, [])
+        self.assertEqual(moves[0], sh(self.dev, "ls-remote", self.remote, "refs/heads/main").split()[0])
 
 
 if __name__ == "__main__":

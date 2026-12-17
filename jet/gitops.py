@@ -13,9 +13,10 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field
-from typing import ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Callable, ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 MIN_GIT = (2, 38)
 EMPTY_ID = "empty"  # 沒有任何改動的分支的內容指紋
@@ -80,7 +81,8 @@ class Repo(Protocol):
     def worktree(self, sha: str) -> ContextManager[str]:
         """在 work_dir 檢出 sha 的唯讀副本，離開時清掉。"""
     def fast_forward_main(self, sha: str, expect_main: str) -> None:
-        """推 main：遠端 main 必須仍是 expect_main，否則丟 MainMoved。絕不 force。"""
+        """推 main：遠端 main 必須仍是 expect_main，否則丟 MainMoved。絕不 force。
+        推失敗而遠端 main 沒動時退避重試（見 GitRepo.PUSH_RETRY_DELAYS_S）；遠端已動不重試。"""
     def is_ancestor(self, a: str, b: str) -> bool:
         """a 是不是 b 的祖先（含相同）。復原時用來看批測的終點有沒有已經進了 main。"""
     def delete_branch(self, name: str, expect_sha: str) -> None:
@@ -102,11 +104,15 @@ class _Worktree:
 
 
 class GitRepo:
+    PUSH_RETRY_DELAYS_S = (2, 4, 8, 16)   # 推 main 失敗後退避重試的間隔秒數：初次失敗後最多重試 4 次
+
     def __init__(self, remote: str, work_dir: str, main: str = "main",
                  branch_patterns: Sequence[str] = ("*",), timeout_s: float = 900,
-                 fetch_timeout_s: float = 3600):
+                 fetch_timeout_s: float = 3600,
+                 push_retry_sleep: Optional[Callable[[float], None]] = None):
         self.timeout_s = timeout_s
         self.fetch_timeout_s = fetch_timeout_s
+        self.push_retry_sleep: Callable[[float], None] = push_retry_sleep or time.sleep
         self.remote = remote
         self.main = main
         self.patterns = list(branch_patterns) or ["*"]
@@ -131,6 +137,7 @@ class GitRepo:
         """借用一個現成的 bare 鏡像（乾跑用）：不改它的 remote 設定、不 fetch；worktree 開在 wt_root（不在主行程的 wt 底下，
         主行程清 worktree 時不會動到）。只會往鏡像加物件（壓合／重產提交），不寫任何 ref。"""
         self = cls.__new__(cls)
+        self.push_retry_sleep: Callable[[float], None] = time.sleep
         self.timeout_s, self.fetch_timeout_s = timeout_s, timeout_s
         self.remote, self.main, self.patterns = "", "main", ["*"]
         self.mirror = os.path.abspath(mirror)
@@ -726,6 +733,11 @@ class GitRepo:
                 return sha
         return None
 
+    def _wait_push_retry(self, seconds: float) -> None:
+        """推 main 重試前的等待；正式環境是 time.sleep，測試可注入假函式不用真等。"""
+        fn = getattr(self, "push_retry_sleep", None) or time.sleep
+        fn(seconds)
+
     def fast_forward_main(self, sha: str, expect_main: str) -> None:
         if not self._has(sha):
             raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
@@ -734,14 +746,27 @@ class GitRepo:
             raise MainMoved(f"遠端 {self.main} 已經是 {str(cur)[:12]}，不是預期的 {expect_main[:12]}")
         if self._git("merge-base", "--is-ancestor", expect_main, sha, check=False).returncode != 0:
             raise GitError("這個提交不是預期 main 的後代，不是快轉")
-        # 不帶任何 force：就算中間被別人動過，非快轉會被遠端拒絕
-        r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{self.main}", check=False)
-        if r.returncode != 0:
-            now = self._remote_sha(self.main)
+        # 不帶任何 force：就算中間被別人動過，非快轉會被遠端拒絕。
+        # 推失敗（遠端 fatal／網路錯誤）先查遠端 main 有沒有動：沒動就退避重試
+        # （初次失敗後最多重試 4 次，間隔 2、4、8、16 秒），四次都失敗才丟原錯誤；
+        # 遠端已經動了就照舊 MainMoved、不重試。
+        last_err = ""
+        for attempt in range(len(self.PUSH_RETRY_DELAYS_S) + 1):
+            r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{self.main}", check=False)
+            if r.returncode == 0:
+                self._git("update-ref", f"refs/remotes/origin/{self.main}", sha)
+                return
+            last_err = r.stderr.strip()[:300]
+            try:
+                now = self._remote_sha(self.main)
+            except GitError:
+                now = expect_main       # 查不到遠端時不誤判 MainMoved；真的被動過，下一輪不帶 force 的 push 也會被拒絕再查
             if now != expect_main:
                 raise MainMoved(f"推送時 {self.main} 已被動過：{r.stderr.strip()[:200]}")
-            raise GitError(f"推 main 失敗：{r.stderr.strip()[:300]}")
-        self._git("update-ref", f"refs/remotes/origin/{self.main}", sha)
+            if attempt >= len(self.PUSH_RETRY_DELAYS_S):
+                break
+            self._wait_push_retry(self.PUSH_RETRY_DELAYS_S[attempt])
+        raise GitError(f"推 main 失敗：{last_err}")
 
     def delete_branch(self, name: str, expect_sha: str) -> None:
         if name == self.main:
