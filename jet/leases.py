@@ -262,6 +262,24 @@ class LeaseBook:
             self.held[r["id"]] = cores
             self.whole[r["id"]] = int(r["whole"] or 0)
 
+        _reserve = getattr(s, "_selftest_reserve_units", None)
+        reserve_units = _reserve() if callable(_reserve) else 0
+
+        def grant_checked(r):
+            """配核、但不吃掉留給已放行自測的核：普通／背景租約拿完剩下的空核少於保留數就還回去先等。
+            緊急與自測優先序的租約照常先配（它們本來就排在自測前面或同級）。"""
+            cores = self._take(r, seg)
+            if not cores:
+                return False
+            if reserve_units and _eff_prio(r, now, cfg.lease_aging_s) > PRIOS["selftest"] \
+                    and s.pool.free_count(seg) < reserve_units:
+                self.held[r["id"]] = cores
+                self.whole[r["id"]] = int(r["whole"] or 0)
+                self._drop(r["id"])
+                return False
+            grant(r, cores)
+            return True
+
         head = None          # 第一張配不到核的排頭租約（row）
         shadow = None        # 它預計能開始的時間（epoch）
         for r in waiting:
@@ -269,9 +287,7 @@ class LeaseBook:
                 _end(con, r["id"], "cancelled", now, f"要 {r['units']} 顆，池裡只有 {total} 顆，永遠配不到")
                 continue
             if head is None:
-                cores = self._take(r, seg)
-                if cores:
-                    grant(r, cores)
+                if grant_checked(r):
                     continue
                 head = r
                 self.block_prio = _eff_prio(r, now, cfg.lease_aging_s)
@@ -279,9 +295,7 @@ class LeaseBook:
                 continue
             if not self._backfill_ok(r, head, shadow, seg, now):
                 continue
-            cores = self._take(r, seg)
-            if cores:
-                grant(r, cores)
+            grant_checked(r)
 
     def _drop(self, lid: int) -> None:
         """租約結束：照它當初的語意放核（執行緒租約只放自己的執行緒，整顆的放整個實體核）。"""

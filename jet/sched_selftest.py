@@ -93,6 +93,42 @@ class SelftestMixin:
         hot = 0 if "hotfix" in r["name"].lower() else 1
         return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
 
+    def _selftest_reserve_units(self) -> int:
+        """有已放行卡在等自測時，要留給它們的核數（池單位，跟 selftest_cores 同單位）。
+
+        租約配核在每輪 tick 的自測派工之前跑：普通租約（看板單、小單）拿到已釋出的核就整批占滿，
+        自測永遠等不到（連續來單時餓死）。所以配普通租約前先留出這幾顆：以「還能再開的自測槽」
+        算（每張要一個 selftest_cores），且不超過設定 reserve_for_selftest（有設時）。
+        沒放行（先審後測）、被擋、等父卡、槽已滿、或每日完整層在等核時，自測本來就不會派，回 0 不留。
+        """
+        if self._nightly_starving():
+            return 0
+        rows = []
+        for r in store.list_branches(self.con, S.PENDING.value):
+            if self._direct_docs(r):
+                continue
+            if self.cfg.order == "review_first" and not self._approved(r):
+                continue
+            if r["name"] in self._blocked or self._parent_waiting(r):
+                continue
+            if any(x["state"] in (S.REJECTED.value, S.HALTED.value) for x in self._chain(r["name"])[:-1]):
+                continue
+            rows.append(r)
+        if not rows:
+            return 0
+        slots = sum(2 if self._is_double(j) else 1 for j in self.jobs.values() if j.kind == "selftest")
+        lim = self.cfg.max_selftest_slots
+        if lim:
+            if slots >= lim:
+                return 0
+            want = min(len(rows), lim - slots)
+        else:
+            want = len(rows)
+        units = want * self.cfg.selftest_cores
+        if self.cfg.reserve_for_selftest:
+            units = min(units, self.cfg.reserve_for_selftest)
+        return units
+
     def _dispatch_selftests(self):
         c = self.con
         if self._nightly_starving():
