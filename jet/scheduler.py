@@ -1119,6 +1119,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 store.set_meta(self.con, "loop_streak", "0")
             self._infra_retry("baseline")
             return
+        if res.status in ("pass", "fail"):
+            # 整輪在現 main 上跑完：沒紅的 main 紅項記一遍「過」，湊滿兩遍清標記（_loop_result 之外也要記，兩種模式都要）
+            self._note_main_pass(j.head_sha, None, set(res.failed_items or ()),
+                                 f"baseline#{j.run_id}" if getattr(j, "run_id", None) else "baseline")
         if self.cfg.workflow_mode == "direct_merge":
             try:
                 rp = self.con.execute("SELECT report_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
