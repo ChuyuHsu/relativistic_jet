@@ -391,8 +391,14 @@ class DiskGuard:
         for _mt, p in sorted(elig):            # 最舊的（最新改動最久以前）先刪
             if usage <= target:
                 break
-            if self._protected(p, prot, self._procs()):   # 分類到刪之間花了時間，刪之前再確認一次
+            # 分類到刪之間花了時間，刪之前再確認一次——只看這棵本身（跟 _worktree_reason 一樣）：
+            # 不可用 _protected 往上找主人，別棵 worktree 或專案根有活行程就會把每一棵都擋下。
+            rp = os.path.realpath(p)
+            if any(q == rp or q.startswith(rp + os.sep) or rp.startswith(q + os.sep) for q in prot):
                 und.append({"path": p, "reason": "租約或排隊工作仍在用"})
+                continue
+            if _in_use_by_procs(p, self._procs()):
+                und.append({"path": p, "reason": "有活行程的 cwd 或指令列指到它"})
                 continue
             sz = self._remove_worktree(p)
             freed += sz

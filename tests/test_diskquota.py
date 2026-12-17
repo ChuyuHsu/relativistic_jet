@@ -195,6 +195,26 @@ class T(unittest.TestCase):
         self.assertEqual(g.undeletable_worktrees, [])
         self.assertLessEqual(g.usage_mb, 95)
 
+    def test_worktree_stage2_sibling_and_root_procs_do_not_block_oldest(self):
+        # Claude 退回重現：活行程在別棵 worktree 或在專案根（tmp/wt_* 的兩層上）時，
+        # 刪除前再確認不得往上找主人（_protected），最舊那棵照樣刪、刪到 95% 就停。
+        old, root = self.tree("wt_old", 50, 40)
+        mid, _ = self.tree("wt_mid", 40, 40, root)
+        new, _ = self.tree("wt_new", 30, 40, root)
+        busy, _ = self.tree("wt_busy", 1, 40, root)       # 另一棵正在用的
+        g = self.wt_guard(procs=[busy + "/game", self.tmp])   # 別棵裡一條、專案根（trees 的上一層）一條
+        g.sweep(set())                               # 用量 160 > 100；刪 wt_old、wt_mid 各 40 → 80 ≤ 95 停
+        self.assertFalse(os.path.exists(old))
+        self.assertFalse(os.path.exists(mid))
+        self.assertTrue(os.path.exists(new))         # 刪到 95% 就停，沒繼續刪
+        self.assertTrue(os.path.exists(busy))        # 真的被活行程指到的那棵不刪
+        self.assertEqual(g.last_worktree_removed, [old, mid])
+        self.assertLessEqual(g.usage_mb, 95)
+        reasons = {os.path.basename(u["path"]): u["reason"] for u in g.undeletable_worktrees}
+        self.assertNotIn("wt_old", reasons)          # 別棵／根的行程不該把最舊那棵寫成刪不掉
+        self.assertNotIn("wt_mid", reasons)
+        self.assertIn("活行程", reasons["wt_busy"])
+
     def test_worktree_stage2_not_run_under_quota(self):
         p, _r = self.tree("wt_a", 50, 80)         # 80 ≤ 100：不超額，第二階段不跑
         g = self.wt_guard()
