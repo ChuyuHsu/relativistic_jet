@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from . import leases as L
+from . import store
 
 log = logging.getLogger("jet")
 
@@ -28,6 +29,16 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
 START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單的大頭是 git worktree add 檢出整份遊戲（約 900 MB、1.3 萬檔，
                              # 一張 3～9 秒）；以前在主迴圈裡同步做，16 張單就得一張一張排、主迴圈每輪卡 11 秒。改丟背景後主迴圈不等檢出。
+LOG_KEEP_S = 24 * 3600       # 測試單 log 至少留到所屬卡放行或撤回後這麼久（還沒放行就一直留，見 _job_resolved_at）
+
+
+def job_log_deletable(finished_at, resolved_at, now: float, keep_s: float = LOG_KEEP_S) -> bool:
+    """這份 log 現在可不可以清：卡的放行／撤回／合併／放棄時間（resolved_at）已知，
+    且單結束與該時間都超過保留期才可以。resolved_at 不知道（None）一律保留——寧可多留不可清掉還要用的。"""
+    if resolved_at is None:
+        return False
+    base = max(float(finished_at or 0), float(resolved_at))
+    return float(now) - base >= float(keep_s)
 
 
 class SpecError(Exception):
@@ -117,6 +128,8 @@ class JobRunner:
         self.started_last_step = 0
         self._pool = ThreadPoolExecutor(max_workers=START_WORKERS, thread_name_prefix="jetjob-start")
         self._starting: Dict[int, Any] = {}                    # 背景建 worktree＋開行程中的單：id → Future
+        self._last_log_clean = 0.0                             # 上次刷新 log 保護快照的時間（主行程算好、背景只讀）
+        self._sha_branch: Dict[str, Optional[str]] = {}        # commit 雜湊 → 所屬分支（查不到是 None）；同一 sha 只查一次
 
     @property
     def cfg(self):
@@ -139,6 +152,7 @@ class JobRunner:
         self._collect_reports()
         self.started_last_step = 0
         self._collect_starts()
+        self._clean_logs_step()
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status IN ('queued','running')")):
             try:
                 if r["status"] == "queued":
@@ -232,7 +246,7 @@ class JobRunner:
                 break
             taken += 1
             branch, commit = j.get("branch"), j.get("commit")
-            name = str(branch or commit or bid)[:100]
+            name = str(branch or commit or bid)[:100]           # 用 commit 送的單先以雜湊命名；驗證成功後（下方）改對到所屬分支
             try:
                 spec = parse_spec(json.dumps(j.get("spec") or {}), self.cfg)
                 if commit:
@@ -246,6 +260,10 @@ class JobRunner:
                     target = repo._out("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")
                 if not target:
                     raise SpecError(f"找不到 {branch or commit}")
+                if commit and not branch:                      # 對到所屬分支存名（之後查卡狀態用分支名）；對不到就維持雜湊，保守保留
+                    owner_branch = self._branch_for_sha(target)
+                    if owner_branch:
+                        name = owner_branch[:100]
             except Exception as e:
                 cur = con.execute("INSERT INTO jetjobs(name,sha,status,queued_at,spec,board_id) VALUES(?,?,'queued',?,?,?)",
                                   (name, "", self.s.clock(), "{}", bid))
@@ -310,6 +328,161 @@ class JobRunner:
     def _flush_reports(self):
         for r in list(self.s.con.execute("SELECT id, report FROM jetjobs WHERE report IS NOT NULL LIMIT 5")):
             self._report(r["id"], json.loads(r["report"]))
+
+    # ---------- log 保留保護（到所屬卡放行／撤回後 24 小時；本卡不新增刪除路徑） ----------
+    def _clean_logs_step(self) -> None:
+        """節流地把「還不能清的 log」快照放到 DiskGuard.extra_protected_paths。
+
+        只做保留／保護：jetjobs 程式不刪任何 log（刪除仍走磁碟清理照舊，只是保護期之內的
+        log 進保護清單不會被碰）。快照在主行程算好（要查資料庫）；磁碟清理的背景執行緒只讀這份清單，不碰資料庫。"""
+        now = self.s.clock()
+        interval = max(int(getattr(self.cfg, "jobs_poll_s", 30) or 0), 30)
+        if now - self._last_log_clean < interval:
+            return
+        self._last_log_clean = now
+        try:
+            prot = self._protected_log_paths(now=now)
+        except Exception:
+            log.exception("計算測試單 log 保護清單出錯")
+            prot = None
+        disk = getattr(self.s, "disk", None)
+        if disk is not None and prot is not None:
+            disk.extra_protected_paths = prot
+
+    def _branch_for_sha(self, sha: str) -> Optional[str]:
+        """這個 commit 的所屬分支：先查 branches 表的 head、正規遠端分支含此 commit 的。
+        查不到回 None（例如孤立 commit）——呼叫端一律當「不知道」保守保留，絕不拿來起算刪除時間。"""
+        if not sha:
+            return None
+        if sha in self._sha_branch:
+            return self._sha_branch[sha]
+        out: Optional[str] = None
+        try:
+            row = self.s.con.execute(
+                "SELECT name FROM branches WHERE head_sha=? ORDER BY updated_at DESC LIMIT 1",
+                (sha,)).fetchone()
+            if row is not None:
+                out = row[0]
+            else:
+                listing = self.s.repo._out("branch", "-r", "--contains", sha, check=False)
+                cands = []
+                for line in listing.splitlines():
+                    b = line.strip().lstrip("* ").strip()
+                    if b.startswith("origin/"):
+                        b = b[len("origin/"):]
+                    if b and b not in ("HEAD", "main"):
+                        cands.append(b)
+                entries = getattr(self.s, "_entries", None) or {}
+                out = next((b for b in cands if b in entries), cands[0] if cands else None)
+        except Exception as e:
+            log.warning("查 commit 所屬分支失敗（保守保留）：%s", str(e)[:200])
+            out = None
+        self._sha_branch[sha] = out
+        return out
+
+    def _job_branch(self, r) -> Optional[str]:
+        """這張單所屬的分支名。用 commit 送的單 name 是雜湊：對到 branches 表或含該 commit 的分支才算數；
+        對不到回 None（查不到就保留）。name 本身是分支名時直接用。"""
+        name = r["name"]
+        con = self.s.con
+        entries = getattr(self.s, "_entries", None)
+        if entries is not None and name in entries:
+            return name
+        if con.execute("SELECT 1 FROM branches WHERE name=?", (name,)).fetchone():
+            return name
+        if (entries is None and NAME_RE.match(str(name or ""))
+                and not re.fullmatch(r"[0-9a-fA-F]{7,40}", str(name))):
+            return name                                      # 來源還沒拉過：先當分支名走保守路徑（查不到狀態就保留）
+        for sha in (r["sha"], r["target_sha"]):
+            found = self._branch_for_sha(str(sha or ""))
+            if found:
+                return found
+        return name if NAME_RE.match(str(name or "")) and not re.fullmatch(r"[0-9a-fA-F]{7,40}", str(name)) else None
+
+    def _first_seen(self, key: str, now: float) -> float:
+        """第一次看到某狀態的時間，存在 meta（重啟不忘）。之後清理以此為準、再加保留期，偏保守。"""
+        v = store.get_meta(self.s.con, key)
+        if v is None:
+            store.set_meta(self.s.con, key, repr(float(now)))
+            return float(now)
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float(now)
+
+    def _job_resolved_at(self, r, now: float) -> Optional[float]:
+        """這張單所屬卡的「放行／撤回／合併／放棄」時間；還沒放行、或查不到，一律回 None（保留）。
+
+        卡的狀態來源（既有資料，不新增看板欄位）：
+        - 看板單的分支名就是它所屬分支；清單 entries 依分支名給（有 approved_sha＝已放行、沒有＝未放行，含送審中）。
+        - 放行與撤回時間取 approvals 表（排隊器套用清單時寫的 at／revoked_at）。
+        - 已合併取 branches.state／updated_at；放棄取來源 drops 的 dropping_at。
+        - 清單上查不到時間戳的已處理分支，用「第一次看到不在清單上」的時間（meta 記著），不會立刻刪。
+        非看板的工作分支單沒有所屬卡：以單的結束時間為準。
+        """
+        if not r["board_id"]:
+            return r["finished_at"]
+        branch = self._job_branch(r)
+        if branch is None:
+            return None                                      # 對不到所屬分支／卡（孤立 commit 單）：不知道就保留，絕不起算 24 小時刪
+        con = self.s.con
+        active_at = revoked_at = None
+        for a in con.execute("SELECT at, revoked_at FROM approvals WHERE branch=?", (branch,)):
+            if a["revoked_at"] is None:
+                active_at = a["at"] if active_at is None else max(active_at, a["at"])
+            else:
+                revoked_at = a["revoked_at"] if revoked_at is None else max(revoked_at, a["revoked_at"])
+        brow = con.execute("SELECT * FROM branches WHERE name=?", (branch,)).fetchone()
+        entries = getattr(self.s, "_entries", None)
+        if entries is not None:
+            e = entries.get(branch)
+            if e is not None:
+                con.execute("DELETE FROM meta WHERE key=?", (f"joblog_absent:{branch}",))   # 分支在清單上：清掉離開清單時記的 absent 起算，之後再離開重新起算
+                if e.get("approved_sha"):
+                    return active_at if active_at is not None else self._first_seen(f"joblog_approved:{branch}", now)
+                if revoked_at is not None:      # 曾放行又撤回：至少留到撤回後保留期（之後才清）
+                    return revoked_at
+                return None                      # 還沒放行（含送審中）：一直保留
+            cands = [x for x in (revoked_at,) if x is not None]
+            if brow is not None and brow["state"] == "merged":
+                cands += [x for x in (brow["updated_at"], active_at) if x is not None]
+            for d in (getattr(getattr(self.s, "source", None), "drops", None) or []):
+                if isinstance(d, dict) and d.get("branch") == branch and d.get("dropping_at") is not None:
+                    cands.append(float(d["dropping_at"]))
+            if cands:
+                return max(cands)
+            if brow is not None:
+                return self._first_seen(f"joblog_absent:{branch}", now)   # jet 看過這條分支只是不在清單：第一次看到起算
+            return None                                      # 連 branches 表都沒有這條分支：不知道就保留，不起算
+        if brow is None:
+            return None                          # 來源還沒拉成功過、也查不到分支：不知道就保留
+        if brow["state"] == "merged":
+            vals = [x for x in (brow["updated_at"], active_at, revoked_at) if x is not None]
+            return max(vals) if vals else None
+        if brow["content_id"]:
+            m = con.execute("SELECT MAX(at) FROM approvals WHERE branch=? AND content_id=? AND revoked_at IS NULL",
+                            (branch, brow["content_id"])).fetchone()
+            if m is not None and m[0] is not None:
+                return float(m[0])
+        if revoked_at is not None:
+            return revoked_at
+        return None
+
+    def _protected_log_paths(self, now: Optional[float] = None) -> List[str]:
+        """還不能清的 log 路徑（給磁碟清理的保護快照用）：還在跑的、未放行、查不到狀態的一律保護；
+        只有所屬卡放行／撤回／合併／放棄且單結束都超過保留期 24 小時才離開清單（離開清單後由磁碟清理照舊處理，本程式不刪）。"""
+        now = self.s.clock() if now is None else float(now)
+        out: List[str] = []
+        for r in self.s.con.execute(
+                "SELECT * FROM jetjobs WHERE log_path IS NOT NULL AND log_path!='' ORDER BY id"):
+            if not r["log_path"] or not os.path.isfile(r["log_path"]):
+                continue
+            if r["status"] in ("queued", "running") or r["id"] in self.logs:
+                out.append(r["log_path"])
+                continue
+            if not job_log_deletable(r["finished_at"], self._job_resolved_at(r, now), now):
+                out.append(r["log_path"])
+        return out
 
     def _maybe_start(self, r):
         """租約拿到核了就把「建 worktree＋開行程」丟背景；主迴圈不等，下一輪 _collect_starts 收結果寫資料庫。"""
