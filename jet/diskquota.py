@@ -10,6 +10,8 @@
      這一步只清閒置超過 min_age_s 的。
 「在用」的判斷（任何一條成立就不動）：
   · 資料庫裡 queued／running 的工作的 workdir，或排隊器記得的執行中工作目錄；
+  · extra_protected_paths 快照裡的路徑（主行程算好放進來，例如還不能清的測試單 log）——
+    背景清理只讀這份快照，不在背景執行緒查資料庫；
   · 有活行程的 cwd 在目錄底下，或指令列提到目錄路徑；
   · 目錄裡最新的修改時間在 min_age_s 內（剛建、正在寫）。
 """
@@ -126,6 +128,7 @@ class DiskGuard:
         self.last_removed: List[str] = []
         self.total_removed = 0
         self.last_error = ""
+        self.extra_protected_paths: List[str] = []   # 主行程每輪更新的保護快照（路徑清單）；背景清理只讀不算
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
@@ -247,6 +250,7 @@ class DiskGuard:
     def sweep(self, prot: Set[str]) -> List[str]:
         now = self.clock()
         cfg = self.cfg
+        prot = set(prot) | {os.path.realpath(p) for p in (self.extra_protected_paths or []) if p}
         procs = self._procs()
         removed: List[str] = []
         freed = 0
