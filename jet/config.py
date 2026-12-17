@@ -1,10 +1,22 @@
-"""設定檔（JSON）載入與檢查（DESIGN 第 5、6、9 節）。壞的不載。"""
+"""設定檔（JSON）載入與檢查（DESIGN 第 5、6、9 節）。壞的不載。
+
+可以兩份：底設定（專案庫那份，完整）＋覆寫檔（部署機本機，只寫跟底不同的鍵）。
+有底就先載底、再深層合上覆寫，覆寫沒寫的段與鍵全用底的；兩份都在時，載入會在 log 印一行
+``config_diff keys=...`` 列出覆寫跟底不同的鍵名（只印鍵名，不印值）。沒給底就照舊只載一份。
+"""
+import copy
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 from .cores import parse_cores
+
+log = logging.getLogger("jet.config")
+
+BASE_KEY = "base_config"            # 覆寫檔裡指到底設定檔路徑的欄位名（只是路徑，不是設定值）
+BASE_ENV = "JET_BASE_CONFIG"        # 同一個路徑的環境變數版
 
 
 class ConfigError(Exception):
@@ -111,6 +123,7 @@ class Config:
     order: str = "parallel"           # review_first＝先審後測；parallel＝不分先後
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
+    base_config_path: str = ""        # 載入時實際用的底設定檔路徑（只有載一份時為空）；給熱重載監看底檔用，不從設定內容來
 
 
 def _nightly_at(v):
@@ -437,18 +450,98 @@ def _validate(c: Config) -> None:
     del need
 
 
-def load(path: str) -> Config:
+def deep_merge(base: dict, override: dict) -> dict:
+    """深層合併：兩邊同一個鍵都是物件就逐鍵合（覆寫缺鍵用底的）；其餘型別（含陣列）覆寫整份蓋掉。輸入不改到。"""
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        raise ConfigError("deep_merge 兩邊都要是物件")
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(out.get(k), dict) and isinstance(v, dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _leaf_paths(v, prefix: str, out: List[str]) -> None:
+    if isinstance(v, dict) and v:
+        for k in sorted(v, key=str):
+            _leaf_paths(v[k], f"{prefix}.{k}" if prefix else str(k), out)
+    else:
+        out.append(prefix)
+
+
+def diff_keys(base: dict, override: dict) -> List[str]:
+    """覆寫跟底實際不同的葉鍵（點分隔、排序後回）。覆寫沒寫的鍵不算差異（那是刻意用底的），值相同也不算。
+    只回鍵名，絕不回值（設定裡可能有路徑之類的值，不該進 log）。"""
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        raise ConfigError("diff_keys 兩邊都要是物件")
+    out: List[str] = []
+
+    def walk(b: dict, o: dict, prefix: str) -> None:
+        for k in sorted(o, key=str):
+            p = f"{prefix}.{k}" if prefix else str(k)
+            if k not in b:
+                _leaf_paths(o[k], p, out)
+            elif isinstance(b[k], dict) and isinstance(o[k], dict):
+                walk(b[k], o[k], p)
+            elif b[k] != o[k]:
+                out.append(p)
+
+    walk(base, override, "")
+    return sorted(out)
+
+
+def _read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
-            return parse(json.load(f))
+            d = json.load(f)
     except json.JSONDecodeError as e:
         raise ConfigError(f"JSON 格式錯：{e}")
+    if not isinstance(d, dict):
+        raise ConfigError("設定檔最外層必須是物件")
+    return d
 
 
-def safe_reload(path: str, old: Optional[Config]) -> Config:
+def _resolve_base(path: str, override: dict, base_path: Optional[str]) -> Optional[str]:
+    """底檔路徑，優先序：顯式參數 ＞ 覆寫檔的 base_config 欄位 ＞ 環境變數 JET_BASE_CONFIG。
+    顯式參數照一般的路徑慣例（相對路徑以目前工作目錄為準）；欄位與環境變數的相對路徑以覆寫檔所在目錄為準，跟著檔案走。"""
+    if base_path:
+        return os.path.expanduser(str(base_path))
+    raw = override.get(BASE_KEY)
+    if raw is not None:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ConfigError(f"{BASE_KEY} 必須是非空字串（底設定檔的路徑）")
+        raw = os.path.expanduser(raw.strip())
+        return raw if os.path.isabs(raw) else os.path.join(os.path.dirname(os.path.abspath(str(path))), raw)
+    env = os.environ.get(BASE_ENV) or ""
+    if env.strip():
+        env = os.path.expanduser(env.strip())
+        return env if os.path.isabs(env) else os.path.join(os.path.dirname(os.path.abspath(str(path))), env)
+    return None
+
+
+def load(path: str, base_path: Optional[str] = None) -> Config:
+    """載一份設定；有底檔時先載底、再深層合上覆寫檔，兩份都在就在 log 印 ``config_diff keys=...``。
+    底檔來源擇一：base_path 參數、覆寫檔的 ``base_config`` 欄位、環境變數 JET_BASE_CONFIG。
+    沒有底檔就照舊只載 path 這一份（舊呼叫端完全相容）。"""
+    override = _read_json(path)
+    resolved = _resolve_base(path, override, base_path)
+    override = {k: v for k, v in override.items() if k != BASE_KEY}
+    if not resolved or os.path.abspath(resolved) == os.path.abspath(os.path.expanduser(str(path))):
+        return parse(override)
+    base = _read_json(resolved)
+    base = {k: v for k, v in base.items() if k != BASE_KEY}     # 只支援兩份：底檔自己宣告的 base_config 不連鎖解析
+    log.info("config_diff keys=%s", ",".join(diff_keys(base, override)))
+    cfg = parse(deep_merge(base, override))
+    cfg.base_config_path = os.path.abspath(resolved)
+    return cfg
+
+
+def safe_reload(path: str, old: Optional[Config], base_path: Optional[str] = None) -> Config:
     """換設定：新的壞了就沿用舊的。"""
     try:
-        return load(path)
+        return load(path, base_path)
     except (ConfigError, OSError):
         if old is None:
             raise

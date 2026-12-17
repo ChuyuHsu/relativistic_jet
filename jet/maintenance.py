@@ -252,16 +252,24 @@ def restart_only_diffs(old: config.Config, new: config.Config) -> List[str]:
 
 
 class ConfigWatcher:
-    """每輪 poll 一次：檔案內容變了才重載；新的壞了或改到要重啟的欄位就沿用舊的，並回報原因。"""
+    """每輪 poll 一次：檔案內容變了才重載；新的壞了或改到要重啟的欄位就沿用舊的，並回報原因。
+    設定是底＋覆寫兩份時，底檔的內容也一起算進去：底改了（就算覆寫檔沒動）一樣觸發重載。"""
 
     def __init__(self, path: str, cfg: config.Config):
         self.path, self.cfg = path, cfg
-        self._sig = _file_sig(path)
+        self._sig = self._sig_now()
         self.last_error: Optional[str] = None
+
+    def _sig_now(self) -> Optional[str]:
+        main = _file_sig(self.path)
+        if main is None:
+            return None
+        base = getattr(self.cfg, "base_config_path", "") or ""
+        return main + "|" + (_file_sig(base) or "" if base else "")
 
     def poll(self) -> Tuple[config.Config, Optional[str]]:
         """回 (目前生效的設定, 新的錯誤訊息或 None)。同一份壞檔只回報一次。"""
-        sig = _file_sig(self.path)
+        sig = self._sig_now()
         if sig is None:
             if self._sig is not None:
                 self._sig = None
@@ -281,6 +289,7 @@ class ConfigWatcher:
             self.last_error = "這些欄位要重啟才能改，這次重載整份不採用：" + "、".join(diffs)
             return self.cfg, self.last_error
         self.cfg, self.last_error = new, None
+        self._sig = self._sig_now()      # 換成功就以新設定（含新的底檔路徑）為準重算簽名，免得多觸發一次
         return self.cfg, None
 
 
