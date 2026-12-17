@@ -521,6 +521,20 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             out.append(self._cls_dir)
         return out
 
+    def _disk_pending(self) -> int:
+        """還排隊、還沒派出去的工作數（QUEUED 分支＋queued 的 runs／jetjobs）：判 blocked: disk 用。"""
+        n = 0
+        try:
+            n += self.con.execute("SELECT count(*) FROM branches WHERE state=?", (S.QUEUED.value,)).fetchone()[0]
+        except Exception:
+            pass
+        for tbl in ("jetjobs", "runs"):
+            try:
+                n += self.con.execute(f"SELECT count(*) FROM {tbl} WHERE status='queued'").fetchone()[0]
+            except Exception:
+                pass
+        return int(n)
+
     def _disk_step(self) -> None:
         if not self.disk.enabled:
             return
@@ -528,7 +542,25 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self.disk.step(self._disk_protected())
         except Exception:
             log.exception("磁碟清理排程出錯")
+        try:
+            self.disk.note_blocked(self._disk_pending())
+        except Exception:
+            log.exception("磁碟 blocked 判定出錯")
         self._put("disk", self.disk.info())
+        # blocked: disk 出現／消失／等越久要在 workflow_status 給看板看；資源不足時 tick 會提早 return，
+        # 所以變化要在這裡就送（用上一筆 loop 狀態，不改它原來的 state／結果）。
+        sig = json.dumps(self.disk.blocked_info, sort_keys=True, ensure_ascii=False) if self.disk.blocked_info else ""
+        if sig != getattr(self, "_disk_blocked_sig", ""):
+            self._disk_blocked_sig = sig
+            prev = self._wf_prev()
+            st = prev.get("state") or "idle"
+            if st == "running":
+                self._wf_status("running", last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
+                                failed_items=prev.get("failed_items", []), main_sha=self.main,
+                                previous_sha=prev.get("previous_sha"))
+            else:
+                self._wf_status(st, last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
+                                failed_items=prev.get("failed_items", []), main_sha=self.main)
 
     def run_forever(self, interval: float = 2.0) -> None:
         while not self._stop:

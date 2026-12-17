@@ -866,6 +866,20 @@ test('流程模式與背景循環：workflow_status 回報、/api/workflow 讀�
   assert.equal((await (await call(e, 'GET', '/api/workflow')).json()).main_red, null);
 });
 
+test('blocked: disk：workflow_status 帶超額告警，/api/workflow 看得到與清掉', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'adm' });
+  assert.equal((await (await call(e, 'GET', '/api/workflow')).json()).blocked, null);
+  await hook(e, [{ id: 'bd1', kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'idle' },
+    blocked: { blocked: 'disk', usage_mb: 150, quota_mb: 100, waited_min: 12, undeletable: [{ path: '/x/wt_a', reason: 'git status 不乾淨（有未提交改動）' }] } }]);
+  let w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked.blocked, 'disk');
+  assert.deepEqual([w.blocked.usage_mb, w.blocked.quota_mb, w.blocked.waited_min], [150, 100, 12]);
+  assert.equal(w.blocked.undeletable[0].path, '/x/wt_a');
+  await hook(e, [{ id: 'bd2', kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'idle' }, blocked: null }]);   // 恢復派單：清掉
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked, null);
+});
+
 test('紅燈判斷：loop_triage 存下並通知管理者；總指揮 POST /api/triage 回報嫌疑；排隊器 GET 讀；culprit 後結案、loop_green 清掉', async () => {
   const e = mkenv({ ADMIN_THREADS: 'adm' });
   assert.equal((await call(e, 'POST', '/api/triage', { verdict: 'unknown' })).status, 404);   // 沒有待判斷

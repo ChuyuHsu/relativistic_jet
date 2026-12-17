@@ -66,6 +66,12 @@ class Config:
     disk_min_age_s: int = 1800          # 最近這麼久內有人動過的目錄不清
     disk_idle_age_s: int = 86400        # 閒置超過這麼久的 idle 目錄不管用量一律清
     disk_idle_owner_up: int = 2         # idle 目錄往上幾層算「主人」（.godot→game→worktree）：主人有人在用就不動
+    disk_worktree_globs: List[str] = field(default_factory=list)   # 第二階段：快取清完還超額時，可整棵刪的閒置 worktree（glob，應在 measure_paths 底下）；空＝不啟用
+    disk_worktree_exclude: List[str] = field(default_factory=list)  # 這些路徑（含底下）的 worktree 不刪（另加 idle_exclude 一起看）
+    disk_worktree_remote: str = "origin"   # 判「已推上遠端」用的遠端名（不是 git.remote，那是網址）
+    disk_worktree_min_age_s: int = 86400    # worktree 超過這麼久沒有檔案改動才可刪（預設 24 小時）
+    disk_worktree_target_ratio: float = 0.95  # 第二階段：刪到 quota×這個比例就停（預設額度以下 5%）
+    disk_blocked_after_s: int = 600      # 超額且有排隊單、等超過這麼久還不派單才叫 blocked: disk（預設 10 分鐘）
     jobs_enabled: bool = False        # 輪詢 jetjob/* 測試工作分支
     jobs_pattern: str = "jetjob/*"
     jobs_results_branch: str = "ci/results"
@@ -232,6 +238,12 @@ def parse(d: dict) -> Config:
         disk_min_age_s=int(dk.get("min_age_seconds", 1800)),
         disk_idle_age_s=int(dk.get("idle_age_seconds", 86400)),
         disk_idle_owner_up=int(dk.get("idle_owner_up", 2)),
+        disk_worktree_globs=[str(x) for x in (dk.get("worktree_globs") or [])],
+        disk_worktree_exclude=[str(x) for x in (dk.get("worktree_exclude") or [])],
+        disk_worktree_remote=str(dk.get("worktree_remote") or "origin"),
+        disk_worktree_min_age_s=int(dk.get("worktree_min_age_seconds", 86400)),
+        disk_worktree_target_ratio=float(dk.get("worktree_target_ratio", 0.95)),
+        disk_blocked_after_s=int(dk.get("blocked_after_seconds", 600)),
         lease_max_s=int(lim.get("lease_max_s", 7200)),
         jobs_enabled=bool((d.get("jobs") or {}).get("enabled", False)),
         jobs_pattern=str((d.get("jobs") or {}).get("pattern", "jetjob/*")),
@@ -430,6 +442,12 @@ def _validate(c: Config) -> None:
         raise ConfigError("cores.max_selftest_slots 不能是負的")
     if c.baseline_history < 1:
         raise ConfigError("limits.baseline_history 必須 ≥ 1")
+    if not (0 < c.disk_worktree_target_ratio <= 1):
+        raise ConfigError("disk.worktree_target_ratio 要是 (0, 1] 的數字")
+    if c.disk_worktree_min_age_s < 0 or c.disk_blocked_after_s < 0:
+        raise ConfigError("disk.worktree_min_age_seconds／blocked_after_seconds 必須 ≥ 0")
+    if not c.disk_worktree_remote.strip():
+        raise ConfigError("disk.worktree_remote 不能是空的")
     if isinstance(c.lease_backfill_max_wait_s, bool) or c.lease_backfill_max_wait_s < 0:
         raise ConfigError("limits.lease_backfill_max_wait_s 必須是 ≥0 的數字（0＝關回填）")
     if isinstance(c.drain_max_s, bool) or not isinstance(c.drain_max_s, (int, float)) or c.drain_max_s < 0:

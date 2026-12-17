@@ -1,4 +1,4 @@
-import os, tempfile, unittest
+import json, os, tempfile, unittest
 from jet import db, ops
 
 
@@ -21,6 +21,17 @@ class ReadTest(unittest.TestCase):
             self.assertTrue(bs["feat-a"]["approved"])
             self.assertFalse(bs["feat-b"]["approved"])
             self.assertEqual(ops.query_branches(con, "rejected")[0]["name"], "feat-c")
+
+    def test_status_disk_blocked(self):
+        with tempfile.TemporaryDirectory() as t:
+            con = fresh(t)
+            self.assertIsNone(ops.query_status(con)["scheduler"]["disk"])   # 還沒量過磁碟
+            blocked = {"blocked": "disk", "usage_mb": 150, "quota_mb": 100, "waited_min": 12,
+                       "undeletable": [{"path": "/x/wt_a", "reason": "git status 不乾淨"}]}
+            disk = dict(enabled=True, quota_mb=100, usage_mb=150, blocked=blocked)
+            con.execute("INSERT INTO meta(key,value) VALUES('obs_disk',?)", (json.dumps(disk),))
+            s = ops.query_status(con)
+            self.assertEqual(s["scheduler"]["disk"]["blocked"], blocked)
 
     def test_branch_detail_and_missing(self):
         with tempfile.TemporaryDirectory() as t:
