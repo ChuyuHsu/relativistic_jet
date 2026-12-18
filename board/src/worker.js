@@ -222,7 +222,18 @@ async function handleInner(req, env, ctx, gated = false) {
     if (loop && loop.state === 'running' && !('previous_result' in loop)) {
       loop = { ...loop, previous_result: loop.last_result ?? null, previous_run_at: loop.last_run_at ?? null, running_sha: loop.main_sha ?? null, last_result: null, last_run_at: null };
     }
-    return json({ mode: wf?.mode ?? null, loop, blocked: wf?.blocked ?? null, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
+    // blocked 頂端紅字（回應第一個欄位）：任一原因持續滿 20 分鐘才出現一行（原因、幾分鐘、刪不掉名單前 5 棵）；恢復派單（blocked 回 null）就消失
+    const blk = wf?.blocked ?? null;
+    let blocked_alert = null;
+    if (blk && Number(blk.waited_min || 0) >= 20) {
+      const parts = [`blocked: ${blk.blocked} 持續 ${blk.waited_min} 分鐘`];
+      if (blk.usage_mb != null && blk.quota_mb != null) parts.push(`用量 ${blk.usage_mb} MB／額度 ${blk.quota_mb} MB`);
+      if (Array.isArray(blk.undeletable) && blk.undeletable.length) {
+        parts.push('刪不掉前5棵：' + blk.undeletable.slice(0, 5).map(u => `${u.path}${u.branch ? `（${u.branch}）` : ''}${u.size_mb != null ? ` 約${u.size_mb}MB` : ''}（${u.reason}）`).join('；'));
+      }
+      blocked_alert = parts.join('；');
+    }
+    return json({ blocked_alert, mode: wf?.mode ?? null, loop, blocked: blk, main_red, red_items, triage: triage ? { main_sha: triage.main_sha, status: triage.status, verdict: triage.verdict ?? null, suspects: triage.suspects ?? null } : null, reported_at: r?.updated_at ?? null, open_hotfix: hot });
   }
   let m;
   if (req.method === 'GET' && path === '/api/cards') {

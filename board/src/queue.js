@@ -97,10 +97,10 @@ export async function handleHook(req, env, ctx) {
       }
       if (kind === 'workflow_status') {   // 排隊器回報：{mode, loop:{state,last_run_at,last_result,main_sha,failed_items,culprit,next_run_at,...}}；整份取代，不需要對應到卡
         if (!['gate_batch', 'direct_merge'].includes(e.mode)) { stale++; hl(e, 'workflow_status 的 mode 要是 gate_batch 或 direct_merge'); return; }
-        const blk = e.blocked && e.blocked.blocked === 'disk' ? {   // blocked: disk：超額又有單在排、等太久還不派單（用量／額度／等了幾分鐘／刪不掉名單）；恢復時排隊器回 null 就清掉
-          blocked: 'disk', usage_mb: Number(e.blocked.usage_mb) || null, quota_mb: Number(e.blocked.quota_mb) || null,
+        const blk = e.blocked && e.blocked.blocked ? {   // blocked（任一原因，排隊器 disk 超額是 blocked:'disk'）：原因／用量／額度／等了幾分鐘／刪不掉名單（含分支與大小）；恢復派單時排隊器回 null 就清掉
+          blocked: String(e.blocked.blocked).slice(0, 40), usage_mb: Number(e.blocked.usage_mb) || null, quota_mb: Number(e.blocked.quota_mb) || null,
           waited_min: Number(e.blocked.waited_min) || 0,
-          undeletable: (Array.isArray(e.blocked.undeletable) ? e.blocked.undeletable : []).slice(0, 20).map(u => ({ path: String((u && u.path) || u || '').slice(0, 200), reason: String((u && u.reason) || '').slice(0, 120) })),
+          undeletable: (Array.isArray(e.blocked.undeletable) ? e.blocked.undeletable : []).slice(0, 20).map(u => ({ path: String((u && u.path) || u || '').slice(0, 200), reason: String((u && u.reason) || '').slice(0, 120), branch: String((u && u.branch) || '').slice(0, 120), size_mb: (u && Number(u.size_mb)) || null })),
         } : null;
         let val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk });
         while (val.length > 4000 && blk && blk.undeletable.length) { blk.undeletable.pop(); val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk }); }
