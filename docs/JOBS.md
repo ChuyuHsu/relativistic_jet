@@ -23,7 +23,7 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 
 ## 逐項結果上看板（背景整輪與自測）
 
-背景整輪（baseline）與合 main 前自測（selftest）跑完一輪（pass／fail），排隊器把每一項的結果送上看板 `POST /api/item-results`（既有 hook 權杖；看板網址與權杖檔沿用 `jobs` 設定，沒有再沿用 `source` 或 notify 目的地的連線）：`{items: [{item, dep_key, branch, commit_sha, status: pass|fail, source: bg_gate|selftest, job_id, created_at<毫秒>}]}`。`item`、`dep_key` 都取自被測專案的測試報告（報告每項可帶 `dep_key` 指紋欄位，沒有就空）。
+背景整輪（baseline）與合 main 前自測（selftest）跑完一輪（pass／fail），排隊器把每一項的結果送上看板 `POST /api/item-results`（既有 hook 權杖；看板網址與權杖檔沿用 `jobs` 設定，沒有再沿用 `source` 或 notify 目的地的連線）：`{items: [{item, result_name, dep_key, branch, commit_sha, status: pass|fail, source: bg_gate|selftest, job_id, created_at<毫秒>}]}`。`item` 是被測專案報告裡的工作名（對不到唯一工作就空）、`result_name` 是報告項目名（RESULT 名，留給人看）、`dep_key` 是報告自帶的沿用指紋（沒有就空）。
 
 送失敗只印一行 `ITEM_RESULTS post_fail n=<筆數> why=<原因>`，不重試、不影響該輪判定。
 

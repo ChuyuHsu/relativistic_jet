@@ -47,23 +47,27 @@ def board_destination(cfg) -> Tuple[Optional[str], str]:
 
 
 def _norm_entry(e: Any) -> Optional[Dict[str, str]]:
+    """正規化一筆報告項：item=工作名（報告 job 欄位，沒有就空＝缺工作名），result_name=報告項目名（RESULT 名）。
+    舊形狀（只有 item/id 的假結果）把該名當 result_name、item 留空，不硬當工作名。"""
     if isinstance(e, dict):
-        item = e.get("item") or e.get("id")
+        result_name = e.get("result_name") or e.get("id") or e.get("item")
+        item = e.get("job") if "job" in e else (e.get("item") if "result_name" in e else "")
         status = e.get("status")
         dep = e.get("dep_key", e.get("depKey", ""))
     elif isinstance(e, (list, tuple)) and len(e) >= 2:
-        item, status = e[0], e[1]
+        result_name, status = e[0], e[1]
+        item = ""
         dep = e[2] if len(e) > 2 else ""
     else:
         return None
-    if item is None or status is None:
+    if result_name is None or status is None:
         return None
     st = str(status)
     if st in ("timeout", "fail"):
         st = "fail"
     elif st != "pass":
         return None
-    return {"item": str(item), "status": st, "dep_key": str(dep or "")}
+    return {"item": str(item or ""), "result_name": str(result_name), "status": st, "dep_key": str(dep or "")}
 
 
 def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
@@ -80,19 +84,22 @@ def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
     seen = set()
     for e in getattr(res, "item_results", None) or []:
         row = _norm_entry(e)
-        if row is None or row["item"] in seen:
+        if row is None:
             continue
-        seen.add(row["item"])
-        if row["item"] in failed:
+        key = (row["item"], row["result_name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        if row["result_name"] in failed:
             row["status"] = "fail"
         elif row["status"] == "fail":
             row["status"] = "pass"      # 最終判定已把這項拿掉（例如相對門檻）
-        rows.append({"item": row["item"], "dep_key": row["dep_key"][:300],
+        rows.append({"item": row["item"], "result_name": row["result_name"], "dep_key": row["dep_key"][:300],
                      "branch": branch or main_branch, "commit_sha": commit_sha or None,
                      "status": row["status"], "source": source, "job_id": None, "created_at": at_ms})
     if not rows:
-        for name in sorted(failed):
-            rows.append({"item": name, "dep_key": "", "branch": branch or main_branch,
+        for name in sorted(failed):   # 沒有逐項清單時只送紅項：工作名不明（item 留空），下游 presubmit 會當缺工作名不沿用
+            rows.append({"item": "", "result_name": name, "dep_key": "", "branch": branch or main_branch,
                          "commit_sha": commit_sha or None, "status": "fail", "source": source,
                          "job_id": None, "created_at": at_ms})
     return rows

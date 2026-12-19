@@ -89,7 +89,7 @@ CREATE INDEX IF NOT EXISTS test_jobs_created ON test_jobs(created_at);
 -- 逐項測試結果（migrate_022）：created_at 存毫秒；保留至少 14 天，超過由 housekeeping 清理
 CREATE TABLE IF NOT EXISTS item_results (
   n INTEGER PRIMARY KEY AUTOINCREMENT,
-  item TEXT NOT NULL, dep_key TEXT NOT NULL DEFAULT '', branch TEXT, commit_sha TEXT,
+  item TEXT NOT NULL DEFAULT '', result_name TEXT NOT NULL DEFAULT '', dep_key TEXT NOT NULL DEFAULT '', branch TEXT, commit_sha TEXT,
   status TEXT NOT NULL, source TEXT, job_id TEXT, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS item_results_created ON item_results(created_at);

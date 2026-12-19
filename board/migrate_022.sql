@@ -2,7 +2,8 @@
 -- created_at 存毫秒（新表直接用毫秒，since/before 參數也是毫秒）；保留至少 14 天，超過由 housekeeping 定期清理
 CREATE TABLE IF NOT EXISTS item_results (
   n INTEGER PRIMARY KEY AUTOINCREMENT,
-  item TEXT NOT NULL,
+  item TEXT NOT NULL DEFAULT '',       -- plan.py 工作名（presubmit 比對用）；缺工作名就空
+  result_name TEXT NOT NULL DEFAULT '', -- 報告 RESULT 名（留給人看）
   dep_key TEXT NOT NULL DEFAULT '',
   branch TEXT,
   commit_sha TEXT,

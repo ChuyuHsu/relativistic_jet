@@ -19,15 +19,15 @@ class ReadReportItems(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as f:
                 json.dump({"schema": 1, "items": [
                     {"id": "a", "status": "pass"},
-                    {"id": "b", "status": "fail", "dep_key": "dk-b"},
+                    {"id": "b", "status": "fail", "job": "job_b", "dep_key": "dk-b"},
                     {"id": "c", "status": "timeout", "depKey": "dk-c"},
                     {"id": "d", "status": "skip"},
                     {"id": "a", "status": "pass", "dep_key": "dk-a2"},   # 同名最後一次為準
                 ]}, f)
             self.assertEqual(executor.read_report_items(p), [
-                {"item": "a", "status": "pass", "dep_key": "dk-a2"},
-                {"item": "b", "status": "fail", "dep_key": "dk-b"},
-                {"item": "c", "status": "fail", "dep_key": "dk-c"},
+                {"item": "", "result_name": "a", "status": "pass", "dep_key": "dk-a2"},
+                {"item": "job_b", "result_name": "b", "status": "fail", "dep_key": "dk-b"},
+                {"item": "", "result_name": "c", "status": "fail", "dep_key": "dk-c"},
             ])
             self.assertIsNone(executor.read_report_items(os.path.join(d, "missing.json")))
 
@@ -35,12 +35,12 @@ class ReadReportItems(unittest.TestCase):
 class BuildRows(unittest.TestCase):
     def test_baseline_and_selftest_sources(self):
         res = JobResult("fail", 1, ["t1"], item_results=[
-            {"item": "t1", "status": "fail", "dep_key": "k1"},
-            {"item": "t2", "status": "pass", "dep_key": ""},
+            {"item": "job_t1", "result_name": "t1", "status": "fail", "dep_key": "k1"},
+            {"item": "job_t2", "result_name": "t2", "status": "pass", "dep_key": ""},
         ])
         rows = item_results.build_rows("baseline", None, "m0", res, clock=lambda: 10.0)
-        self.assertEqual([(r["item"], r["status"], r["source"], r["branch"], r["created_at"]) for r in rows],
-                         [("t1", "fail", "bg_gate", "main", 10000), ("t2", "pass", "bg_gate", "main", 10000)])
+        self.assertEqual([(r["item"], r["result_name"], r["status"], r["source"], r["branch"], r["created_at"]) for r in rows],
+                         [("job_t1", "t1", "fail", "bg_gate", "main", 10000), ("job_t2", "t2", "pass", "bg_gate", "main", 10000)])
         rows = item_results.build_rows("selftest", "dev/x", "s1", res, clock=lambda: 10.0)
         self.assertEqual([r["source"] for r in rows], ["selftest", "selftest"])
         self.assertEqual(item_results.build_rows("point", "dev/x", "s1", res), [])
@@ -49,14 +49,14 @@ class BuildRows(unittest.TestCase):
 
     def test_final_failed_items_win_over_report(self):
         # 相對判定把 t1 拿掉後，逐項列裡 t1 記 pass（以最終 failed_items 為準）
-        res = JobResult("pass", 0, [], item_results=[{"item": "t1", "status": "fail", "dep_key": "k"}])
+        res = JobResult("pass", 0, [], item_results=[{"item": "job_t1", "result_name": "t1", "status": "fail", "dep_key": "k"}])
         rows = item_results.build_rows("baseline", None, "m0", res, clock=lambda: 1.0)
         self.assertEqual(rows[0]["status"], "pass")
 
     def test_no_report_items_falls_back_to_failed_only(self):
         res = JobResult("fail", 1, ["t9"])
         rows = item_results.build_rows("selftest", "dev/x", "s1", res, clock=lambda: 2.0)
-        self.assertEqual([(r["item"], r["status"], r["dep_key"]) for r in rows], [("t9", "fail", "")])
+        self.assertEqual([(r["item"], r["result_name"], r["status"], r["dep_key"]) for r in rows], [("", "t9", "fail", "")])
 
 
 class Destination(unittest.TestCase):
@@ -108,8 +108,8 @@ class ItemsExecutor(FakeExecutor):
     def poll(self, h):
         res = super().poll(h)
         if res is not None and res.status in ("pass", "fail"):
-            res.item_results = ([{"item": x, "status": "fail", "dep_key": "dk-" + x} for x in res.failed_items]
-                                + [{"item": "item_ok", "status": "pass", "dep_key": "dk-ok"}])
+            res.item_results = ([{"item": "job_" + x, "result_name": x, "status": "fail", "dep_key": "dk-" + x} for x in res.failed_items]
+                                + [{"item": "job_ok", "result_name": "item_ok", "status": "pass", "dep_key": "dk-ok"}])
         return res
 
 
@@ -140,7 +140,8 @@ class SchedulerPost(unittest.TestCase):
         self.go(8)
         bg = [row for _, payload in sent for row in payload["items"] if row["source"] == "bg_gate"]
         self.assertTrue(bg, sent)
-        self.assertIn("item_ok", [r["item"] for r in bg])
+        self.assertIn("item_ok", [r["result_name"] for r in bg])
+        self.assertIn("job_ok", [r["item"] for r in bg])
 
     def test_selftest_500_does_not_change_verdict(self):
         self.mk()

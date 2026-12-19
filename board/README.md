@@ -52,7 +52,7 @@ curl -X POST $B/api/import -H "authorization: Bearer $TOKEN" -d '{"cards":[{"id"
 
 **測試單翻頁（`GET /api/jobs`）**：參數 `since=<毫秒>`、`before=<毫秒>` 照 `created_at` 篩（`test_jobs.created_at` 存秒，端點內換算；索引 `test_jobs_created`），`limit` 上限仍 200；`fields=summary` 只回小欄位 `id, branch, commit, commit_sha, actor, status, created_at, started_at, finished_at, ran_sha, note`（不帶 `spec`/`result` 大欄位；`note` 是小欄位，沿用判斷靠它先篩再抓明細）。有帶新參數時回應是 `{"jobs":[…], "next_before":<毫秒|null>}`：`next_before` 未到底給下一頁的 `before`，到底給 null；同一秒的單切到頁界時 `next_before` 是「毫秒:單號」組合游標（依 `created_at DESC, id DESC` 續翻，不漏不重）。**沒帶新參數時回應與舊版完全相同（直接回陣列）**，既有客戶端不用改。
 
-**逐項結果（`item_results`，`migrate_022.sql`）**：欄位 `item, dep_key, branch, commit_sha, status(pass|fail), source(bg_gate|selftest|presubmit), job_id, created_at`（毫秒）；索引 `created_at`、`item`。`POST /api/item-results {items:[…]}`（每次最多 1000 筆，HOOK_TOKEN，排隊器在背景整輪與合 main 前自測跑完一輪後一次送一批；送失敗只印一行，不影響判定）寫入，`GET /api/item-results?since=&before=&item=&status=&source=&limit=`（讀取權杖，同翻頁法）讀回。保留至少 14 天：超過的由排程整理（`housekeeping`）定期刪除。
+**逐項結果（`item_results`，`migrate_022.sql`）**：欄位 `item`（工作名，沒有就空）, `result_name`（報告 RESULT 名，留給人看）, `dep_key, branch, commit_sha, status(pass|fail), source(bg_gate|selftest|presubmit), job_id, created_at`（毫秒）；索引 `created_at`、`item`。`POST /api/item-results {items:[…]}`（每次最多 1000 筆，HOOK_TOKEN，排隊器在背景整輪與合 main 前自測跑完一輪後一次送一批；送失敗只印一行，不影響判定）寫入，`GET /api/item-results?since=&before=&item=&status=&source=&limit=`（讀取權杖，同翻頁法）讀回。保留至少 14 天：超過的由排程整理（`housekeeping`）定期刪除。
 
 **`GET /api/workflow` 的 `loop`：`state=running`（背景測試跑一輪中）時 `last_result`／`last_run_at` 一律是 null（上一輪是別的 commit，不能當現在 main 的結果），上一輪的結果放 `previous_result`／`previous_run_at`，正在測的 commit 是 `running_sha`。看板網頁與通知都照這個讀。**
 

@@ -111,19 +111,23 @@ test('fields=summary 不帶大欄位；舊呼叫仍回陣列原欄位', async ()
 test('逐項結果：hook 權杖送入、讀取權杖讀回、篩選與翻頁', async () => {
   const e = env();
   const body = { items: [
-    { item: 'item_a', dep_key: 'k1', branch: 'dev/x', commit_sha: 'abc1234', status: 'fail', source: 'bg_gate', created_at: 5000000 },
+    { item: 'item_a', result_name: 'raw_a', dep_key: 'k1', branch: 'dev/x', commit_sha: 'abc1234', status: 'fail', source: 'bg_gate', created_at: 5000000 },
     { item: 'item_b', dep_key: '', branch: 'dev/x', commit_sha: 'abc1234', status: 'pass', source: 'bg_gate', created_at: 5001000 },
     { item: 'item_c', branch: 'dev/y', commit_sha: 'def5678', status: 'fail', source: 'selftest', job_id: 'Jx', created_at: 5002000 },
+    { item: '', result_name: 'raw_only', status: 'fail', source: 'bg_gate', created_at: 5003000 },
   ] };
   assert.equal((await call(e, 'POST', '/api/item-results', body, 't')).status, 401);   // 寫入權杖不能代送，要 hook
   const r = await call(e, 'POST', '/api/item-results', body, 'h');
   assert.equal(r.status, 201);
-  assert.equal((await r.json()).inserted, 3);
+  assert.equal((await r.json()).inserted, 4);
+  assert.equal((await call(e, 'POST', '/api/item-results', { items: [{ status: 'pass', source: 'bg_gate' }] }, 'h')).status, 400);   // item 與 result_name 兩個都缺
   assert.equal((await call(e, 'POST', '/api/item-results', { items: [{ item: 'x', status: 'timeout', source: 'bg_gate' }] }, 'h')).status, 400);
   assert.equal((await call(e, 'POST', '/api/item-results', { items: [{ item: 'x', status: 'pass', source: 'bogus' }] }, 'h')).status, 400);
   const fails = await (await call(e, 'GET', '/api/item-results?status=fail&since=4000000', undefined, 'rd')).json();
-  assert.deepEqual(fails.items.map(x => x.item), ['item_c', 'item_a']);
-  assert.equal(fails.items[0].dep_key, '');
+  assert.deepEqual(fails.items.map(x => x.item), ['', 'item_c', 'item_a']);   // 缺工作名列 item 空、result_name 照留
+  assert.equal(fails.items[0].result_name, 'raw_only');
+  assert.equal(fails.items[2].result_name, 'raw_a');
+  assert.equal(fails.items[1].dep_key, '');
   const bg = await (await call(e, 'GET', '/api/item-results?source=bg_gate&item=item_a', undefined, 'rd')).json();
   assert.deepEqual(bg.items.map(x => [x.item, x.dep_key, x.status]), [['item_a', 'k1', 'fail']]);
   // 翻頁讀滿：limit=2 跟 next_before 到底
@@ -134,7 +138,7 @@ test('逐項結果：hook 權杖送入、讀取權杖讀回、篩選與翻頁', 
     if (d.next_before == null) break;
     before = d.next_before;
   }
-  assert.deepEqual(seen, ['item_c', 'item_b', 'item_a']);
+  assert.deepEqual(seen, ['', 'item_c', 'item_b', 'item_a']);
   assert.equal((await call(e, 'GET', '/api/item-results', undefined, 'bad')).status, 401);
 });
 

@@ -71,7 +71,7 @@ const hasPaging = url => url.searchParams.has('since') || url.searchParams.has('
 
 // 逐項結果：GET 與 POST 共用。item_results.created_at 存毫秒，參數也是毫秒，不用換算。
 const ITEM_SOURCES = ['bg_gate', 'selftest', 'presubmit'];
-const itemView = r => ({ item: r.item, dep_key: r.dep_key || '', branch: r.branch, commit_sha: r.commit_sha,
+const itemView = r => ({ item: r.item || '', result_name: r.result_name || '', dep_key: r.dep_key || '', branch: r.branch, commit_sha: r.commit_sha,
   status: r.status, source: r.source, job_id: r.job_id, created_at: r.created_at });
 
 // 回 Response 或 null（不是測試單的路徑）
@@ -114,13 +114,14 @@ export async function handleJobs(req, env, path, url) {
     const rows = [];
     for (const x of list) {
       if (!x || typeof x !== 'object') return json({ error: '每一筆都要有 item 與 status' }, 400);
-      const item = String(x.item ?? '').trim();
+      const item = String(x.item ?? '').trim();             // 工作名：沒有就空（缺工作名，下游 presubmit 當不能沿用）
+      const resultName = String(x.result_name ?? '').trim();
       const status = String(x.status ?? '');
-      if (!item || item.length > 300) return json({ error: 'item 必填（最長 300 字）' }, 400);
+      if ((!item && !resultName) || item.length > 300 || resultName.length > 300) return json({ error: 'item 與 result_name 至少給一個（各最長 300 字）' }, 400);
       if (!['pass', 'fail'].includes(status)) return json({ error: 'status 只能是 pass 或 fail' }, 400);
       const source = x.source == null ? null : String(x.source);
       if (source && !ITEM_SOURCES.includes(source)) return json({ error: `source 只能是 ${ITEM_SOURCES.join('／')}` }, 400);
-      rows.push({ item, dep_key: String(x.dep_key ?? x.depKey ?? '').slice(0, 300),
+      rows.push({ item, result_name: resultName, dep_key: String(x.dep_key ?? x.depKey ?? '').slice(0, 300),
         branch: x.branch ? String(x.branch).slice(0, 200) : null,
         commit_sha: x.commit_sha ? String(x.commit_sha).slice(0, 64) : (x.commit ? String(x.commit).slice(0, 64) : null),
         status, source, job_id: x.job_id ? String(x.job_id).slice(0, 100) : null,
@@ -131,8 +132,8 @@ export async function handleJobs(req, env, path, url) {
       let ts = r.created_at ?? Date.now();
       if (ts <= prev) ts = prev + 1;
       prev = ts; r.created_at = ts;
-      await db.prepare('INSERT INTO item_results(item,dep_key,branch,commit_sha,status,source,job_id,created_at) VALUES(?,?,?,?,?,?,?,?)')
-        .bind(r.item, r.dep_key, r.branch, r.commit_sha, r.status, r.source, r.job_id, r.created_at).run();
+      await db.prepare('INSERT INTO item_results(item,result_name,dep_key,branch,commit_sha,status,source,job_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .bind(r.item, r.result_name, r.dep_key, r.branch, r.commit_sha, r.status, r.source, r.job_id, r.created_at).run();
     }
     return json({ ok: true, inserted: rows.length }, 201);
   }
