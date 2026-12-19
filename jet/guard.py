@@ -79,36 +79,81 @@ def deploy(root: str, release_id: str) -> Dict[str, Optional[str]]:
 
 GUARD_SYMBOL = "_approved_sha_mismatch"
 GUARD_TEST = "tests/test_queue_guard.py"
+REQUIRED_FEATURES = os.path.join("jet", "required_features.txt")
+
+
+def _required_features(rel_dir: str, release_id: str) -> List[tuple]:
+    """讀 release 樹的必填功能清單 jet/required_features.txt：
+    每行三欄（功能名、必須存在的函式或設定鍵、必須跑過的測試檔），# 開頭與空白行略過。
+    清單缺檔／沒有任何一行／格式不合都是拒切（fail closed，不退回只認守門一項的舊判法）。"""
+    path = os.path.join(rel_dir, REQUIRED_FEATURES)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        raise GuardError(f"拒絕換版到 {release_id}：找不到 {path}（必填功能清單不在這棵樹裡）")
+    out = []
+    for ln, line in enumerate(lines, 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) < 3:
+            raise GuardError(f"拒絕換版到 {release_id}：{REQUIRED_FEATURES} 第 {ln} 行格式不對（要：功能名 函式或設定鍵 測試檔）")
+        out.append((parts[0], parts[1], parts[2]))
+    if not out:
+        raise GuardError(f"拒絕換版到 {release_id}：{REQUIRED_FEATURES} 沒有任何一行（必填功能清單是空的）")
+    return out
+
+
+def _jet_py_text(rel_dir: str) -> str:
+    """release 樹 jet/ 底下所有 .py 串在一起（找函式／設定鍵用；設定鍵在 config.py 的 parse 裡）。"""
+    pkg = os.path.join(rel_dir, "jet")
+    chunks = []
+    for dirpath, _dirs, files in os.walk(pkg):
+        for fn in sorted(files):
+            if fn.endswith(".py"):
+                try:
+                    with open(os.path.join(dirpath, fn), encoding="utf-8", errors="ignore") as f:
+                        chunks.append(f.read())
+                except OSError:
+                    pass
+    return "\n".join(chunks)
 
 
 def check_release_guard(root: str, release_id: str, runner: Optional[Callable[..., Any]] = None) -> bool:
     """換版防呆：只准把「交換版那一刻確定還活著」的版本切成 current。
-    release 樹裡必須同時有合入守門（_approved_sha_mismatch）與它的迴歸測試，
-    而且這支測試在該 release 樹裡要跑過；缺一或紅就丟 GuardError 拒切（current 不動）。
+    release 樹的 jet/required_features.txt 每行一項（功能名、必須存在的函式或設定鍵、
+    必須跑過的測試檔）：缺清單、缺任一函式／設定鍵、缺任一測試檔、或測試在該 release
+    跑紅，就丟 GuardError 拒切（current 不動）。合入守門（QUEUE-GUARD）是清單裡的一行，
+    不再寫死在這裡。
     這道防呆針對的失誤形狀：在 dev 分支上寫好、測過、直接從該分支建 release 上線，
-    之後從沒含它的主線再建 release 換版，守門隨樹一起不見卻沒人發現。
+    之後從沒含它的主線再建 release 換版，功能隨樹一起不見卻沒人發現。
     runner 可注入（測試用）：收 (argv, cwd) 回傳帶 returncode 的結果。"""
     rel_dir = os.path.join(_releases(root), release_id)
-    src = os.path.join(rel_dir, "jet", "sched_source.py")
-    try:
-        with open(src, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        raise GuardError(f"拒絕換版到 {release_id}：找不到 {src}，無法確認合入守門")
-    if GUARD_SYMBOL not in text:
-        raise GuardError(f"拒絕換版到 {release_id}：jet/sched_source.py 沒有 {GUARD_SYMBOL}（合入守門不在這棵樹裡）")
-    if not os.path.isfile(os.path.join(rel_dir, "tests", "test_queue_guard.py")):
-        raise GuardError(f"拒絕換版到 {release_id}：缺 {GUARD_TEST}（守門的迴歸測試不在這棵樹裡）")
+    features = _required_features(rel_dir, release_id)
+    text = _jet_py_text(rel_dir)
+    for name, symbol, testpath in features:
+        if symbol not in text:
+            raise GuardError(f"拒絕換版到 {release_id}：必填功能 {name} 的函式或設定鍵 {symbol} 不在 jet/ 裡（這棵樹缺 {name}）")
+        if not os.path.isfile(os.path.join(rel_dir, testpath)):
+            raise GuardError(f"拒絕換版到 {release_id}：必填功能 {name} 缺測試檔 {testpath}（不在這棵樹裡）")
     if runner is None:
         def runner(argv, cwd):                                    # 未注入：真的跑
             return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=900)
+    test_args = []
+    for _name, _symbol, testpath in features:
+        if testpath not in test_args:
+            test_args.append(testpath)
     try:
-        res = runner([sys.executable, "-m", "pytest", GUARD_TEST, "-q"], rel_dir)
+        res = runner([sys.executable, "-m", "pytest"] + test_args + ["-q"], rel_dir)
     except Exception as e:
-        raise GuardError(f"拒絕換版到 {release_id}：在該 release 跑守門測試失敗（{e}）")
+        raise GuardError(f"拒絕換版到 {release_id}：在該 release 跑必填功能測試失敗（{e}）")
     if getattr(res, "returncode", 1) != 0:
         tail = ((getattr(res, "stdout", "") or "") + (getattr(res, "stderr", "") or "")).strip()[-500:]
-        raise GuardError(f"拒絕換版到 {release_id}：守門測試在該 release 跑紅了\n{tail}")
+        raise GuardError(f"拒絕換版到 {release_id}：必填功能測試在該 release 跑紅了\n{tail}")
+    for name, _symbol, _testpath in features:
+        print(f"REQUIRED_FEATURE_OK {name}")
     return True
 
 

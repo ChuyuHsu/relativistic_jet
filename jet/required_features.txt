@@ -1,0 +1,6 @@
+# 換版防呆必填功能清單：切版檢查（guard.check_release_guard）改讀這份，不再只認守門一項。
+# 一行一項，空白分隔三欄：功能名、必須存在的函式或設定鍵、必須跑過的測試檔（相對 release 根目錄）。
+# 之後每張卡宣稱上線，同卡把自己加一行；缺任一項（清單缺檔、函式／設定鍵不在、測試檔不在或跑紅）就拒切。
+QUEUE-GUARD _approved_sha_mismatch tests/test_queue_guard.py
+CARD-ORDER lease_groups tests/test_group_order.py
+GATE-QUEUE lease_reservation tests/test_gate_queue.py

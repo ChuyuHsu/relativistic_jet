@@ -107,7 +107,7 @@ python3 -m jet restart --config $JET_HOME/jet.json          # 排隊器自己收
 python3 -m jet rollback --root $JET_HOME                    # 手動退版（current 與 previous 對調）
 ```
 
-換版防呆：`jet deploy` 切 `current` 之前會先驗新 release 樹——必須含合入守門（`jet/sched_source.py` 的 `_approved_sha_mismatch`）與它的迴歸測試（`tests/test_queue_guard.py`），而且這支測試要在該 release 樹裡跑過；缺一或跑紅就拒切（印原因、`current` 不動）。換版腳本也建議在 deploy 前做同一道外置檢查（不要只靠新樹自己的程式：樹裡若連守門都沒有，檢查程式也不在）。`rollback` 不做這道檢查：退回上一版是緊急出口，要能隨時退。
+換版防呆：`jet deploy` 切 `current` 之前會先驗新 release 樹——樹裡的 `jet/required_features.txt` 每行一項（功能名、必須存在的函式或設定鍵、必須跑過的測試檔），目前三項：QUEUE-GUARD（`jet/sched_source.py` 的 `_approved_sha_mismatch`＋`tests/test_queue_guard.py`）、CARD-ORDER（`lease_groups`＋`tests/test_group_order.py`）、GATE-QUEUE（`lease_reservation`＋`tests/test_gate_queue.py`）。清單缺檔、缺任一函式／設定鍵、缺任一測試檔、或測試在該 release 跑紅就拒切（印原因、`current` 不動，過了會逐行印 `REQUIRED_FEATURE_OK <功能名>`）。之後每張卡宣稱上線，同卡把自己加一行進清單。換版腳本也建議在 deploy 前做同一道外置檢查（不要只靠新樹自己的程式：樹裡若連守門都沒有，檢查程式也不在）。`rollback` 不做這道檢查：退回上一版是緊急出口，要能隨時退。
 背景：守門曾經只活在 dev 分支、從該分支建 release 上線之後，又從不含它的主線建 release 換版，守門隨樹一起不見、沒人發現，直到一張未重新放行的新頭被合進主線。防呆就是擋這個形狀。
 
 資料庫有版本號：新版程式可以升級舊資料庫，**舊版程式不會開比它新的資料庫**（會拒絕），

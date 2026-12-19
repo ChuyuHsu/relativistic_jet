@@ -153,6 +153,9 @@ class DeployGuardCheckTest(unittest.TestCase):
         with open(os.path.join(d, "jet", "sched_source.py"), "w", encoding="utf-8") as f:
             f.write("def _approved_sha_mismatch(self, row):\n    return False\n" if with_symbol
                     else "# 沒有守門的舊樹\n")
+        # 切版檢查改讀必填功能清單後，假樹要帶清單（守門那一行）才進得了後面的判法
+        with open(os.path.join(d, "jet", "required_features.txt"), "w", encoding="utf-8") as f:
+            f.write("QUEUE-GUARD _approved_sha_mismatch tests/test_queue_guard.py\n")
         if with_test:
             with open(os.path.join(d, "tests", "test_queue_guard.py"), "w", encoding="utf-8") as f:
                 f.write("# 守門迴歸測試\n")

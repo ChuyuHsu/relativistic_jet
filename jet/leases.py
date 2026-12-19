@@ -17,7 +17,7 @@ ACTIVE = ("waiting", "granted")
 LOW_UTIL = 0.3          # 用量低於三成算多要了核
 LOW_UTIL_MIN_S = 60     # 跑不到這麼久的不評
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-GROUP_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")   # 群組：不透明字串（呼叫端自己定義，如卡號），排隊器只照字串比先後
+GROUP_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")   # 群組：不透明字串（呼叫端自己定義的標籤），排隊器只照字串比先後
 
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
