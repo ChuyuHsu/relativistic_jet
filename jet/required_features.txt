@@ -4,3 +4,11 @@
 QUEUE-GUARD _approved_sha_mismatch tests/test_queue_guard.py
 CARD-ORDER lease_groups tests/test_group_order.py
 GATE-QUEUE lease_reservation tests/test_gate_queue.py
+CFG-DRIFT config_diff tests/test_config.py
+DISK-STARVE disk_worktree_target_ratio tests/test_diskquota.py
+DISK-STARVE2 own_shas tests/test_diskquota.py
+LOG-KEEP LOG_KEEP_S tests/test_jetjobs_logkeep.py
+MAINRED-CLEAR main_red_cleared tests/test_mainred_clear.py
+PUSH-RETRY PUSH_RETRY_DELAYS_S tests/test_gitops.py
+SELFTEST-RESERVE reserve_for_selftest tests/test_selftest_reserve.py
+WT-CLEAN DiskGuard tests/test_wt_batch17.py

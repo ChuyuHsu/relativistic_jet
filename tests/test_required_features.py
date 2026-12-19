@@ -75,5 +75,32 @@ class RequiredFeaturesTest(unittest.TestCase):
             self.assertIn(fn, seen["argv"])
 
 
+class ShippedListTest(unittest.TestCase):
+    """實際出貨的 jet/required_features.txt：v96 已上線各項都要在清單裡，
+    每行的函式或設定鍵在 jet/ 裡找得到、測試檔存在。"""
+
+    EXPECTED = {"QUEUE-GUARD", "CARD-ORDER", "GATE-QUEUE", "CFG-DRIFT", "DISK-STARVE",
+                "DISK-STARVE2", "LOG-KEEP", "MAINRED-CLEAR", "PUSH-RETRY",
+                "SELFTEST-RESERVE", "WT-CLEAN"}
+
+    def test_shipped_list_covers_online_features(self):
+        pkg = os.path.dirname(guard.__file__)
+        rel_root = os.path.dirname(pkg)
+        path = os.path.join(pkg, "required_features.txt")
+        rows = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    rows.append(s.split())
+        names = {r[0] for r in rows}
+        self.assertTrue(self.EXPECTED <= names, f"清單缺：{sorted(self.EXPECTED - names)}")
+        text = guard._jet_py_text(rel_root)
+        for name, symbol, testpath in rows:
+            self.assertIn(symbol, text, f"{name} 的 {symbol} 不在 jet/ 裡")
+            self.assertTrue(os.path.isfile(os.path.join(rel_root, testpath)),
+                            f"{name} 的測試檔 {testpath} 不存在")
+
+
 if __name__ == "__main__":
     unittest.main()
