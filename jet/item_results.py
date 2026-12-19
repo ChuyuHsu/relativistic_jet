@@ -13,7 +13,8 @@
 批本身不重試，不影響該輪判定，永不拋錯。
 
 送出搬出主迴圈（ItemResultsSender）：主迴圈只把這輪紅項丟進記憶體佇列就返回，一條背景 daemon 執行緒照順序送；
-佇列最多 PENDING_MAX_ROUNDS 輪，滿了丟最舊一輪印 ITEM_RESULTS pending_drop。不寫檔：jet 重啟時佇列裡沒送的會丟（明講接受）。
+佇列最多 PENDING_MAX_ROUNDS 輪，滿了丟最舊一輪印 ITEM_RESULTS pending_drop，並記旗標：背景執行緒下一次送任何東西前
+先補送一筆記號列（成功印 ITEM_RESULTS drop_marker_ok、清旗標；失敗照記號列規則、旗標留著）。不寫檔：jet 重啟時佇列裡沒送的會丟（明講接受）。
 """
 import collections
 import logging
@@ -205,17 +206,43 @@ def _post_marker(post, url: str, marker: Dict[str, Any], timeout: float, headers
     return False
 
 
+def send_marker(marker: Dict[str, Any], base_url: Optional[str], token_file: str = "",
+                poster: Optional[Callable[..., None]] = None, timeout: float = POST_TIMEOUT_S,
+                sleep: Callable[[float], None] = time.sleep) -> bool:
+    """單送一筆記號列（照 3b 記號列規則：最多 MARKER_ATTEMPTS 次，仍失敗印 marker_fail）。永不拋錯。"""
+    try:
+        if not base_url:
+            raise _notify.NotifyError("沒有看板網址（jobs/source 都沒設）")
+        headers: Dict[str, str] = {}
+        if token_file:
+            headers["Authorization"] = "Bearer " + _notify.read_token(token_file)
+        post = poster or _notify.post_json
+        url = str(base_url).rstrip("/") + "/api/item-results"
+    except Exception as e:
+        log.warning(f"ITEM_RESULTS marker_fail tries=0 why={_why(e)}")
+        return False
+    return _post_marker(post, url, marker, timeout, headers, sleep)
+
+
 class ItemResultsSender:
     """背景送逐項結果：submit 只丟佇列（不碰網路、立刻返回），一條 daemon 執行緒照順序呼叫 post_item_results。
     執行緒只碰自己的佇列與 HTTP；送出端例外吞掉印一行 ITEM_RESULTS worker_error，執行緒照跑；
     萬一執行緒還是死了，下一次 submit 重開並印 ITEM_RESULTS worker_restart。"""
 
-    def __init__(self, max_rounds: int = PENDING_MAX_ROUNDS):
+    def __init__(self, max_rounds: int = PENDING_MAX_ROUNDS, sleep: Callable[[float], None] = time.sleep):
         self.max_rounds = max(1, int(max_rounds))
+        self._sleep = sleep
+        # 佇列滿丟過一輪的記號（第 8 節）：下一次送任何東西前先送這筆記號列，成功才清；失敗照記號列規則重試、留著
+        self._drop_marker: Optional[Dict[str, Any]] = None
         self._q: "collections.deque[Dict[str, Any]]" = collections.deque()
         self._cv = threading.Condition()
         self._busy = False
         self._thread: Optional[threading.Thread] = None
+
+    def drop_pending(self) -> bool:
+        """有沒有「丟過一輪、記號列還沒送成功」的旗標。"""
+        with self._cv:
+            return self._drop_marker is not None
 
     def alive(self) -> bool:
         t = self._thread
@@ -240,6 +267,7 @@ class ItemResultsSender:
                 self._q.append({"rows": reds, "base_url": base_url, "token_file": token_file, "poster": poster})
                 while len(self._q) > self.max_rounds:
                     old = self._q.popleft()
+                    self._drop_marker = incomplete_marker(old["rows"])   # 丟掉的那輪留記號（多次丟留最新一輪的）
                     log.warning(f"ITEM_RESULTS pending_drop n={len(old['rows'])}")
                 self._cv.notify_all()
             return True
@@ -268,7 +296,15 @@ class ItemResultsSender:
                 job = self._q.popleft()
                 self._busy = True
             try:
-                post_item_results(job["rows"], job["base_url"], job["token_file"], poster=job["poster"])
+                with self._cv:
+                    marker = self._drop_marker
+                if marker is not None:   # 先補丟掉那輪的記號列，再送這輪
+                    if send_marker(marker, job["base_url"], job["token_file"], poster=job["poster"], sleep=self._sleep):
+                        with self._cv:
+                            if self._drop_marker is marker:
+                                self._drop_marker = None
+                        log.info("ITEM_RESULTS drop_marker_ok")
+                post_item_results(job["rows"], job["base_url"], job["token_file"], poster=job["poster"], sleep=self._sleep)
             except Exception as e:
                 log.warning(f"ITEM_RESULTS worker_error why={_why(e)}")   # 吞掉，執行緒照跑
             finally:

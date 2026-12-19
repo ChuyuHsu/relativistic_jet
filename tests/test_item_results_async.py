@@ -10,6 +10,7 @@ from unittest import mock
 
 from jet import config, db, item_results, store
 from jet.executor import JobResult
+from jet.notify import NotifyError
 from jet.scheduler import Scheduler
 from tests.fakes import FakeExecutor, FakeRepo
 from tests.test_item_results import ItemsExecutor
@@ -120,7 +121,70 @@ class SenderQueue(unittest.TestCase):
             self.release.set()
             self.assertTrue(s.wait_idle(10))
         self.assertIn("WARNING:jet:ITEM_RESULTS pending_drop n=1", cm.output)
-        self.assertEqual([b[0]["commit_sha"] for b in self.sent], ["r0", "r2", "r3", "r4"])   # 照順序送，最舊的 r1 丟掉
+        # 照順序送，最舊的 r1 丟掉；第 8 節起丟掉那輪先補一筆記號列（commit 同 r1）再送 r2
+        self.assertEqual([(b[0]["commit_sha"], b[0]["result_name"]) for b in self.sent],
+                         [("r0", "r0"), ("r1", "ITEM_RESULTS_INCOMPLETE"), ("r2", "r0"), ("r3", "r0"), ("r4", "r0")])
+        self.assertFalse(s.drop_pending())
+
+    def test_8_four_rounds_unsent_then_first_post_after_recovery_is_marker(self):
+        """第 8 節：連續 4 輪送不出（佇列滿丟 1 輪）→ 看板恢復後第一筆送出的是記號列、旗標清掉。"""
+        state = {"down": True}
+        log_posts = []
+
+        def poster(url, payload, timeout, headers):
+            self.entered.set()
+            self.release.wait(30)                       # 第 1 輪卡在送出中，好讓後面幾輪排滿佇列
+            log_posts.append((state["down"], payload["items"]))
+            if state["down"]:
+                raise NotifyError("送不出去：timed out")
+
+        s = item_results.ItemResultsSender(sleep=lambda x: None)
+        with self.assertLogs("jet", level="INFO") as cm:
+            s.submit(red_rows(1, "q1"), "https://board.example", "", poster)
+            self.assertTrue(self.entered.wait(5))
+            for k in range(2, 6):                       # q2..q5 排隊：佇列只留 3 輪，q2 被丟
+                s.submit(red_rows(1, f"q{k}"), "https://board.example", "", poster)
+            self.assertTrue(s.drop_pending())
+            self.release.set()                          # 看板仍掛著：q1、q3、q4、q5 全送不出（連續 4 輪）
+            self.assertTrue(s.wait_idle(10))
+            self.assertTrue(s.drop_pending())           # 記號列也沒送成，旗標留著
+            self.assertFalse([1 for down, _ in log_posts if not down])
+            state["down"] = False                       # 看板恢復，下一輪
+            s.submit(red_rows(1, "q6"), "https://board.example", "", poster)
+            self.assertTrue(s.wait_idle(10))
+        after = [items for down, items in log_posts if not down]
+        self.assertEqual(after[0], [item_results.incomplete_marker(red_rows(1, "q2"))])   # 恢復後第一筆＝丟掉那輪的記號列
+        self.assertEqual([b[0]["commit_sha"] for b in after[1:]], ["q6"])
+        self.assertFalse(s.drop_pending())
+        self.assertIn("WARNING:jet:ITEM_RESULTS pending_drop n=1", cm.output)
+        self.assertIn("INFO:jet:ITEM_RESULTS drop_marker_ok", cm.output)
+
+    def test_8b_marker_fails_flag_kept_and_retried_next_round(self):
+        """第 8 節：記號列送失敗照記號列規則重試（3 次）、旗標留著，下一輪送東西前再補。"""
+        s = item_results.ItemResultsSender(sleep=lambda x: None)
+        gate = threading.Event()
+        calls = []
+        state = {"down": True}
+
+        def poster(url, payload, timeout, headers):
+            gate.wait(30)
+            calls.append((state["down"], payload["items"][0]["result_name"]))
+            if state["down"]:
+                raise NotifyError("對方回 503")
+
+        with self.assertLogs("jet", level="INFO") as cm:
+            for k in range(1, 6):                       # 執行緒卡在 g1，g2 被擠掉
+                s.submit(red_rows(1, f"g{k}"), "https://board.example", "", poster)
+            gate.set()
+            self.assertTrue(s.wait_idle(10))
+            self.assertTrue(s.drop_pending())           # 看板一直壞：記號列沒送成，旗標留著
+            self.assertTrue(any("ITEM_RESULTS marker_fail tries=3" in m for m in cm.output))
+            state["down"] = False
+            s.submit(red_rows(1, "g6"), "https://board.example", "", poster)
+            self.assertTrue(s.wait_idle(10))
+        ok_calls = [name for down, name in calls if not down]
+        self.assertEqual(ok_calls, ["ITEM_RESULTS_INCOMPLETE", "r0"])   # 恢復後先補記號列，再送 g6
+        self.assertFalse(s.drop_pending())
 
     def test_no_reds_not_queued(self):
         s = item_results.ItemResultsSender()
