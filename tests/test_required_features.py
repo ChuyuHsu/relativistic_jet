@@ -88,13 +88,20 @@ class ShippedListTest(unittest.TestCase):
         rel_root = os.path.dirname(pkg)
         path = os.path.join(pkg, "required_features.txt")
         rows = []
+        wt_lines = []
         with open(path, encoding="utf-8") as f:
             for line in f:
                 s = line.strip()
                 if s and not s.startswith("#"):
-                    rows.append(s.split())
+                    rows.append(s.split()[:3])   # 行尾可帶註記（# 起），只取前三欄
+                    if s.split()[0] == "WT-CLEAN":
+                        wt_lines.append(s)
         names = {r[0] for r in rows}
         self.assertTrue(self.EXPECTED <= names, f"清單缺：{sorted(self.EXPECTED - names)}")
+        # WT-CLEAN 符號與 DISK-STARVE 共用（Opus High 12-19 裁定）：必跑測試須為其自己的測試檔，行尾須註明靠測試把關
+        self.assertEqual(len(wt_lines), 1)
+        self.assertEqual(wt_lines[0].split()[2], "tests/test_wt_batch17.py")
+        self.assertIn("靠測試把關", wt_lines[0])
         text = guard._jet_py_text(rel_root)
         for name, symbol, testpath in rows:
             self.assertIn(symbol, text, f"{name} 的 {symbol} 不在 jet/ 裡")

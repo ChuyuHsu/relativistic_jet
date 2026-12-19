@@ -11,4 +11,4 @@ LOG-KEEP LOG_KEEP_S tests/test_jetjobs_logkeep.py
 MAINRED-CLEAR main_red_cleared tests/test_mainred_clear.py
 PUSH-RETRY PUSH_RETRY_DELAYS_S tests/test_gitops.py
 SELFTEST-RESERVE reserve_for_selftest tests/test_selftest_reserve.py
-WT-CLEAN DiskGuard tests/test_wt_batch17.py
+WT-CLEAN DiskGuard tests/test_wt_batch17.py # 符號與 DISK-STARVE 共用，靠測試把關
