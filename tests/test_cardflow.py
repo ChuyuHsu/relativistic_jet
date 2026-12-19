@@ -247,7 +247,9 @@ class StateEvents(CF):
         self.appr("a")                                            # 重新送審、放行新版本
         self.go(until=lambda: self.merged() == {"a"})
 
-    def test_pure_rebase_keeps_approval_no_superseded_no_retest_needed(self):
+    def test_pure_rebase_keeps_approval_but_merge_needs_new_approval(self):
+        # 合併守門新規則：純 rebase 內容一樣，放行不失效（不發 superseded、可照測）；
+        # 但要合的版本必須就是放行版本，頭換了就先擋住、重新放行目前版本才合。
         self.mk()
         self.repo.add("a"); self.appr("a")
         self.go(until=lambda: self.state("a") in ("selftest_green", "queued", "batching"))
@@ -255,6 +257,10 @@ class StateEvents(CF):
         self.tick(3)
         self.assertEqual(self.events("superseded", "a"), [])
         self.assertTrue(store.is_approved(self.con, "a", self.row("a")["content_id"]))
+        self.go(until=lambda: self.state("a") == "queued")
+        self.go(10)
+        self.assertNotEqual(self.state("a"), "merged")           # 頭不是放行版本：留待處理，不合
+        self.appr("a")                                           # 重新送審、放行目前版本
         self.go(until=lambda: self.merged() == {"a"})
 
     def test_unresolvable_approved_sha_that_is_remote_tip_or_before_first_scan_is_not_superseded(self):
@@ -273,17 +279,22 @@ class StateEvents(CF):
                 self.assertEqual(self.s._judge_approved(row, "a-9"), "unknown")
         self.assertEqual(self.events("superseded", "a"), [])
 
-    def test_rejected_then_pure_rebase_goes_back_with_same_approved_sha(self):
+    def test_rejected_then_pure_rebase_goes_back_but_merge_needs_new_approval(self):
+        # 撞檔退回後純 rebase 內容沒變：照測、照排隊；但合入要目前版本是放行版本（新頭未審不合）。
         self.mk()
         self.repo.add("a", conflict_main=True); self.appr("a")
         self.go(until=lambda: self.state("a") == "rejected")
         self.repo.push_new("a", conflict_main=False)              # 重新接到最新主線，內容沒變
         self.tick(1)
         self.ent("a", None, "a-1")                               # 看板上仍是原本的放行版本
-        self.go(until=lambda: self.merged() == {"a"})
+        self.go(until=lambda: self.state("a") == "queued")
+        self.go(10)
+        self.assertNotEqual(self.state("a"), "merged")
         pushed = self.events("pushed", "a")
         self.assertTrue(pushed and pushed[-1]["approved_sha"] == "a-1")
         self.assertEqual(self.events("superseded", "a"), [])
+        self.appr("a")                                           # 放行目前版本後才合
+        self.go(until=lambda: self.merged() == {"a"})
 
     def test_rebase_that_changed_own_part_needs_new_approval(self):
         self.mk()
@@ -353,6 +364,7 @@ class StateEvents(CF):
         self.tick(3)
         self.assertEqual(self.events("superseded", "b"), [])
         self.assertTrue(store.is_approved(self.con, "b", self.row("b")["content_id"]))
+        self.ent("b", "a", self.sha("b"))                        # 子卡新頭也要重新放行才合（合併守門）
         self.go(until=lambda: self.merged() == {"a", "b"})
 
     def test_parent_content_changed_child_goes_back_to_waiting(self):

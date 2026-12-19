@@ -97,10 +97,10 @@ export async function handleHook(req, env, ctx) {
       }
       if (kind === 'workflow_status') {   // 排隊器回報：{mode, loop:{state,last_run_at,last_result,main_sha,failed_items,culprit,next_run_at,...}}；整份取代，不需要對應到卡
         if (!['gate_batch', 'direct_merge'].includes(e.mode)) { stale++; hl(e, 'workflow_status 的 mode 要是 gate_batch 或 direct_merge'); return; }
-        const blk = e.blocked && e.blocked.blocked === 'disk' ? {   // blocked: disk：超額又有單在排、等太久還不派單（用量／額度／等了幾分鐘／刪不掉名單）；恢復時排隊器回 null 就清掉
-          blocked: 'disk', usage_mb: Number(e.blocked.usage_mb) || null, quota_mb: Number(e.blocked.quota_mb) || null,
+        const blk = e.blocked && e.blocked.blocked ? {   // blocked（任一原因，排隊器 disk 超額是 blocked:'disk'）：原因／用量／額度／等了幾分鐘／刪不掉名單（含分支與大小）；恢復派單時排隊器回 null 就清掉
+          blocked: String(e.blocked.blocked).slice(0, 40), usage_mb: Number(e.blocked.usage_mb) || null, quota_mb: Number(e.blocked.quota_mb) || null,
           waited_min: Number(e.blocked.waited_min) || 0,
-          undeletable: (Array.isArray(e.blocked.undeletable) ? e.blocked.undeletable : []).slice(0, 20).map(u => ({ path: String((u && u.path) || u || '').slice(0, 200), reason: String((u && u.reason) || '').slice(0, 120) })),
+          undeletable: (Array.isArray(e.blocked.undeletable) ? e.blocked.undeletable : []).slice(0, 20).map(u => ({ path: String((u && u.path) || u || '').slice(0, 200), reason: String((u && u.reason) || '').slice(0, 120), branch: String((u && u.branch) || '').slice(0, 120), size_mb: (u && Number(u.size_mb)) || null })),
         } : null;
         let val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk });
         while (val.length > 4000 && blk && blk.undeletable.length) { blk.undeletable.pop(); val = JSON.stringify({ mode: e.mode, loop: e.loop && typeof e.loop === 'object' ? e.loop : null, blocked: blk }); }
@@ -289,6 +289,13 @@ export async function handleHook(req, env, ctx) {
         patch(card, { last_result: JSON.stringify(res) });
       }
       logEv(card.id, `${kind}${to ? ` → ${to}` : ''}${detail ? `：${detail}` : ''}`);
+      // 稽核（不擋合入）：merged 事件帶的 commit 不是卡上放行版本 → 另記一筆告警事件＋通知管理者，讓巡檢一眼看到。
+      // 比的是 commit 欄位（分支頭），不是事件的 approved_sha（那欄全程是舊放行版，比了會假綠）。
+      if (kind === 'merged' && card.approved_commit && e.commit && !sameCommit(String(e.commit), card.approved_commit)) {
+        const note = `稽核告警：merged 的 commit ${String(e.commit).slice(0, 12)} 不是放行版本 ${String(card.approved_commit).slice(0, 12)}（事後稽核，不擋合入）`;
+        logEv(card.id, note);
+        post(admins.length ? admins : [card.owner_thread || ''], card, 'queue_error', branch, note);
+      }
       if (kind === 'merged') await closeWaiting(card);
       // 通知：被排隊器退回、內容變了 → 領卡的開發者；暫停、父卡擋住 → 管理者
       if (ADMIN_KINDS.has(kind)) post(admins.length ? admins : [card.owner_thread || ''], card, kind, branch, detail);

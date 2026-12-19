@@ -107,6 +107,9 @@ python3 -m jet restart --config $JET_HOME/jet.json          # 排隊器自己收
 python3 -m jet rollback --root $JET_HOME                    # 手動退版（current 與 previous 對調）
 ```
 
+換版防呆：`jet deploy` 切 `current` 之前會先驗新 release 樹——必須含合入守門（`jet/sched_source.py` 的 `_approved_sha_mismatch`）與它的迴歸測試（`tests/test_queue_guard.py`），而且這支測試要在該 release 樹裡跑過；缺一或跑紅就拒切（印原因、`current` 不動）。換版腳本也建議在 deploy 前做同一道外置檢查（不要只靠新樹自己的程式：樹裡若連守門都沒有，檢查程式也不在）。`rollback` 不做這道檢查：退回上一版是緊急出口，要能隨時退。
+背景：守門曾經只活在 dev 分支、從該分支建 release 上線之後，又從不含它的主線建 release 換版，守門隨樹一起不見、沒人發現，直到一張未重新放行的新頭被合進主線。防呆就是擋這個形狀。
+
 資料庫有版本號：新版程式可以升級舊資料庫，**舊版程式不會開比它新的資料庫**（會拒絕），
 所以升級過結構之後要退版，先還原升級前的備份。換設定檔不用重啟：新設定先檢查格式，壞的不載、沿用舊的。
 
@@ -267,5 +270,5 @@ du -sh $JET_HOME/work/mirror.git; ls -la $JET_HOME/work/mirror.git/objects/pack 
 - `idle_globs` 的目錄還要過兩關才算候選：不在 `idle_exclude` 底下；往上 `idle_owner_up` 層的主人目錄裡 `idle_marker` 的檔全在（碟上有別的專案時用來確認是自己的檢出）。
 - 不動的：資料庫裡排隊中／執行中工作的目錄、有活行程 cwd 或指令列指到的目錄（`idle_globs` 往上 `idle_owner_up` 層一起看）、`min_age_seconds` 內有人改過的目錄。
 - 用量（`measure_paths` 的 du 總和）超過 `quota_mb`，或整顆碟剩不到 `floor_free_mb`，就不開新工作、看板單先等清理。狀態在 `/api/state` 的 `disk`。
-- 第二階段（快取清完還是超額才跑）：`worktree_globs` 是可整棵刪的 worktree 目錄（glob，路徑要在 `measure_paths` 底下才算得到用量；排隊器自己的 `work/wt` 仍歸第一階段、`worktree_exclude`／`idle_exclude` 內的都不刪）。五個條件全過才刪：不在租約／排隊工作裡、沒有活行程 cwd 或指令列指到它、超過 `worktree_min_age_seconds`（預設 86400＝24 小時）沒有任何檔案改動、`git status` 乾淨、目前分支沒有未推上遠端的提交（有 upstream 看 upstream；沒 upstream 看 `worktree_remote`／分支的遠端分支；都沒有就當未推）。從最舊（最新改動最久以前）的刪起，刪到用量降到 `quota_mb × worktree_target_ratio`（預設 0.95）就停。有改動或有未推提交的一律不刪，連同其他沒過條件的原因列在「刪不掉的名單」印到 log，並放在狀態的 `undeletable_worktrees`。刪除先走 `git worktree remove --force` 登記才刪得掉，不行再整棵刪目錄。
-- 清不下去要叫：用量超過額度、又有單在排隊、等超過 `blocked_after_seconds`（預設 600＝10 分鐘）還不派新單時，狀態出現 `blocked: disk`，含 `usage_mb`、`quota_mb`、`waited_min`（等了幾分鐘）、`undeletable`（刪不掉名單）。這份資訊在排隊器 `/status` 的 `scheduler.disk.blocked`，也隨 `workflow_status` 事件送到看板、由 `/api/workflow` 的 `blocked` 欄位回；用量降回額度內（恢復派單）就自動清掉。不要用放寬額度或不看額度來消掉它。
+- 第二階段（快取清完還是超額才跑）：`worktree_globs` 是可整棵刪的 worktree 目錄（glob，路徑要在 `measure_paths` 底下才算得到用量；排隊器自己的 `work/wt` 仍歸第一階段、`worktree_exclude`／`idle_exclude` 內的都不刪）。五個條件全過才刪：不在租約／排隊工作裡、沒有活行程 cwd 或指令列指到它、超過 `worktree_min_age_seconds`（預設 86400＝24 小時）沒有任何檔案改動、`git status` 乾淨、目前分支沒有未推上遠端的提交（有 upstream 看 upstream；沒 upstream 看 `worktree_remote`／分支的遠端分支；都沒有就當未推）。「沒推」有兩種豁免、其餘照舊：未推提交全部是排隊器自己產的（狀態檔快照裡的 sha，或作者與提交者都是排隊器身分建立的提交，不看提交訊息），或 `git cherry` 對遠端版本全 `-`（內容已在遠端）。從最舊（最新改動最久以前）的刪起，刪到用量降到 `quota_mb × worktree_target_ratio`（預設 0.95；開發機設定 0.85）就停。有改動或有未推提交的一律不刪，連同其他沒過條件的原因、分支名與大小列在「刪不掉的名單」印到 log，並放在狀態的 `undeletable_worktrees`。刪除先走 `git worktree remove --force` 登記才刪得掉，不行再整棵刪目錄。刪之前目錄若已不在（例如被外部每日腳本刪了），當成已清、不報錯。
+- 清不下去要叫：用量超過額度、又有單在排隊、等超過 `blocked_after_seconds`（預設 600＝10 分鐘）還不派新單時，狀態出現 `blocked: disk`，含 `usage_mb`、`quota_mb`、`waited_min`（等了幾分鐘）、`undeletable`（刪不掉名單）。這份資訊在排隊器 `/status` 的 `scheduler.disk.blocked`，也隨 `workflow_status` 事件送到看板、由 `/api/workflow` 的 `blocked` 欄位回（任一原因都收、名單帶分支與大小）；看板網頁頂端另有一行紅字（`/api/workflow` 第一個欄位 `blocked_alert`：原因、幾分鐘、刪不掉名單前 5 棵），blocked 持續滿 20 分鐘才出現。用量降回額度內（恢復派單）就自動清掉、紅字也消失。不要用放寬額度或不看額度來消掉它。

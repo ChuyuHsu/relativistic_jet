@@ -366,6 +366,24 @@ test('審計②：merged 事件一律接受（不看放行版本與重測計數�
   assert.equal(r.applied, 1); assert.equal(await stageOf(e, 'c1'), 'merged');
 });
 
+test('稽核：merged 的 commit 不等放行版本 → 另記告警事件（不擋合入）', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'admin-1' }); await approved(e, 'c1');        // 放行版本＝SHA
+  const r = await (await ev(e, 'c1', { kind: 'merged', commit: SHA2, approved_sha: SHA })).json();
+  assert.equal(r.applied, 1); assert.equal(await stageOf(e, 'c1'), 'merged');    // 照常接受，不擋
+  const notes = (await e.DB.prepare("SELECT note FROM events WHERE card_id='c1' AND note LIKE '稽核告警%'").all()).results;
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].note, /不是放行版本/);
+  const box = (await e.DB.prepare("SELECT owner_thread,kind FROM outbox WHERE kind='queue_error' AND card_id='c1'").all()).results;
+  assert.equal(box.length, 1); assert.equal(box[0].owner_thread, 'admin-1');     // 通知管理者看得到
+});
+
+test('稽核：merged 的 commit 等於放行版本 → 沒有告警', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'admin-1' }); await approved(e, 'c1');
+  await ev(e, 'c1', { kind: 'merged', commit: SHA, approved_sha: SHA });
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM events WHERE note LIKE '稽核告警%'").first()).n, 0);
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM outbox WHERE kind='queue_error'").first()).n, 0);
+});
+
 test('審計③：併發送審／放行，輸家 409，放行版本永遠等於送審版本', async () => {
   const e = mkenv(); await claim(e, 'c1'); await act(e, 'c1', 'submit', { commit: SHA, actor: 'w' });
   const [a, b] = await Promise.all([act(e, 'c1', 'approve', { commit: SHA, actor: 'rev' }), act(e, 'c1', 'submit', { commit: SHA2, actor: 'w' })]);
@@ -877,6 +895,31 @@ test('blocked: disk：workflow_status 帶超額告警，/api/workflow 看得到�
   assert.equal(w.blocked.undeletable[0].path, '/x/wt_a');
   await hook(e, [{ id: 'bd2', kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'idle' }, blocked: null }]);   // 恢復派單：清掉
   w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked, null);
+});
+
+test('blocked 頂端紅字：滿 20 分才出現（任一原因、原因／幾分鐘／前 5 棵）、恢復就消失', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'adm' });
+  const und = [1, 2, 3, 4, 5, 6].map(i => ({ path: `/x/wt_${i}`, reason: '未推上遠端', branch: `dev/b${i}`, size_mb: 100 * i }));
+  const send = blocked => hook(e, [{ id: 'ba' + Math.random(), kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'idle' }, blocked }]);
+  await send({ blocked: 'disk', usage_mb: 300, quota_mb: 100, waited_min: 12, undeletable: und });
+  let w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked_alert, null);                                   // 還沒滿 20 分鐘：紅字不出現
+  assert.equal(w.blocked.blocked, 'disk');
+  assert.deepEqual([w.blocked.undeletable[0].branch, w.blocked.undeletable[0].size_mb], ['dev/b1', 100]);
+  await send({ blocked: 'disk', usage_mb: 300, quota_mb: 100, waited_min: 25, undeletable: und });
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(Object.keys(w)[0], 'blocked_alert');                      // 頂端第一個欄位
+  assert.match(w.blocked_alert, /blocked: disk 持續 25 分鐘/);
+  assert.match(w.blocked_alert, /用量 300 MB／額度 100 MB/);
+  assert.match(w.blocked_alert, /\/x\/wt_5（dev\/b5） 約500MB/);
+  assert.doesNotMatch(w.blocked_alert, /wt_6/);                          // 只列前 5 棵
+  await send({ blocked: 'queue', waited_min: 30, undeletable: [] });     // 任一原因（不只 disk）
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.match(w.blocked_alert, /blocked: queue 持續 30 分鐘/);
+  await send(null);                                                      // 恢復派單：消失
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked_alert, null);
   assert.equal(w.blocked, null);
 });
 

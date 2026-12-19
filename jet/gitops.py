@@ -66,6 +66,8 @@ class Repo(Protocol):
     def list_branches(self) -> Dict[str, str]:
         """符合 branch_patterns 的遠端分支 → head sha。"""
     def main_sha(self) -> str: ...
+    def remote_branch_sha(self, branch: str) -> Optional[str]:
+        """遠端分支現在的頭（rev-parse origin/<分支>）；不存在回 None。合入當下現場比對用。"""
     def content_id(self, branch_sha: str, base_sha: str) -> str:
         """分支相對 base 的內容指紋（patch-id）；重疊到新 main 不變。
         堆疊分支的 base 是父分支的 head，父合入後重算（相對 main）應該相同。"""
@@ -426,6 +428,9 @@ class GitRepo:
         if plain == used_mb:
             return None
         return self._merge_tree(tip, branch_sha, plain)
+
+    def remote_branch_sha(self, branch: str) -> Optional[str]:
+        return self._ref_sha(branch)
 
     def _ref_sha(self, branch: str) -> Optional[str]:
         r = self._git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}", check=False)
