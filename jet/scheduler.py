@@ -1082,10 +1082,6 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                                             poster=getattr(self, "item_results_poster", None))
         except Exception as e:
             log.warning("ITEM_RESULTS post_fail n=0 why=%s", " ".join(str(e).split())[:200])
-            try:
-                print(f"ITEM_RESULTS post_fail n=0 why={' '.join(str(e).split())[:200]}", flush=True)
-            except Exception:
-                pass
 
     def _store_items(self, rid, res, base: Set[str]):
         """紅項寫進 run_items（通知與看板要看）；本來就紅的（已知紅）標成 known，不算這條分支的。"""

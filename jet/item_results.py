@@ -119,10 +119,5 @@ def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token
         post(str(base_url).rstrip("/") + "/api/item-results", {"items": rows}, timeout, headers)
         return True
     except Exception as e:
-        line = _fail_line(n, e)
-        log.warning(line)
-        try:
-            print(line, flush=True)
-        except Exception:
-            pass
+        log.warning(_fail_line(n, e))   # 只印一行（jet 的 log），不影響判定、不重試
         return False

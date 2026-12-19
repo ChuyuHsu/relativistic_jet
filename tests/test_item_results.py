@@ -1,10 +1,8 @@
 """逐項結果送看板：報告解析、列組裝、送出失敗只印一行不擋判定。"""
-import io
 import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 from types import SimpleNamespace
 
 from jet import config, db, executor, item_results, store
@@ -96,11 +94,12 @@ class Post(unittest.TestCase):
         def poster(url, payload, timeout, headers):
             raise NotifyError("對方回 500")
 
-        buf = io.StringIO()
-        with redirect_stdout(buf):
+        with self.assertLogs("jet", level="WARNING") as cm:
             ok = item_results.post_item_results([{"item": "a"}, {"item": "b"}], "https://board.example", poster=poster)
         self.assertFalse(ok)
-        self.assertEqual(buf.getvalue().strip(), "ITEM_RESULTS post_fail n=2 why=對方回 500")
+        lines = [m for m in cm.output if "ITEM_RESULTS post_fail" in m]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("ITEM_RESULTS post_fail n=2 why=對方回 500", lines[0])
 
 
 class ItemsExecutor(FakeExecutor):
@@ -153,15 +152,13 @@ class SchedulerPost(unittest.TestCase):
             raise NotifyError("對方回 500")
 
         self.s.item_results_poster = poster
-        buf = io.StringIO()
-        with redirect_stdout(buf):
+        with self.assertLogs("jet", level="WARNING") as cm:
             self.go(10)
         row = store.get_branch(self.con, "a")
         self.assertEqual(row["state"], "rejected")   # 判定照舊：自測紅被退回
         self.assertIn("t1", row["reject_reason"])
         self.assertTrue(calls)
-        self.assertIn("ITEM_RESULTS post_fail n=", buf.getvalue())
-        self.assertIn("why=對方回 500", buf.getvalue())
+        self.assertTrue(any("ITEM_RESULTS post_fail n=" in m and "why=對方回 500" in m for m in cm.output), cm.output)
 
 
 if __name__ == "__main__":
