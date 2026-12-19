@@ -1120,7 +1120,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             if not base:
                 return                      # 沒接看板就不送，不洗 log
             _item_results.post_item_results(rows, base, token_file,
-                                            poster=getattr(self, "item_results_poster", None))
+                                            poster=getattr(self, "item_results_poster", None),
+                                            pending_path=os.path.join(self.cfg.state_dir, _item_results.PENDING_FILE))
         except Exception as e:
             log.warning("ITEM_RESULTS post_fail n=0 why=%s", " ".join(str(e).split())[:200])
 

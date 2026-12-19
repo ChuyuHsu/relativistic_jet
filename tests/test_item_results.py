@@ -3,10 +3,11 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
-from jet import config, db, executor, item_results, store
+from jet import config, db, executor, item_results, notify, store
 from jet.executor import JobResult
 from jet.notify import NotifyError
 from jet.scheduler import Scheduler
@@ -210,6 +211,131 @@ class PostBatches(unittest.TestCase):
         self.assertEqual(calls, [item_results.ITEM_RESULTS_BATCH_MAX])
 
 
+class BoardDown(unittest.TestCase):
+    """看板整個掛掉（Opus High 12-19 16:25 補裁定第 5 節）：總時限 15 秒、剩下的批不送、記號列只試一次、
+    沒送出的紅項＋記號列存待送檔，下一次呼叫先補送。"""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.addCleanup(self.t.cleanup)
+        self.pending = os.path.join(self.t.name, "st", item_results.PENDING_FILE)
+        self.now = [0.0]
+
+    def clock(self):
+        return self.now[0]
+
+    def reds(self, n, tag="a"):
+        return [{"item": f"{tag}{k}", "result_name": f"r{k}", "status": "fail", "source": "bg_gate", "branch": "main",
+                 "commit_sha": tag, "created_at": 5} for k in range(n)]
+
+    def down_poster(self, calls):
+        def poster(url, payload, timeout, headers):   # 連不上：等滿逾時才失敗（最壞情況）
+            calls.append((len(payload["items"]), timeout))
+            self.now[0] += timeout
+            raise NotifyError("送不出去：timed out")
+        return poster
+
+    def pending_rows(self):
+        with open(self.pending, encoding="utf-8") as f:
+            return [r for rnd in json.load(f)["rounds"] for r in rnd]
+
+    def test_1_board_down_400_reds_returns_within_15s_and_pends_401(self):
+        calls = []
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(self.reds(400), "https://board.example", poster=self.down_poster(calls),
+                                                pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+        self.assertFalse(ok)
+        self.assertLessEqual(self.now[0], item_results.TOTAL_BUDGET_S)       # 一次呼叫 ≤15 秒
+        self.assertEqual(item_results.TOTAL_BUDGET_S, 15.0)
+        self.assertEqual([c[0] for c in calls], [40, 1])                      # 第 1 批沒回應→剩下 9 批不送、記號列只試一次
+        rows = self.pending_rows()
+        self.assertEqual(len(rows), 401)
+        self.assertEqual(rows[:400], self.reds(400))
+        self.assertEqual(rows[-1]["result_name"], "ITEM_RESULTS_INCOMPLETE")
+        self.assertIn("WARNING:jet:ITEM_RESULTS board_down sent=0/10 pending=401", cm.output)
+        self.assertFalse(any("post_fail batch=" in m for m in cm.output))
+
+    def test_1b_real_connection_refused_is_fast(self):
+        rows = self.reds(400)
+        t0 = time.monotonic()
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(rows, "http://127.0.0.1:9", pending_path=self.pending, sleep=lambda s: None)
+        self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, item_results.TOTAL_BUDGET_S)
+        self.assertEqual(len(self.pending_rows()), 401)
+        self.assertTrue(any("ITEM_RESULTS board_down sent=0/10 pending=401" in m for m in cm.output), cm.output)
+
+    def test_2_next_call_board_back_sends_pending_first_and_deletes_file(self):
+        with self.assertLogs("jet", level="INFO"):
+            item_results.post_item_results(self.reds(400), "https://board.example", poster=self.down_poster([]),
+                                           pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+        self.assertTrue(os.path.exists(self.pending))
+        sent = []
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(self.reds(3, "b"), "https://board.example",
+                                                poster=lambda u, p, t, h: sent.append(p["items"]),
+                                                pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+        self.assertTrue(ok)
+        flat = [r for b in sent for r in b]
+        self.assertEqual(len(flat), 401 + 3)
+        self.assertEqual(flat[:400], self.reds(400))                          # 先送待送檔
+        self.assertEqual(flat[400]["result_name"], "ITEM_RESULTS_INCOMPLETE")
+        self.assertEqual(flat[401:], self.reds(3, "b"))                       # 再送這輪
+        self.assertTrue(all(len(b) <= item_results.ITEM_RESULTS_BATCH_MAX for b in sent))
+        lines = [m for m in cm.output if "ITEM_RESULTS" in m]
+        self.assertEqual(lines, ["INFO:jet:ITEM_RESULTS pending_ok n=401", "INFO:jet:ITEM_RESULTS post_ok batches=1 n=3"])
+        self.assertFalse(os.path.exists(self.pending))                        # 送成功才刪
+
+    def test_2b_pending_even_without_new_reds(self):
+        with self.assertLogs("jet", level="INFO"):
+            item_results.post_item_results(self.reds(2), "https://board.example", poster=self.down_poster([]),
+                                           pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+        sent = []
+        with self.assertLogs("jet", level="INFO") as cm:
+            item_results.post_item_results([{"item": "x", "status": "pass"}], "https://board.example",
+                                           poster=lambda u, p, t, h: sent.append(p["items"]), pending_path=self.pending)
+        self.assertEqual(sum(len(b) for b in sent), 3)
+        self.assertIn("INFO:jet:ITEM_RESULTS pending_ok n=3", cm.output)
+        self.assertFalse(os.path.exists(self.pending))
+
+    def test_3_http_4xx_rule_unchanged(self):
+        calls = []
+
+        def poster(url, payload, timeout, headers):
+            calls.append(len(payload["items"]))
+            if len(calls) == 2:
+                raise NotifyError("對方回 400")
+
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(self.reds(103), "https://board.example", poster=poster,
+                                                pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [40, 40, 23, 1])                              # 其他批照送＋補一筆記號列
+        self.assertEqual([m for m in cm.output if "ITEM_RESULTS" in m],
+                         ["WARNING:jet:ITEM_RESULTS post_fail batch=2/3 n=40 why=對方回 400"])
+        self.assertFalse(os.path.exists(self.pending))                        # 4xx 的批不進待送檔
+
+    def test_keep_only_3_rounds(self):
+        for k in range(4):
+            with self.assertLogs("jet", level="INFO") as cm:
+                item_results.post_item_results(self.reds(2, f"t{k}"), "https://board.example", poster=self.down_poster([]),
+                                               pending_path=self.pending, clock=self.clock, sleep=lambda s: None)
+            self.now[0] = 0.0
+        self.assertIn("WARNING:jet:ITEM_RESULTS pending_drop rounds=1 n=3", cm.output)
+        with open(self.pending, encoding="utf-8") as f:
+            rounds = json.load(f)["rounds"]
+        self.assertEqual([r[0]["commit_sha"] for r in rounds], ["t1", "t2", "t3"])
+
+    def test_http_error_message_shape_from_notify(self):
+        """待送判斷靠 notify.post_json 的錯誤字樣：有 HTTP 回應＝「對方回 <碼>」、連不上＝「送不出去：」。"""
+        self.assertTrue(item_results._got_http_response(NotifyError("對方回 503")))
+        self.assertFalse(item_results._got_http_response(NotifyError("送不出去：timed out")))
+        self.assertFalse(item_results._got_http_response(TimeoutError("x")))
+        with self.assertRaises(NotifyError) as cm:
+            notify.post_json("http://127.0.0.1:9/api/item-results", {"items": []}, 2.0)
+        self.assertTrue(str(cm.exception).startswith("送不出去"), str(cm.exception))
+
+
 class ItemsExecutor(FakeExecutor):
     """在 FakeExecutor 的結果上補逐項清單（真 Executor 從報告讀），fail 項全列、另加一項 pass。"""
 
@@ -271,6 +397,22 @@ class SchedulerPost(unittest.TestCase):
         self.assertTrue(calls)
         self.assertTrue(any("ITEM_RESULTS post_fail batch=" in m and "why=對方回 500" in m for m in cm.output), cm.output)
 
+
+    def test_board_down_pends_in_state_dir_and_verdict_unchanged(self):
+        self.mk()
+        self.repo.add("a", reds={"t1"})
+
+        def poster(url, payload, timeout, headers):
+            raise NotifyError("送不出去：timed out")
+
+        self.s.item_results_poster = poster
+        with self.assertLogs("jet", level="WARNING") as cm:
+            self.go(10)
+        self.assertEqual(store.get_branch(self.con, "a")["state"], "rejected")   # 判定照舊
+        path = os.path.join(self.cfg.state_dir, item_results.PENDING_FILE)
+        self.assertTrue(os.path.exists(path))
+        self.assertIn("t1", [r["result_name"] for rnd in item_results.load_pending(path) for r in rnd])
+        self.assertTrue(any("ITEM_RESULTS board_down" in m for m in cm.output), cm.output)
 
 if __name__ == "__main__":
     unittest.main()
