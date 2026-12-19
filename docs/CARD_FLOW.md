@@ -274,6 +274,17 @@
 - 已放行的卡不走這裡，照原本的「跟主線撞檔 → 退回」。
 - 觀測：`jet status` 的 `early_conflicts`（目前撞著的分支與檔）。
 
+## 9.6 舊放行沿用（放行後只有乾淨併 main；TOOL-MERGE-DAG，Opus High 12-19 19:30）
+
+放行之後分支頭換了，合入守門（`_approved_sha_mismatch`、合入當下三方比、`_judge_approved`）照舊要「要合的版本＝放行版本」，**只有**下面三條都成立才沿用舊放行（`GitRepo.clean_merge_carry`）：
+
+1. 放行版本是新頭的祖先；
+2. 放行版本之後、不在 main 裡的每個新提交都是兩個父的 merge，其中一個父在 main 上（併的是 main，不是別張卡）；
+3. 每個 merge 用 `git merge-tree --write-tree`（預設共同祖先、合併屬性取第一個父）重算，結果樹跟那個提交的樹逐位元相同（沒有手動解衝突、沒有夾帶改動）。
+
+沿用：發 `approval_carried`（`reason=clean_merge`），照舊放行進自測，自測綠才合；看板記下新頭，合入稽核認它不告警。
+任一條不成立：發 `approval_void`（`reason=` not_ancestor／non_merge／not_main_merge／merge_conflict／tree_differs／git_error），照舊擋住不合、看板通知領卡的開發串重新送審。同一對（新頭、放行版本）只發一次。
+
 ## 10. 純文件的卡
 
 走同一條線。審查通過後，排隊器判定是純文件就不測，直接合併：看板上會從審查通過自測中直接變成已合併。有父卡的純文件卡，要等父卡合併了才合。

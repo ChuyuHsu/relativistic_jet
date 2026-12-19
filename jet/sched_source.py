@@ -160,6 +160,8 @@ class SourceMixin:
         if 7 <= len(ap) < 40 and all(ch in "0123456789abcdefABCDEF" for ch in ap) \
                 and row["head_sha"].lower().startswith(ap.lower()):
             return "yes"                       # 放行版本寫成縮短的提交碼（前 7 碼以上），對得上目前的頭就算
+        if self._approval_carried(row, ap):
+            return "yes"                       # 放行之後只有乾淨併 main（merge-tree 重算樹逐位元相同）：舊放行照算
         cid = store.known_content_id(self.con, name, ap)
         if cid is None:
             now = self.clock()
@@ -238,7 +240,43 @@ class SourceMixin:
         ap, head = get("approved_sha"), get("head_sha") or ""
         if not ap:
             return False                       # 沒放行版本由 _approved／判定處理，不用這條重複擋
-        return not self._sha_same(ap, head)
+        if self._sha_same(ap, head):
+            return False
+        return not self._approval_carried(row, ap, head)
+
+    def _approval_carried(self, row, ap, head=None) -> bool:
+        """舊放行沿用（TOOL-MERGE-DAG）：新頭跟放行版本不同時，只有「放行之後只做了乾淨併 main」才沿用
+        （repo.clean_merge_carry：祖先、每個新提交都是併 main 的 merge、merge-tree 重算樹逐位元相同）。
+        結果記事件：approval_carried reason=clean_merge／approval_void reason=<原因>（同一對版本只記一次）。
+        假 repo 沒有這個方法＝一律不沿用（舊行為：版本變了就重審）。"""
+        try:
+            name = row["name"]
+            head = head or row["head_sha"] or ""
+        except Exception:
+            return False
+        fn = getattr(self.repo, "clean_merge_carry", None)
+        if fn is None or not ap or not head or len(str(ap)) != 40:
+            return False
+        key = (name, ap, head, self.main)
+        cache = getattr(self, "_carry_cache", None)
+        if cache is None or len(cache) > 500:
+            cache = self._carry_cache = {}
+        if key not in cache:
+            try:
+                cache[key] = fn(ap, head, self.main)
+            except Exception as e:
+                cache[key] = (False, f"git_error {e!r}"[:100])
+            ok, reason = cache[key]
+            mk, val = f"carry:{name}", f"{head}:{ap}:{'1' if ok else '0'}"
+            if store.get_meta(self.con, mk) != val:
+                store.set_meta(self.con, mk, val)
+                kind = "approval_carried" if ok else "approval_void"
+                text = (f"放行版本 {ap[:9]} 之後只有乾淨併 main，沿用放行到 {head[:9]}（reason=clean_merge）" if ok else
+                        f"放行版本 {ap[:9]} 不能沿用到 {head[:9]}（reason={reason}）：要重新送審放行")
+                log.info("%s（%s）", text, name)
+                store.emit(self.con, kind, name, {"reason": reason.split()[0], "detail": reason, "text": text,
+                                                  "approved": ap, "head": head}, head)
+        return bool(cache[key][0])
 
     def _note_approved_mismatch(self, row):
         """要合的版本不是放行版本：記一次待處理事件（同一對版本只記一次，之後靜默擋住）。"""
@@ -283,7 +321,7 @@ class SourceMixin:
                 log.warning("%s（%s）", msg, name)
                 store.add_event(self.con, "queue_error", name, msg[:500])
             return True
-        if self._sha_same(fresh, db_head) and self._sha_same(fresh, ap):
+        if self._sha_same(fresh, db_head) and (self._sha_same(fresh, ap) or self._approval_carried(row, ap, fresh)):
             return False
         fake = dict(row)
         fake["head_sha"] = fresh

@@ -1392,3 +1392,36 @@ test('提早撞檔：審查中的卡收到也只通知，不退回、不清送�
   assert.equal(c.stage, 'reviewing'); assert.equal(c.submitted_commit, SHA);
   assert.equal((await e.DB.prepare("SELECT count(*) AS n FROM outbox WHERE kind='conflict_early'").first()).n, 1);
 });
+
+// ---- 舊放行沿用／作廢（TOOL-MERGE-DAG）----
+const SHA3 = 'cde3456'.padEnd(40, '0');
+test('舊放行沿用：approval_carried 記原因與新頭；合入那個新頭不發稽核告警', async () => {
+  const e = mkenv(); await approved(e, 'ac1', 'dev-ac1');
+  await ev(e, 'ac1', { kind: 'approval_carried', commit: SHA3, approved_sha: SHA, reason: 'clean_merge', detail: '放行之後只有乾淨併 main' });
+  const logs = (await e.DB.prepare("SELECT note FROM events WHERE card_id='ac1' AND note LIKE 'approval_carried%'").all()).results;
+  assert.equal(logs.length, 1); assert.match(logs[0].note, /reason=clean_merge/);
+  const c = await getCard(e, 'ac1'); assert.equal(c.approved_commit, SHA);   // 放行欄位不動
+  await ev(e, 'ac1', { kind: 'merged', commit: SHA3, approved_sha: SHA });
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM events WHERE card_id='ac1' AND note LIKE '稽核告警%'").first()).n, 0);
+  assert.equal(await stageOf(e, 'ac1'), 'merged');
+});
+
+test('舊放行作廢：approval_void 記原因碼、通知開發串；合入別的頭照樣稽核告警', async () => {
+  const e = mkenv(); await approved(e, 'av1', 'dev-av1');
+  await ev(e, 'av1', { kind: 'approval_void', commit: SHA3, approved_sha: SHA, reason: 'tree_differs', detail: '放行版本不能沿用（reason=tree_differs）' });
+  const logs = (await e.DB.prepare("SELECT note FROM events WHERE card_id='av1' AND note LIKE 'approval_void%'").all()).results;
+  assert.equal(logs.length, 1); assert.match(logs[0].note, /reason=tree_differs/);
+  const out = (await e.DB.prepare("SELECT * FROM outbox WHERE kind='approval_void'").all()).results;
+  assert.equal(out.length, 1); assert.equal(out[0].owner_thread, 'dev-av1');
+  await ev(e, 'av1', { kind: 'merged', commit: SHA3, approved_sha: SHA });
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM events WHERE card_id='av1' AND note LIKE '稽核告警%'").first()).n, 1);
+});
+
+test('舊放行沿用：沒放行的卡、放行版本對不上的事件不採信', async () => {
+  const e = mkenv(); await claim(e, 'ac2', 'dev-ac2');
+  await ev(e, 'ac2', { kind: 'approval_carried', commit: SHA3, approved_sha: SHA, reason: 'clean_merge' });
+  const e2 = mkenv(); await approved(e2, 'ac3', 'dev-ac3');
+  await ev(e2, 'ac3', { kind: 'approval_carried', commit: SHA3, approved_sha: SHA2, reason: 'clean_merge' });
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM meta WHERE key LIKE 'approval_carried:%'").first()).n, 0);
+  assert.equal((await e2.DB.prepare("SELECT count(*) n FROM meta WHERE key LIKE 'approval_carried:%'").first()).n, 0);
+});

@@ -420,6 +420,36 @@ class GitRepo:
             return False                                   # 只撞在重產清單內的檔：合入時取 main 那邊再重產，不算撞檔
         return True
 
+    def clean_merge_carry(self, approved_sha: str, head_sha: str, main_sha: str) -> Tuple[bool, str]:
+        """舊放行能不能沿用到新頭（TOOL-MERGE-DAG「舊放行」）：三條都成立才回 (True, "clean_merge")——
+        ①放行版本是新頭的祖先；②放行版本之後、不在 main 裡的每個新提交都是兩個父的 merge，其中一個父在 main 上；
+        ③每個 merge 用 `git merge-tree` 重算（預設共同祖先、合併屬性取自第一個父），結果樹跟那個提交的樹逐位元相同
+        （＝沒有手動解衝突、沒有夾帶改動）。任一條不成立回 (False, 原因)：not_ancestor／non_merge／
+        not_main_merge／merge_conflict／tree_differs／git_error。"""
+        try:
+            if not self.is_ancestor(approved_sha, head_sha):
+                return False, "not_ancestor"
+            new = self._git("rev-list", "--parents", head_sha, "--not", approved_sha, main_sha).stdout.split("\n")
+            for line in new:
+                parts = line.split()
+                if not parts:
+                    continue
+                c, parents = parts[0], parts[1:]
+                if len(parents) != 2:
+                    return False, f"non_merge {c[:12]}"
+                if not any(self.is_ancestor(p, main_sha) for p in parents):
+                    return False, f"not_main_merge {c[:12]}"
+                r = self._git(*self._attr(parents[0]), "merge-tree", "--write-tree", parents[0], parents[1], check=False)
+                if r.returncode == 1:
+                    return False, f"merge_conflict {c[:12]}"
+                if r.returncode != 0:
+                    return False, f"git_error {c[:12]}"
+                if r.stdout.split()[0] != self._out("rev-parse", f"{c}^{{tree}}"):
+                    return False, f"tree_differs {c[:12]}"
+            return True, "clean_merge"
+        except GitError as e:
+            return False, f"git_error {str(e)[:80]}"
+
     def conflict_files(self, branch_sha: str, base_sha: str) -> List[str]:
         """撞哪些檔（跟 conflicts_with 用同一個共同祖先；重產清單內的檔合入時會自動處理，不列）。不撞回空。"""
         mb = self._merge_base_for(branch_sha, base_sha)

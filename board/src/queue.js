@@ -13,7 +13,7 @@ const PHASE_OF = { pushed: 'pending', tested_green: 'selftest_green', tested_red
 // 需要人處理、要叫醒負責串的種類
 const ATTENTION = new Set(['tested_red', 'rejected', 'conflict', 'superseded']);   // → 領卡的開發者
 const ADMIN_KINDS = new Set(['halted', 'parent_blocked', 'queue_error']);        // → 管理者
-const KIND_TEXT = { job_done: '測試單跑完了', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
+const KIND_TEXT = { job_done: '測試單跑完了', approval_void: '放行後又有新頭、不是乾淨併 main：放行不能沿用，請重新送審', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
 
 // 一批事件在記憶體裡依序處理（卡片狀態用預載的副本，邊處理邊更新），所有寫入收成語句，最後用 D1 batch 一次送出
 // （每個事件的語句整組同進同出，不跨 batch 切開）：一批 50 筆只有幾次往返，一組失敗不會留下做一半的事件。
@@ -23,6 +23,7 @@ async function updateByIds(db, make, pre, ids) {
   for (const c of chunk(ids, 80)) changes += (await db.prepare(make(c.map(() => '?').join(',')) + ' RETURNING n').bind(...pre, ...c).all()).results.length;   // 用 RETURNING 數列：D1 的 meta.changes 會把觸發器改的列也算進去
   return changes;
 }
+export const CARRY_KEY = id => `approval_carried:${id}`;   // meta 鍵：排隊器判定舊放行沿用到的新頭（{commit, approved, at}）；merged 稽核認它
 export const EARLY_KEY = id => `early_conflict:${id}`;   // meta 鍵：這張卡目前的提早撞檔（{commit, base, files, count, at}）；解除就刪
 const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
 
@@ -286,6 +287,19 @@ export async function handleHook(req, env, ctx) {
         post([card.owner_thread || ''], card, 'conflict_early', branch, text);
         applied++; return;
       }
+      // 舊放行沿用／作廢（TOOL-MERGE-DAG）：排隊器對「放行後又有新頭」判定。沿用只在放行版本之後全是乾淨併 main
+      // （merge-tree 重算樹逐位元相同）；作廢的原因碼（tree_differs／non_merge…）寫進紀錄並通知領卡的開發串重新送審。
+      // 不改送審與放行欄位：沿用時放行仍是原 hash，合入稽核改認記下的新頭；作廢時排隊器照舊擋住不合。
+      if (kind === 'approval_carried' || kind === 'approval_void') {
+        if (card.status !== 'claimed' || !card.approved_commit) { stale++; return; }
+        if (e.approved_sha != null && !sameCommit(String(e.approved_sha), card.approved_commit)) { stale++; return; }
+        const reason = e.reason ? String(e.reason).slice(0, 40) : (kind === 'approval_carried' ? 'clean_merge' : 'unknown');
+        const head = e.commit ? String(e.commit) : (e.head ? String(e.head) : null);
+        logEv(card.id, `${kind} reason=${reason}${head ? ` head=${head.slice(0, 12)}` : ''}${detail ? `：${detail}` : ''}`);
+        if (kind === 'approval_carried' && head) q('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at', CARRY_KEY(card.id), JSON.stringify({ commit: head, approved: card.approved_commit, at: T }), T);
+        if (kind === 'approval_void') post([card.owner_thread || ''], card, 'approval_void', branch, detail || `放行不能沿用（reason=${reason}）：請重新送審目前版本`);
+        applied++; return;
+      }
       // 過期回報不算數：卡片沒在跑（沒放行、已放棄），或事件依據的放行版本／重測計數跟卡片現在的不符，一律丟掉（仍回 200）
       const claimedAndApproved = card.status === 'claimed' && card.approved_commit;
       const sameApproval = e.approved_sha == null || sameCommit(String(e.approved_sha), card.approved_commit);
@@ -310,7 +324,13 @@ export async function handleHook(req, env, ctx) {
       logEv(card.id, `${kind}${to ? ` → ${to}` : ''}${detail ? `：${detail}` : ''}`);
       // 稽核（不擋合入）：merged 事件帶的 commit 不是卡上放行版本 → 另記一筆告警事件＋通知管理者，讓巡檢一眼看到。
       // 比的是 commit 欄位（分支頭），不是事件的 approved_sha（那欄全程是舊放行版，比了會假綠）。
+      let carried = null;
       if (kind === 'merged' && card.approved_commit && e.commit && !sameCommit(String(e.commit), card.approved_commit)) {
+        const cr = await db.prepare('SELECT value FROM meta WHERE key=?').bind(CARRY_KEY(card.id)).first();
+        try { const v = cr ? JSON.parse(cr.value) : null; if (v && v.commit && sameCommit(String(e.commit), String(v.commit)) && v.approved && sameCommit(String(v.approved), card.approved_commit)) carried = v; } catch (_) { carried = null; }
+        if (carried) logEv(card.id, `合入版本 ${String(e.commit).slice(0, 12)} 是放行 ${String(card.approved_commit).slice(0, 12)} 之後乾淨併 main 的新頭（approval_carried reason=clean_merge）`);
+      }
+      if (!carried && kind === 'merged' && card.approved_commit && e.commit && !sameCommit(String(e.commit), card.approved_commit)) {
         const note = `稽核告警：merged 的 commit ${String(e.commit).slice(0, 12)} 不是放行版本 ${String(card.approved_commit).slice(0, 12)}（事後稽核，不擋合入）`;
         logEv(card.id, note);
         post(admins.length ? admins : [card.owner_thread || ''], card, 'queue_error', branch, note);
