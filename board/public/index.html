@@ -36,6 +36,7 @@ h1{font-size:22px;font-weight:700;letter-spacing:-.01em;margin:0}
 .grp .n{font-size:12px;font-weight:600;color:var(--mut);background:var(--bg);border-radius:999px;padding:1px 8px}
 .sub{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.02em;color:var(--mut);padding:8px 16px 4px;background:var(--bg)}
 .sub i{width:8px;height:8px;border-radius:50%}
+.blockedline{background:var(--red-bg);color:var(--red);border:1px solid var(--red);border-radius:10px;padding:8px 12px;margin:0 0 12px;font-weight:600;font-size:13px}
 .c{padding:11px 16px;border-top:1px solid var(--line)}
 .c .t{display:flex;gap:8px;align-items:baseline}.c .id{font-weight:650;font-size:14px}.c .ti{color:var(--mut);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .c .mm{display:flex;flex-wrap:wrap;gap:4px 8px;margin-top:3px;font-size:12.5px;color:var(--mut)}
@@ -52,6 +53,7 @@ a{color:var(--acc)}
 @media(min-width:640px){.wrap{padding:28px 24px 72px}h1{font-size:26px}.tile b{font-size:26px}}
 </style></head><body><div class="wrap">
 <header><h1>任務看板</h1><div class="pill" id="wf"><i></i><span>載入中…</span></div></header>
+<div id="blockedp"></div>
 <div id="nightp" class="m" style="margin:2px 2px 8px"></div>
 <div id="redp"></div>
 <div class="pipe" id="pl"></div><div class="side" id="pl2"></div>
@@ -171,6 +173,8 @@ async function perfDraw(){
   }catch(e){}
 }
 function wfDraw(w){
+  const bp=document.getElementById('blockedp');
+  if(bp)bp.innerHTML=w.blocked_alert?`<div class="blockedline">${esc(w.blocked_alert)}</div>`:'';
   redDraw(w);
   const L=w.loop||{},st={idle:'閒置',running:'測試中',red:'紅燈',bisecting:'找兇手中',green:'綠燈'};
   S.batching=w.mode==='direct_merge'?'待合併':'批測中';

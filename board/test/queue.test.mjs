@@ -898,6 +898,31 @@ test('blocked: disk：workflow_status 帶超額告警，/api/workflow 看得到�
   assert.equal(w.blocked, null);
 });
 
+test('blocked 頂端紅字：滿 20 分才出現（任一原因、原因／幾分鐘／前 5 棵）、恢復就消失', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'adm' });
+  const und = [1, 2, 3, 4, 5, 6].map(i => ({ path: `/x/wt_${i}`, reason: '未推上遠端', branch: `dev/b${i}`, size_mb: 100 * i }));
+  const send = blocked => hook(e, [{ id: 'ba' + Math.random(), kind: 'workflow_status', mode: 'direct_merge', loop: { state: 'idle' }, blocked }]);
+  await send({ blocked: 'disk', usage_mb: 300, quota_mb: 100, waited_min: 12, undeletable: und });
+  let w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked_alert, null);                                   // 還沒滿 20 分鐘：紅字不出現
+  assert.equal(w.blocked.blocked, 'disk');
+  assert.deepEqual([w.blocked.undeletable[0].branch, w.blocked.undeletable[0].size_mb], ['dev/b1', 100]);
+  await send({ blocked: 'disk', usage_mb: 300, quota_mb: 100, waited_min: 25, undeletable: und });
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(Object.keys(w)[0], 'blocked_alert');                      // 頂端第一個欄位
+  assert.match(w.blocked_alert, /blocked: disk 持續 25 分鐘/);
+  assert.match(w.blocked_alert, /用量 300 MB／額度 100 MB/);
+  assert.match(w.blocked_alert, /\/x\/wt_5（dev\/b5） 約500MB/);
+  assert.doesNotMatch(w.blocked_alert, /wt_6/);                          // 只列前 5 棵
+  await send({ blocked: 'queue', waited_min: 30, undeletable: [] });     // 任一原因（不只 disk）
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.match(w.blocked_alert, /blocked: queue 持續 30 分鐘/);
+  await send(null);                                                      // 恢復派單：消失
+  w = await (await call(e, 'GET', '/api/workflow')).json();
+  assert.equal(w.blocked_alert, null);
+  assert.equal(w.blocked, null);
+});
+
 test('紅燈判斷：loop_triage 存下並通知管理者；總指揮 POST /api/triage 回報嫌疑；排隊器 GET 讀；culprit 後結案、loop_green 清掉', async () => {
   const e = mkenv({ ADMIN_THREADS: 'adm' });
   assert.equal((await call(e, 'POST', '/api/triage', { verdict: 'unknown' })).status, 404);   // 沒有待判斷
