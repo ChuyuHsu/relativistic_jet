@@ -452,6 +452,7 @@ def cmd_restore(args):
 
 
 def cmd_deploy(args):
+    guard.check_release_guard(args.root, args.release)   # 換版防呆：守門或其測試不在／跑紅的樹拒切（current 不動）
     res = guard.deploy(args.root, args.release)
     print(f"目前 {res['current']}，上一版 {res['previous']}")
 

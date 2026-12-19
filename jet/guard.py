@@ -77,6 +77,41 @@ def deploy(root: str, release_id: str) -> Dict[str, Optional[str]]:
     return {"current": release_id, "previous": old}
 
 
+GUARD_SYMBOL = "_approved_sha_mismatch"
+GUARD_TEST = "tests/test_queue_guard.py"
+
+
+def check_release_guard(root: str, release_id: str, runner: Optional[Callable[..., Any]] = None) -> bool:
+    """換版防呆：只准把「交換版那一刻確定還活著」的版本切成 current。
+    release 樹裡必須同時有合入守門（_approved_sha_mismatch）與它的迴歸測試，
+    而且這支測試在該 release 樹裡要跑過；缺一或紅就丟 GuardError 拒切（current 不動）。
+    這道防呆針對的失誤形狀：在 dev 分支上寫好、測過、直接從該分支建 release 上線，
+    之後從沒含它的主線再建 release 換版，守門隨樹一起不見卻沒人發現。
+    runner 可注入（測試用）：收 (argv, cwd) 回傳帶 returncode 的結果。"""
+    rel_dir = os.path.join(_releases(root), release_id)
+    src = os.path.join(rel_dir, "jet", "sched_source.py")
+    try:
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        raise GuardError(f"拒絕換版到 {release_id}：找不到 {src}，無法確認合入守門")
+    if GUARD_SYMBOL not in text:
+        raise GuardError(f"拒絕換版到 {release_id}：jet/sched_source.py 沒有 {GUARD_SYMBOL}（合入守門不在這棵樹裡）")
+    if not os.path.isfile(os.path.join(rel_dir, "tests", "test_queue_guard.py")):
+        raise GuardError(f"拒絕換版到 {release_id}：缺 {GUARD_TEST}（守門的迴歸測試不在這棵樹裡）")
+    if runner is None:
+        def runner(argv, cwd):                                    # 未注入：真的跑
+            return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=900)
+    try:
+        res = runner([sys.executable, "-m", "pytest", GUARD_TEST, "-q"], rel_dir)
+    except Exception as e:
+        raise GuardError(f"拒絕換版到 {release_id}：在該 release 跑守門測試失敗（{e}）")
+    if getattr(res, "returncode", 1) != 0:
+        tail = ((getattr(res, "stdout", "") or "") + (getattr(res, "stderr", "") or "")).strip()[-500:]
+        raise GuardError(f"拒絕換版到 {release_id}：守門測試在該 release 跑紅了\n{tail}")
+    return True
+
+
 def rollback(root: str) -> Dict[str, Optional[str]]:
     """手動或自動退版：current 與 previous 對調（可以再退回來）。"""
     prev, cur = _target(root, "previous"), _target(root, "current")

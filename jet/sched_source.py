@@ -190,10 +190,11 @@ class SourceMixin:
                 return "no" if now - since >= UNKNOWN_GRACE_S else "unknown"
         if cid == row["content_id"]:
             return "yes"
-        # 內容指紋不同，但可能只是 rebase／解衝突（上下文變了、加減的行沒變）或父卡 rebase 帶動：比「每個提交只看加減的行」的指紋，
-        # 現在的頭相對 main 的每個提交都出現在放行版本裡（沒有新增、沒有改過）就沿用放行（JET-12）
-        if self._same_patches(row, ap):
-            return "yes"
+        # 內容指紋不同就不同，不再用「每個提交的加減行子集」沿用放行：合併 main 解衝突的改動活在合併提交裡，
+        # 「不含合併提交」的比法（_same_patches 用 --no-merges）看不見它；放行版本的補丁集合又會混進 main 上
+        # 放行版本沒有的提交，兩邊一湊就誤判成同一份內容（實例：放行後併 main 解衝突多出來的行沒人審就被當已放行）。
+        # 純 rebase（加減的行完全一樣）由上面內容指紋相等放行去測；就算測了，合入前另有嚴格守門
+        # （_approved_sha_mismatch／_fresh_approved_mismatch）：要合的版本必須就是放行版本。
         return "no"
 
     def _same_patches(self, row, ap) -> bool:
@@ -211,6 +212,83 @@ class SourceMixin:
             except Exception:
                 cache[key] = False
         return cache[key]
+
+    @staticmethod
+    def _sha_same(a, b) -> bool:
+        """兩個提交碼算不算同一個：全碼相等，或短碼（≥7 碼）是長碼的前綴。"""
+        if not a or not b:
+            return False
+        a, b = str(a).lower(), str(b).lower()
+        if a == b:
+            return True
+        short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+        return len(short) >= 7 and len(short) < 40 and long_.startswith(short)
+
+    def _approved_sha_mismatch(self, row) -> bool:
+        """合入前嚴格比對（只在外部來源模式）：要合的分支頭必須就是清單上的放行版本。
+        內容指紋相同（純 rebase）可以先測，但沒拿到放行版本的新頭不准合——
+        併 main 解衝突、補提交都會產生新頭，那些改動要重新送審放行才算數。"""
+        if self.source is None:
+            return False
+        def get(k):
+            try:
+                return row[k]
+            except Exception:
+                return None
+        ap, head = get("approved_sha"), get("head_sha") or ""
+        if not ap:
+            return False                       # 沒放行版本由 _approved／判定處理，不用這條重複擋
+        return not self._sha_same(ap, head)
+
+    def _note_approved_mismatch(self, row):
+        """要合的版本不是放行版本：記一次待處理事件（同一對版本只記一次，之後靜默擋住）。"""
+        name, head, ap = row["name"], row["head_sha"] or "", row["approved_sha"] or ""
+        key = f"apm:{name}"
+        val = f"{head}:{ap}"
+        if store.get_meta(self.con, key) == val:
+            return
+        store.set_meta(self.con, key, val)
+        msg = (f"要合的版本 {head[:9]} 不是放行版本 {ap[:9]}：先不合入，留待處理；"
+               "請送審目前版本並重新放行（併 main 解衝突後的新提交也一樣，要審過才合）")
+        log.warning("%s（%s）", msg, name)
+        store.add_event(self.con, "queue_error", name, msg[:500])
+
+    def _fresh_approved_mismatch(self, row) -> bool:
+        """合入當下現場三方比：fetch 後遠端分支頭、資料庫裡的頭、清單上的放行版本，三方不一致就不合。
+        光看資料庫的頭擋不住「掃描之後到合入之間又被推了新頭」的那段時間窗。沒有放行版本（非外部來源
+        或尚未放行）不歸這條管；現場查不到遠端頭（fetch 失敗、分支不在遠端）偏安全：先不合、留待處理。"""
+        if self.source is None:
+            return False
+        def get(k):
+            try:
+                return row[k]
+            except Exception:
+                return None
+        ap = get("approved_sha")
+        if not ap:
+            return False
+        name, db_head = row["name"], get("head_sha") or ""
+        fresh = None
+        try:
+            self.repo.fetch()
+            fresh = self.repo.remote_branch_sha(name) if hasattr(self.repo, "remote_branch_sha") else None
+        except Exception:
+            fresh = None
+        if fresh is None:
+            msg = (f"合入前現場查不到遠端分支頭 {name}（fetch 或 rev-parse 失敗）：先不合入，留待處理；"
+                   f"放行版本 {str(ap)[:9]}、資料庫頭 {db_head[:9]}")
+            key = f"apm:{name}"
+            if store.get_meta(self.con, key) != f"fresh-unknown:{db_head}:{ap}":
+                store.set_meta(self.con, key, f"fresh-unknown:{db_head}:{ap}")
+                log.warning("%s（%s）", msg, name)
+                store.add_event(self.con, "queue_error", name, msg[:500])
+            return True
+        if self._sha_same(fresh, db_head) and self._sha_same(fresh, ap):
+            return False
+        fake = dict(row)
+        fake["head_sha"] = fresh
+        self._note_approved_mismatch(fake)
+        return True
 
     def _sha_in_main(self, sha) -> bool:
         """sha 是不是目前 main 的祖先（40 碼才算；同一個 main 只問一次 git）。"""

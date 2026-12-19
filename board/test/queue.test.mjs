@@ -366,6 +366,24 @@ test('審計②：merged 事件一律接受（不看放行版本與重測計數�
   assert.equal(r.applied, 1); assert.equal(await stageOf(e, 'c1'), 'merged');
 });
 
+test('稽核：merged 的 commit 不等放行版本 → 另記告警事件（不擋合入）', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'admin-1' }); await approved(e, 'c1');        // 放行版本＝SHA
+  const r = await (await ev(e, 'c1', { kind: 'merged', commit: SHA2, approved_sha: SHA })).json();
+  assert.equal(r.applied, 1); assert.equal(await stageOf(e, 'c1'), 'merged');    // 照常接受，不擋
+  const notes = (await e.DB.prepare("SELECT note FROM events WHERE card_id='c1' AND note LIKE '稽核告警%'").all()).results;
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].note, /不是放行版本/);
+  const box = (await e.DB.prepare("SELECT owner_thread,kind FROM outbox WHERE kind='queue_error' AND card_id='c1'").all()).results;
+  assert.equal(box.length, 1); assert.equal(box[0].owner_thread, 'admin-1');     // 通知管理者看得到
+});
+
+test('稽核：merged 的 commit 等於放行版本 → 沒有告警', async () => {
+  const e = mkenv({ ADMIN_THREADS: 'admin-1' }); await approved(e, 'c1');
+  await ev(e, 'c1', { kind: 'merged', commit: SHA, approved_sha: SHA });
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM events WHERE note LIKE '稽核告警%'").first()).n, 0);
+  assert.equal((await e.DB.prepare("SELECT count(*) n FROM outbox WHERE kind='queue_error'").first()).n, 0);
+});
+
 test('審計③：併發送審／放行，輸家 409，放行版本永遠等於送審版本', async () => {
   const e = mkenv(); await claim(e, 'c1'); await act(e, 'c1', 'submit', { commit: SHA, actor: 'w' });
   const [a, b] = await Promise.all([act(e, 'c1', 'approve', { commit: SHA, actor: 'rev' }), act(e, 'c1', 'submit', { commit: SHA2, actor: 'w' })]);

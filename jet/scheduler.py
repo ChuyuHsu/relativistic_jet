@@ -1211,7 +1211,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         for r in store.list_branches(c, S.PENDING.value):
             if self._direct_docs(r) and not r["parent"] and not self._src_parent(r["name"]) \
                     and self._approved(r) and r["name"] not in self._blocked and not self._main_red():
-                self._merge_docs_only(r)
+                if self._approved_sha_mismatch(r):
+                    self._note_approved_mismatch(r)        # 要合的版本不是放行版本：不合，留待處理
+                else:
+                    self._merge_docs_only(r)
 
     def _merge_docs_only(self, r):
         c, main = self.con, self.repo.main_sha()
@@ -1219,6 +1222,11 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             return
         r = store.get_branch(c, r["name"])
         if r is None or r["state"] != S.PENDING.value or not self._approved(r) or not self._tracked_ok(r["name"]):
+            return
+        if self._approved_sha_mismatch(r):
+            self._note_approved_mismatch(r)
+            return
+        if self._fresh_approved_mismatch(r):               # 合入當下現場再比一次（stack 前）
             return
         res = self.repo.stack(main, [(r["name"], r["head_sha"])])
         if len(res.kept) != 1:

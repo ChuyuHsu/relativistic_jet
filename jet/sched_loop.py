@@ -32,6 +32,11 @@ class LoopMixin:
             if not self._approved(r) or not self._tracked_ok(r["name"]) or r["name"] in self._blocked \
                     or self._blocked_by_main_red(r):
                 continue
+            if self._approved_sha_mismatch(r):
+                self._note_approved_mismatch(r)
+                continue                                   # 要合的版本不是放行版本：留在待處理，不合入
+            if self._fresh_approved_mismatch(r):           # 合入當下現場再比一次（stack 前）
+                continue
             main = self.repo.main_sha()
             res = self.repo.stack(main, [(r["name"], r["head_sha"])])
             if len(res.kept) != 1:

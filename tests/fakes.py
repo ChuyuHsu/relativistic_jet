@@ -20,6 +20,7 @@ class FakeRepo:
         self.drop_res = {}      # 分支 → drop_check 回傳（或要丟的例外）
         self.drop_calls = []
         self.broken = set()     # (父 head, 子 head)：父不是子的祖先（子沒重新接上）
+        self.remote_heads = {}  # 分支 → 遠端現在的頭（蓋掉 branches 裡的 sha，模擬「掃描後又被推新頭」）
 
     def add(self, name, reds=(), gate_reds=(), sha=None, files=("src/a.py",), conflict_main=False,
             conflict_with=(), fixes=()):
@@ -45,6 +46,11 @@ class FakeRepo:
         return dict(r, main_sha=self.main)
 
     def fetch(self): pass
+    def remote_branch_sha(self, branch):
+        if branch in self.remote_heads:
+            return self.remote_heads[branch]
+        b = self.branches.get(branch)
+        return b["sha"] if b else None
     def list_branches(self): return {n: b["sha"] for n, b in self.branches.items()}
     def main_sha(self): return self.main
 

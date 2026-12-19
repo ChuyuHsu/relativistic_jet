@@ -289,6 +289,13 @@ export async function handleHook(req, env, ctx) {
         patch(card, { last_result: JSON.stringify(res) });
       }
       logEv(card.id, `${kind}${to ? ` → ${to}` : ''}${detail ? `：${detail}` : ''}`);
+      // 稽核（不擋合入）：merged 事件帶的 commit 不是卡上放行版本 → 另記一筆告警事件＋通知管理者，讓巡檢一眼看到。
+      // 比的是 commit 欄位（分支頭），不是事件的 approved_sha（那欄全程是舊放行版，比了會假綠）。
+      if (kind === 'merged' && card.approved_commit && e.commit && !sameCommit(String(e.commit), card.approved_commit)) {
+        const note = `稽核告警：merged 的 commit ${String(e.commit).slice(0, 12)} 不是放行版本 ${String(card.approved_commit).slice(0, 12)}（事後稽核，不擋合入）`;
+        logEv(card.id, note);
+        post(admins.length ? admins : [card.owner_thread || ''], card, 'queue_error', branch, note);
+      }
       if (kind === 'merged') await closeWaiting(card);
       // 通知：被排隊器退回、內容變了 → 領卡的開發者；暫停、父卡擋住 → 管理者
       if (ADMIN_KINDS.has(kind)) post(admins.length ? admins : [card.owner_thread || ''], card, kind, branch, detail);
