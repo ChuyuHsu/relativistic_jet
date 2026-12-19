@@ -10,13 +10,14 @@
 任一批失敗，最後補送一筆記號列（result_name=ITEM_RESULTS_INCOMPLETE、缺工作名、缺 dep_key、status=fail），
 讓下游把整窗當「不能沿用」（缺工作名又缺 dep_key 的 fail 列無從對回工作），漏一批不會變成「讀起來沒紅」。
 記號列只重試它自己（最多 MARKER_ATTEMPTS 次、總等待 ≤ 10 秒），仍失敗印 ITEM_RESULTS marker_fail。
-一次呼叫總時限 TOTAL_BUDGET_S；沒拿到 HTTP 回應（看板掛了）或時限用完，剩下的批不送、記號列只試一次，
-沒送出的紅項＋記號列寫進 jet 狀態夾的待送檔，下一次呼叫先補送（最多留 PENDING_KEEP_ROUNDS 輪）。
 批本身不重試，不影響該輪判定，永不拋錯。
+
+送出搬出主迴圈（ItemResultsSender）：主迴圈只把這輪紅項丟進記憶體佇列就返回，一條背景 daemon 執行緒照順序送；
+佇列最多 PENDING_MAX_ROUNDS 輪，滿了丟最舊一輪印 ITEM_RESULTS pending_drop。不寫檔：jet 重啟時佇列裡沒送的會丟（明講接受）。
 """
-import json
+import collections
 import logging
-import os
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -35,9 +36,8 @@ ITEM_RESULTS_BATCH_MAX = 40
 INCOMPLETE_MARKER = "ITEM_RESULTS_INCOMPLETE"   # 有批送失敗時補送的記號列 result_name
 MARKER_ATTEMPTS = 3                              # 記號列最多送幾次（Opus High 12-19 15:25 裁定 3b）
 MARKER_RETRY_WAIT_S = (2.0, 4.0)                 # 記號列每次重試前等幾秒；總和 ≤ 10 秒
-TOTAL_BUDGET_S = 15.0       # 一次 post_item_results 總時限（含待送檔、各批、記號列與重試等待；Opus High 12-19 16:25 裁定）
-PENDING_KEEP_ROUNDS = 3     # 待送檔最多留最近幾輪
-PENDING_FILE = "item_results_pending.json"   # 待送檔名（放 jet 狀態夾）
+PENDING_MAX_ROUNDS = 3                           # 背景送出佇列最多留幾輪（Opus High 12-19 16:45 裁定第 6 節）
+SENDER_THREAD_NAME = "jet-item-results"
 
 
 def _origin(url: Optional[str]) -> Optional[str]:
@@ -148,64 +148,15 @@ def incomplete_marker(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "job_id": None, "created_at": r0.get("created_at")}
 
 
-def _got_http_response(e: BaseException) -> bool:
-    """這次失敗有沒有拿到 HTTP 回應（4xx／5xx）。notify.post_json 對有回應的錯丟「對方回 <碼>」，
-    連不上、逾時丟「送不出去：…」；其他例外（含自帶 poster 丟的連線錯）一律當沒拿到回應＝看板掛了。"""
-    return isinstance(e, _notify.NotifyError) and str(e).startswith("對方回")
-
-
-def load_pending(path: Optional[str]) -> List[List[Dict[str, Any]]]:
-    """讀待送檔：回每一輪沒送出的列（舊到新）。沒檔或讀壞回空。"""
-    if not path or not os.path.exists(path):
-        return []
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        rounds = data.get("rounds") if isinstance(data, dict) else None
-        return [list(r) for r in rounds or [] if isinstance(r, list) and r]
-    except Exception as e:
-        log.warning(f"ITEM_RESULTS pending_bad why={_why(e)}")
-        return []
-
-
-def save_pending(path: Optional[str], rounds: List[List[Dict[str, Any]]]) -> None:
-    """寫待送檔（只留最近 PENDING_KEEP_ROUNDS 輪，更舊的丟掉並印一行 pending_drop）；沒東西就刪檔。"""
-    if not path:
-        return
-    rounds = [r for r in rounds if r]
-    if len(rounds) > PENDING_KEEP_ROUNDS:
-        drop = rounds[:-PENDING_KEEP_ROUNDS]
-        rounds = rounds[-PENDING_KEEP_ROUNDS:]
-        log.warning(f"ITEM_RESULTS pending_drop rounds={len(drop)} n={sum(len(r) for r in drop)}")
-    try:
-        if not rounds:
-            if os.path.exists(path):
-                os.remove(path)
-            return
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"rounds": rounds}, f, ensure_ascii=False)
-        os.replace(tmp, path)
-    except Exception as e:
-        log.warning(f"ITEM_RESULTS pending_write_fail why={_why(e)}")
-
-
 def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token_file: str = "",
                       poster: Optional[Callable[..., None]] = None, timeout: float = POST_TIMEOUT_S,
-                      sleep: Callable[[float], None] = time.sleep, pending_path: Optional[str] = None,
-                      clock: Callable[[], float] = time.monotonic) -> bool:
+                      sleep: Callable[[float], None] = time.sleep) -> bool:
     """只把紅項（status=fail）分批送到看板 POST /api/item-results（hook 權杖），每批 ≤ ITEM_RESULTS_BATCH_MAX 筆；
-    pass 列不送。整次呼叫總時限 TOTAL_BUDGET_S 秒（每次 POST 的逾時取剩餘時間）。
-    1. 先送待送檔（pending_path）裡前幾輪沒送出的列；全送完刪檔、印 ITEM_RESULTS pending_ok n=…。
-    2. 再送這輪紅項：全成功印 ITEM_RESULTS post_ok batches=… n=<紅項數>。
-       - 某批拿到 HTTP 錯（4xx／5xx）：印 ITEM_RESULTS post_fail batch=i/總批 …，其餘批照送，最後補記號列（最多 3 次）。
-       - 某批沒拿到 HTTP 回應（連不上、逾時）或總時限用完：看板當掛了，剩下的批不送、記號列只試一次，
-         印 ITEM_RESULTS board_down sent=<已送批>/<總批> pending=<筆>，沒送出的紅項＋記號列寫進待送檔，下一次呼叫先補送。
-    這輪紅項全送出回 True，否則 False。永不拋錯、不影響判定。"""
+    pass 列不送。沒有紅項就不送、回 True。
+    全部批成功回 True 並印一行 ITEM_RESULTS post_ok batches=… n=<紅項數>；
+    某批失敗印一行 ITEM_RESULTS post_fail batch=i/總批 n=該批筆數 why=…、其餘批照送，最後補送記號列，回 False。永不拋錯。"""
     reds = [r for r in rows or () if isinstance(r, dict) and r.get("status") == "fail"]
-    pending = load_pending(pending_path)
-    if not reds and not pending:
+    if not reds:
         return True
     n = len(reds)
     try:
@@ -219,110 +170,108 @@ def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token
     except Exception as e:
         log.warning(_fail_line(n, e))   # 連線設定就失敗：整輪只印一行
         return False
-    deadline = clock() + TOTAL_BUDGET_S
-
-    def left() -> float:
-        return deadline - clock()
-
-    def send(batch) -> Optional[BaseException]:
-        """送一批；成功回 None，失敗回例外。逾時取 min(單次逾時, 剩餘總時限)。"""
-        try:
-            post(url, {"items": batch}, min(timeout, max(left(), 0.001)), headers)
-            return None
-        except Exception as e:
-            return e
-
-    board_down = False
-    # 1. 待送檔先送（照輪次舊到新）；有一批失敗就停，沒送出的留著
-    kept: List[List[Dict[str, Any]]] = []
-    if pending:
-        n_pending = sum(len(r) for r in pending)
-        sent_pending = 0
-        stop = False
-        for rnd in pending:
-            if stop:
-                kept.append(rnd)
-                continue
-            rest = list(rnd)
-            while rest:
-                if left() <= 0:
-                    stop = True
-                    break
-                batch = rest[:ITEM_RESULTS_BATCH_MAX]
-                err = send(batch)
-                if err is not None:
-                    stop = True
-                    board_down = not _got_http_response(err)
-                    log.warning(f"ITEM_RESULTS pending_fail n={sum(len(r) for r in pending) - sent_pending} why={_why(err)}")
-                    break
-                sent_pending += len(batch)
-                rest = rest[ITEM_RESULTS_BATCH_MAX:]
-            if rest:
-                kept.append(rest)
-        if not kept:
-            log.info(f"ITEM_RESULTS pending_ok n={n_pending}")
-    # 2. 這輪紅項
-    unsent: List[Dict[str, Any]] = []
+    batches = item_result_batches(reds)
+    total = len(batches)
     ok_all = True
-    if reds:
-        batches = item_result_batches(reds)
-        total = len(batches)
-        sent = 0
-        http_fail = False
-        for i, batch in enumerate(batches, 1):
-            if board_down or left() <= 0:
-                unsent = [r for b in batches[i - 1:] for r in b]
-                break
-            err = send(batch)
-            if err is None:
-                sent += 1
-            elif _got_http_response(err):
-                http_fail = True
-                log.warning(f"ITEM_RESULTS post_fail batch={i}/{total} n={len(batch)} why={_why(err)}")   # 只印一行，其餘批照送
-            else:
-                board_down = True
-                unsent = [r for b in batches[i - 1:] for r in b]
-                break
-        marker = incomplete_marker(reds)
-        if unsent:
+    for i, batch in enumerate(batches, 1):
+        try:
+            post(url, {"items": batch}, timeout, headers)
+        except Exception as e:
             ok_all = False
-            marker_sent = left() > 0 and send([marker]) is None   # 看板掛了／時限用完：記號列只試一次（沒時間就不試）
-            if not marker_sent:
-                unsent.append(marker)
-            log.warning(f"ITEM_RESULTS board_down sent={sent}/{total} pending={len(unsent)}")
-        elif http_fail:
-            ok_all = False
-            if not _post_marker(send, marker, sleep, left):
-                unsent = [marker]                                # 記號列沒送出也不准丟：留待送
-        else:
-            log.info(f"ITEM_RESULTS post_ok batches={total} n={n}")
-    if pending_path is not None and (pending or unsent):
-        save_pending(pending_path, kept + ([unsent] if unsent else []))
-    return ok_all
+            log.warning(f"ITEM_RESULTS post_fail batch={i}/{total} n={len(batch)} why={_why(e)}")   # 只印一行，其餘批照送
+    if ok_all:
+        log.info(f"ITEM_RESULTS post_ok batches={total} n={n}")
+        return True
+    _post_marker(post, url, incomplete_marker(reds), timeout, headers, sleep)
+    return False
 
 
-def _post_marker(send, marker: Dict[str, Any], sleep: Callable[[float], None], left: Callable[[], float]) -> bool:
-    """補送記號列（3b：批拿到 HTTP 錯時）：只重試這一筆，最多 MARKER_ATTEMPTS 次、都在總時限內；
-    沒拿到 HTTP 回應就不再重試。仍失敗印一行 ITEM_RESULTS marker_fail。永不拋錯。"""
+def _post_marker(post, url: str, marker: Dict[str, Any], timeout: float, headers: Dict[str, str],
+                 sleep: Callable[[float], None]) -> bool:
+    """補送記號列：只重試這一筆，最多 MARKER_ATTEMPTS 次；仍失敗印一行 ITEM_RESULTS marker_fail。永不拋錯。"""
     why: Any = "?"
-    tries = 0
     for k in range(MARKER_ATTEMPTS):
         if k:
-            wait = MARKER_RETRY_WAIT_S[min(k - 1, len(MARKER_RETRY_WAIT_S) - 1)]
-            if left() <= wait:
-                break
             try:
-                sleep(wait)
+                sleep(MARKER_RETRY_WAIT_S[min(k - 1, len(MARKER_RETRY_WAIT_S) - 1)])
             except Exception:
                 pass
-        if left() <= 0:
-            break
-        tries += 1
-        err = send([marker])
-        if err is None:
+        try:
+            post(url, {"items": [marker]}, timeout, headers)
             return True
-        why = err
-        if not _got_http_response(err):
-            break
-    log.warning(f"ITEM_RESULTS marker_fail tries={tries} why={_why(why)}")
+        except Exception as e:
+            why = e
+    log.warning(f"ITEM_RESULTS marker_fail tries={MARKER_ATTEMPTS} why={_why(why)}")
     return False
+
+
+class ItemResultsSender:
+    """背景送逐項結果：submit 只丟佇列（不碰網路、立刻返回），一條 daemon 執行緒照順序呼叫 post_item_results。
+    執行緒只碰自己的佇列與 HTTP；送出端例外吞掉印一行 ITEM_RESULTS worker_error，執行緒照跑；
+    萬一執行緒還是死了，下一次 submit 重開並印 ITEM_RESULTS worker_restart。"""
+
+    def __init__(self, max_rounds: int = PENDING_MAX_ROUNDS):
+        self.max_rounds = max(1, int(max_rounds))
+        self._q: "collections.deque[Dict[str, Any]]" = collections.deque()
+        self._cv = threading.Condition()
+        self._busy = False
+        self._thread: Optional[threading.Thread] = None
+
+    def alive(self) -> bool:
+        t = self._thread
+        return bool(t and t.is_alive())
+
+    def submit(self, rows: List[Dict[str, Any]], base_url: Optional[str], token_file: str = "",
+               poster: Optional[Callable[..., None]] = None) -> bool:
+        """丟一輪進佇列；沒有紅項就不丟（回 False）。永不拋錯、不等網路。"""
+        try:
+            reds = [dict(r) for r in rows or () if isinstance(r, dict) and r.get("status") == "fail"]
+            if not reds:
+                return False
+            with self._cv:
+                if not self.alive():
+                    if self._thread is not None:
+                        log.warning("ITEM_RESULTS worker_restart")
+                    self._busy = False
+                    t = threading.Thread(target=self._run, name=SENDER_THREAD_NAME, daemon=True)
+                    t._jet_sender = self   # type: ignore[attr-defined]  # 測試辨認用
+                    self._thread = t
+                    t.start()
+                self._q.append({"rows": reds, "base_url": base_url, "token_file": token_file, "poster": poster})
+                while len(self._q) > self.max_rounds:
+                    old = self._q.popleft()
+                    log.warning(f"ITEM_RESULTS pending_drop n={len(old['rows'])}")
+                self._cv.notify_all()
+            return True
+        except Exception as e:
+            log.warning(f"ITEM_RESULTS submit_fail why={_why(e)}")
+            return False
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """等佇列送空（測試與關機前用；主迴圈不呼叫）。"""
+        end = time.monotonic() + timeout
+        with self._cv:
+            while self._q or self._busy:
+                if not self.alive():
+                    return not self._q and not self._busy
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(min(left, 0.1))
+            return True
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while not self._q:
+                    self._cv.wait()
+                job = self._q.popleft()
+                self._busy = True
+            try:
+                post_item_results(job["rows"], job["base_url"], job["token_file"], poster=job["poster"])
+            except Exception as e:
+                log.warning(f"ITEM_RESULTS worker_error why={_why(e)}")   # 吞掉，執行緒照跑
+            finally:
+                with self._cv:
+                    self._busy = False
+                    self._cv.notify_all()

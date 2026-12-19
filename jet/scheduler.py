@@ -1109,7 +1109,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
 
     def _post_item_results(self, j, res):
         """背景整輪（baseline→bg_gate）與合 main 前自測（selftest）跑完一輪，逐項結果送看板 item_results。
-        看板網址／權杖沿用既有設定（jobs＞source＞notify 目的地）；推不出來或送失敗都不影響判定（post_item_results 只印一行）。"""
+        看板網址／權杖沿用既有設定（jobs＞source＞notify 目的地）；推不出來或送失敗都不影響判定（post_item_results 只印一行）。
+        送出交背景執行緒（ItemResultsSender），主迴圈只丟佇列就返回。"""
         try:
             rows = _item_results.build_rows(
                 j.kind, j.branch, j.head_sha, res,
@@ -1119,9 +1120,10 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             base, token_file = _item_results.board_destination(self.cfg)
             if not base:
                 return                      # 沒接看板就不送，不洗 log
-            _item_results.post_item_results(rows, base, token_file,
-                                            poster=getattr(self, "item_results_poster", None),
-                                            pending_path=os.path.join(self.cfg.state_dir, _item_results.PENDING_FILE))
+            sender = getattr(self, "_item_sender", None)
+            if sender is None:
+                sender = self._item_sender = _item_results.ItemResultsSender()
+            sender.submit(rows, base, token_file, poster=getattr(self, "item_results_poster", None))   # 只丟佇列，背景送，不等網路
         except Exception as e:
             log.warning("ITEM_RESULTS post_fail n=0 why=%s", " ".join(str(e).split())[:200])
 
