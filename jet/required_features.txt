@@ -15,3 +15,4 @@ WT-CLEAN DiskGuard tests/test_wt_batch17.py # 符號與 DISK-STARVE 共用，靠
 BOARD-JOBS-PAGE post_item_results tests/test_item_results.py
 BOARD-JOBS-PAGE-BATCH item_result_batches tests/test_item_results.py
 BOARD-JOBS-PAGE-BATCH-ASYNC ItemResultsSender tests/test_item_results_async.py
+EARLY-CONFLICT _early_conflict_step tests/test_early_conflict.py
