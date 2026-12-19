@@ -40,6 +40,41 @@ const view = (r, full) => {
   return o;
 };
 
+// fields=summary 只回小欄位（不帶 spec/result 大欄位；commit_sha 與既有 commit 同值並存，舊客戶端照常讀）。
+// note 是小欄位（規格列之外多帶）：沿用判斷靠 note 的命令前綴先篩紅單再抓 detail，沒帶 note 就分不出哪張紅單是哪一項。
+const summaryView = r => {
+  let note = null; try { note = JSON.parse(r.spec).note || null; } catch { /* 壞值 */ }
+  return { id: r.id, branch: r.branch, commit: r.commit_sha, commit_sha: r.commit_sha, actor: r.actor,
+    status: r.status, created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at, ran_sha: r.ran_sha, note };
+};
+
+// 翻頁參數都是毫秒：since=<毫秒>、before=<毫秒>（照建立時間篩；test_jobs.created_at 存秒，這裡換算，見下方查詢）。
+// next_before 未到底時給下一頁的 before（毫秒數字；同一秒的單被切到頁界時給「毫秒:單號」組合游標，靠單號 id DESC 續翻不漏不重），到底給 null。
+// 舊呼叫（沒帶新參數）回應與行為完全不變（直接回陣列）；有帶新參數才回 {jobs, next_before} 包裝。
+const parseMs = v => {
+  if (v == null || v === '') return null;
+  const n = Number(Array.isArray(v) ? v[0] : v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+};
+const parseBefore = v => {
+  if (v == null || v === '') return null;
+  const s = String(v);
+  const i = s.indexOf(':');
+  if (i > 0) {
+    const ms = parseMs(s.slice(0, i));
+    return ms == null ? null : { ms, tie: s.slice(i + 1) };
+  }
+  const ms = parseMs(s);
+  return ms == null ? null : { ms, tie: null };
+};
+const pageLimit = url => Math.max(1, Math.min(Number(url.searchParams.get('limit')) || 50, 200));
+const hasPaging = url => url.searchParams.has('since') || url.searchParams.has('before') || url.searchParams.get('fields') === 'summary';
+
+// 逐項結果：GET 與 POST 共用。item_results.created_at 存毫秒，參數也是毫秒，不用換算。
+const ITEM_SOURCES = ['bg_gate', 'selftest', 'presubmit'];
+const itemView = r => ({ item: r.item || '', result_name: r.result_name || '', dep_key: r.dep_key || '', branch: r.branch, commit_sha: r.commit_sha,
+  status: r.status, source: r.source, job_id: r.job_id, created_at: r.created_at });
+
 // 回 Response 或 null（不是測試單的路徑）
 export async function handleJobs(req, env, path, url) {
   const db = env.DB;
@@ -71,16 +106,98 @@ export async function handleJobs(req, env, path, url) {
     }
     return json({ ok: true });
   }
+  if (path === '/api/item-results' && req.method === 'POST') {   // 排隊器送逐項結果（hook 權杖）：{items:[{item,dep_key?,branch?,commit_sha?,status,source?,job_id?,created_at?}]}，也收直接陣列
+    if (!bearerIs(req, env.HOOK_TOKEN)) return json({ error: 'unauthorized' }, 401);
+    const b = await req.json().catch(() => ({}));
+    const list = Array.isArray(b) ? b : (b.items || b.results || b.item_results);
+    if (!Array.isArray(list) || !list.length) return json({ error: 'items 陣列必填（至少一筆）' }, 400);
+    if (list.length > 1000) return json({ error: '一次最多 1000 筆' }, 400);
+    const rows = [];
+    for (const x of list) {
+      if (!x || typeof x !== 'object') return json({ error: '每一筆都要有 item 與 status' }, 400);
+      const item = String(x.item ?? '').trim();             // 工作名：沒有就空（缺工作名，下游 presubmit 當不能沿用）
+      const resultName = String(x.result_name ?? '').trim();
+      const status = String(x.status ?? '');
+      if ((!item && !resultName) || item.length > 300 || resultName.length > 300) return json({ error: 'item 與 result_name 至少給一個（各最長 300 字）' }, 400);
+      if (!['pass', 'fail'].includes(status)) return json({ error: 'status 只能是 pass 或 fail' }, 400);
+      const source = x.source == null ? null : String(x.source);
+      if (source && !ITEM_SOURCES.includes(source)) return json({ error: `source 只能是 ${ITEM_SOURCES.join('／')}` }, 400);
+      rows.push({ item, result_name: resultName, dep_key: String(x.dep_key ?? x.depKey ?? '').slice(0, 300),
+        branch: x.branch ? String(x.branch).slice(0, 200) : null,
+        commit_sha: x.commit_sha ? String(x.commit_sha).slice(0, 64) : (x.commit ? String(x.commit).slice(0, 64) : null),
+        status, source, job_id: x.job_id ? String(x.job_id).slice(0, 100) : null,
+        created_at: Number.isFinite(Number(x.created_at)) && Number(x.created_at) > 0 ? Math.floor(Number(x.created_at)) : null });
+    }
+    let prev = 0;   // 同批同毫秒時逐筆 +1ms，翻頁游標才切得開（時間最多漂移整批筆數的毫秒）
+    for (const r of rows) {
+      let ts = r.created_at ?? Date.now();
+      if (ts <= prev) ts = prev + 1;
+      prev = ts; r.created_at = ts;
+      await db.prepare('INSERT INTO item_results(item,result_name,dep_key,branch,commit_sha,status,source,job_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .bind(r.item, r.result_name, r.dep_key, r.branch, r.commit_sha, r.status, r.source, r.job_id, r.created_at).run();
+    }
+    return json({ ok: true, inserted: rows.length }, 201);
+  }
+  if (path === '/api/item-results' && req.method === 'GET') {   // 讀逐項結果（讀取權杖）：?since=&before=&item=&status=&source=&limit=，同翻頁法，回 {items, next_before}
+    if (!bearerIs(req, env.TOKEN, env.READ_TOKEN)) return json({ error: 'unauthorized' }, 401);
+    const plim = pageLimit(url);
+    const conds = [], args = [];
+    const sinceMs = parseMs(url.searchParams.get('since'));
+    if (sinceMs != null) { conds.push('created_at >= ?'); args.push(sinceMs); }
+    const before = parseBefore(url.searchParams.get('before'));
+    if (before) {
+      if (before.tie) { const tieN = Number(before.tie); conds.push('(created_at < ? OR (created_at = ? AND n < ?))'); args.push(before.ms, before.ms, Number.isFinite(tieN) ? tieN : 0); }
+      else { conds.push('created_at < ?'); args.push(before.ms); }
+    }
+    const item = url.searchParams.get('item');
+    if (item) { conds.push('item = ?'); args.push(item); }
+    const status = url.searchParams.get('status');
+    if (status) { conds.push('status = ?'); args.push(status.split(',')[0]); }
+    const source = url.searchParams.get('source');
+    if (source) { conds.push('source = ?'); args.push(source); }
+    const where = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+    const rows = (await db.prepare(`SELECT * FROM item_results${where} ORDER BY created_at DESC, n DESC LIMIT ?`).bind(...args, plim + 1).all()).results;
+    const page = rows.slice(0, plim);
+    let next_before = null;
+    if (rows.length > plim && page.length) {
+      const last = page[page.length - 1], extra = rows[plim];
+      next_before = last.created_at === extra.created_at ? `${last.created_at}:${last.n}` : last.created_at;
+    }
+    return json({ items: page.map(itemView), next_before });
+  }
   if (!path.startsWith('/api/jobs')) return null;
   const write = req.method !== 'GET';
   if (!(write ? bearerIs(req, env.TOKEN) : bearerIs(req, env.TOKEN, env.READ_TOKEN))) return json({ error: 'unauthorized' }, 401);
   if (path === '/api/jobs' && req.method === 'GET') {
     const st = url.searchParams.get('status'), lim = Math.min(Number(url.searchParams.get('limit')) || 50, 200);
     const sts = st ? st.split(',').filter(Boolean) : null;
-    const r = sts
-      ? await db.prepare(`SELECT * FROM test_jobs WHERE status IN (${sts.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT ?`).bind(...sts, lim).all()
-      : await db.prepare('SELECT * FROM test_jobs ORDER BY created_at DESC LIMIT ?').bind(lim).all();
-    return json(r.results.map(x => view(x, false)));
+    if (!hasPaging(url)) {   // 舊行為原樣：陣列、原排序、原欄位
+      const r = sts
+        ? await db.prepare(`SELECT * FROM test_jobs WHERE status IN (${sts.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT ?`).bind(...sts, lim).all()
+        : await db.prepare('SELECT * FROM test_jobs ORDER BY created_at DESC LIMIT ?').bind(lim).all();
+      return json(r.results.map(x => view(x, false)));
+    }
+    // 翻頁：since/before 是毫秒；created_at 存秒 → since 用 ceil(ms/1000)（含界），before 用 created_at*1000 < ms（等價 created_at < ceil(ms/1000)）
+    const plim = pageLimit(url);
+    const conds = [], args = [];
+    if (sts) { conds.push(`status IN (${sts.map(() => '?').join(',')})`); args.push(...sts); }
+    const sinceMs = parseMs(url.searchParams.get('since'));
+    if (sinceMs != null) { conds.push('created_at >= ?'); args.push(Math.ceil(sinceMs / 1000)); }
+    const before = parseBefore(url.searchParams.get('before'));
+    if (before) {
+      if (before.tie) { conds.push('(created_at < ? OR (created_at = ? AND id < ?))'); args.push(Math.floor(before.ms / 1000), Math.floor(before.ms / 1000), before.tie); }
+      else { conds.push('created_at < ?'); args.push(Math.ceil(before.ms / 1000)); }
+    }
+    const where = conds.length ? ` WHERE ${conds.join(' AND ')}` : '';
+    const rows = (await db.prepare(`SELECT * FROM test_jobs${where} ORDER BY created_at DESC, id DESC LIMIT ?`).bind(...args, plim + 1).all()).results;
+    const page = rows.slice(0, plim);
+    let next_before = null;
+    if (rows.length > plim && page.length) {
+      const last = page[page.length - 1], extra = rows[plim];
+      next_before = last.created_at === extra.created_at ? `${last.created_at * 1000}:${last.id}` : last.created_at * 1000;
+    }
+    const summary = url.searchParams.get('fields') === 'summary';
+    return json({ jobs: page.map(x => summary ? summaryView(x) : view(x, false)), next_before });
   }
   if (req.method === 'GET' && (m = path.match(/^\/api\/jobs\/([^/]+)$/))) {
     const j = await db.prepare('SELECT * FROM test_jobs WHERE id=?').bind(m[1]).first();

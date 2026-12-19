@@ -48,6 +48,7 @@ class JobResult:
     duration_s: float = 0.0
     cpu_s: Optional[float] = None      # 逾時時：整個工作群組用掉的 CPU 秒數
     overloaded: bool = False           # 逾時、而且當時系統超載、工作拿到的 CPU 遠低於配給：不是測試的錯
+    item_results: List[Dict[str, str]] = field(default_factory=list)   # 報告裡每一項的結果（item=工作名(可空)/result_name/status pass|fail/dep_key），給看板逐項結果用；沒報告就空
 
 
 class ExecutorError(Exception):
@@ -166,6 +167,42 @@ def read_report(path: str) -> Optional[List[str]]:
         return [str(it["id"]) for it in items if it.get("status") in RED]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def read_report_items(path: str) -> Optional[List[Dict[str, str]]]:
+    """報告裡每一項的結果：[{"item": 工作名(可空), "result_name": 報告項目名, "status": pass|fail, "dep_key"}]
+    （fail/timeout 都算 fail；skip 等其他狀態略過。item 取報告的 job 欄位（plan.py 工作名），沒有就空字串＝缺工作名；
+    result_name 是報告的 id（RESULT 名，留給人看）。dep_key 取報告該項自帶的指紋欄位，沒有就空字串。
+    報告不存在、壞、沒有項目回 None。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        items = d["items"]
+        if not isinstance(items, list) or not items:
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    out: List[Dict[str, str]] = []
+    seen: Dict[str, int] = {}
+    for it in items:
+        if not isinstance(it, dict) or it.get("id") is None:
+            continue
+        name = str(it["id"])
+        st = str(it.get("status") or "")
+        if st in RED:
+            status = "fail"
+        elif st == "pass":
+            status = "pass"
+        else:
+            continue
+        row = {"item": str(it.get("job") or ""), "result_name": name, "status": status,
+               "dep_key": str(it.get("dep_key") or it.get("depKey") or "")}
+        if name in seen:      # 同名以最後一次為準（報告產生端已去重，這裡再保底）
+            out[seen[name]] = row
+        else:
+            seen[name] = len(out)
+            out.append(row)
+    return out or None
 
 
 def read_report_summaries(path: str) -> Dict[str, str]:
@@ -401,8 +438,10 @@ class Executor:
             status = "fail" if items else "pass"   # 退出碼 0 但報告有紅項：以報告為準
         else:
             status = "fail" if items else "infra"  # 退出碼 1 卻零個紅項：前後矛盾，重跑
+        rep_items = read_report_items(h.job.report_path) if forced != "cancelled" else None
         h.result = JobResult(status=status, exit_code=rc, failed_items=items, duration_s=dur,
-                             cpu_s=h.cpu_s, overloaded=h.overloaded and status == "timeout")
+                             cpu_s=h.cpu_s, overloaded=h.overloaded and status == "timeout",
+                             item_results=list(rep_items or []) if rep is not None else [])
         self._live.discard(h)
         return h.result
 
