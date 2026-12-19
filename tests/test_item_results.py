@@ -1,6 +1,7 @@
 """逐項結果送看板：報告解析、列組裝、送出失敗只印一行不擋判定。"""
 import json
 import os
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -99,7 +100,112 @@ class Post(unittest.TestCase):
         self.assertFalse(ok)
         lines = [m for m in cm.output if "ITEM_RESULTS post_fail" in m]
         self.assertEqual(len(lines), 1)
-        self.assertIn("ITEM_RESULTS post_fail n=2 why=對方回 500", lines[0])
+        self.assertIn("ITEM_RESULTS post_fail batch=1/1 n=2 why=對方回 500", lines[0])   # 格式依 12-19 15:20 裁定改帶批號
+
+
+class PostBatches(unittest.TestCase):
+    """分批送（TOOL-BOARD-JOBS-PAGE-BATCH）：每批 ≤ 看板上限、一批失敗其餘照送、空列表不送。"""
+
+    def test_limit_matches_board_js(self):
+        js = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "board", "src", "jobs.js")
+        with open(js, encoding="utf-8") as f:
+            src = f.read()
+        i = src.index("'/api/item-results' && req.method === 'POST'")
+        m = re.search(r"list\.length\s*>\s*(\d+)", src[i:])
+        self.assertIsNotNone(m, "看板 jobs.js item-results POST 找不到 list.length > N 那行")
+        self.assertEqual(int(m.group(1)), item_results.BOARD_ITEM_RESULTS_MAX)
+
+    def test_2769_rows_three_posts(self):
+        rows = [{"item": f"i{k}", "status": "pass"} for k in range(2769)]
+        calls = []
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(rows, "https://board.example", poster=lambda u, p, t, h: calls.append(p["items"]))
+        self.assertTrue(ok)
+        self.assertEqual([len(c) for c in calls], [1000, 1000, 769])
+        self.assertTrue(all(len(c) <= item_results.BOARD_ITEM_RESULTS_MAX for c in calls))
+        self.assertEqual([r for c in calls for r in c], rows)   # 不漏、不重、順序照舊
+        self.assertEqual([m for m in cm.output if "ITEM_RESULTS" in m], ["INFO:jet:ITEM_RESULTS post_ok batches=3 n=2769"])
+
+    def test_middle_batch_400_others_still_sent(self):
+        rows = [{"item": f"i{k}", "status": "pass"} for k in range(2769)]
+        calls = []
+
+        def poster(url, payload, timeout, headers):
+            calls.append(len(payload["items"]))
+            if len(calls) == 2:
+                raise NotifyError("對方回 400")
+
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(rows, "https://board.example", poster=poster, sleep=lambda s: None)
+        self.assertFalse(ok)
+        self.assertEqual(calls, [1000, 1000, 769, 1])   # 三批照送，最後補一筆記號列
+        lines = [m for m in cm.output if "ITEM_RESULTS" in m]
+        self.assertEqual(lines, ["WARNING:jet:ITEM_RESULTS post_fail batch=2/3 n=1000 why=對方回 400"])
+
+    def test_reds_first_and_marker_after_failed_batch(self):
+        rows = [{"item": f"i{k}", "result_name": f"r{k}", "status": "pass", "source": "bg_gate", "branch": "main",
+                 "commit_sha": "abc", "created_at": 123} for k in range(2769)]
+        for k in (5, 1500, 2700):
+            rows[k] = dict(rows[k], status="fail")
+        sent = []
+
+        def poster(url, payload, timeout, headers):
+            sent.append(payload["items"])
+            if len(sent) == 2:
+                raise NotifyError("對方回 400")
+
+        with self.assertLogs("jet", level="INFO"):
+            item_results.post_item_results(rows, "https://board.example", poster=poster, sleep=lambda s: None)
+        self.assertEqual([r["result_name"] for r in sent[0][:3]], ["r5", "r1500", "r2700"])   # 紅項全在第 1 批最前面
+        self.assertTrue(all(r["status"] == "pass" for b in sent[1:3] for r in b))
+        self.assertEqual(sent[-1], [{"item": "", "result_name": "ITEM_RESULTS_INCOMPLETE", "dep_key": "",
+                                     "branch": "main", "commit_sha": "abc", "status": "fail", "source": "bg_gate",
+                                     "job_id": None, "created_at": 123}])
+
+    def test_marker_retried_then_marker_fail(self):
+        rows = [{"item": "a", "status": "pass", "source": "selftest", "created_at": 1}]
+        calls, waits = [], []
+
+        def poster(url, payload, timeout, headers):
+            calls.append(payload["items"])
+            raise NotifyError("對方回 503")
+
+        with self.assertLogs("jet", level="INFO") as cm:
+            ok = item_results.post_item_results(rows, "https://board.example", poster=poster, sleep=waits.append)
+        self.assertFalse(ok)
+        self.assertEqual(len(calls), 1 + item_results.MARKER_ATTEMPTS)   # 1 批 + 記號列 3 次
+        self.assertTrue(all(c[0]["result_name"] == "ITEM_RESULTS_INCOMPLETE" for c in calls[1:]))
+        self.assertEqual(item_results.MARKER_ATTEMPTS, 3)
+        self.assertLessEqual(sum(waits), 10.0)
+        lines = [m for m in cm.output if "ITEM_RESULTS" in m]
+        self.assertEqual(lines, ["WARNING:jet:ITEM_RESULTS post_fail batch=1/1 n=1 why=對方回 503",
+                                 "WARNING:jet:ITEM_RESULTS marker_fail tries=3 why=對方回 503"])
+
+    def test_marker_second_try_ok(self):
+        calls = []
+
+        def poster(url, payload, timeout, headers):
+            calls.append(payload["items"])
+            if len(calls) <= 2:
+                raise NotifyError("對方回 500")
+
+        with self.assertLogs("jet", level="INFO") as cm:
+            item_results.post_item_results([{"item": "a", "status": "pass"}], "https://board.example",
+                                           poster=poster, sleep=lambda s: None)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(any("marker_fail" in m for m in cm.output))
+
+    def test_empty_not_sent(self):
+        calls = []
+        self.assertTrue(item_results.post_item_results([], "https://board.example", poster=lambda *a: calls.append(a)))
+        self.assertEqual(calls, [])
+        self.assertEqual(item_results.item_result_batches([]), [])
+
+    def test_exactly_limit_is_one_post(self):
+        rows = [{"item": "a", "status": "pass"}] * item_results.BOARD_ITEM_RESULTS_MAX
+        calls = []
+        self.assertTrue(item_results.post_item_results(rows, "https://board.example", poster=lambda u, p, t, h: calls.append(len(p["items"]))))
+        self.assertEqual(calls, [item_results.BOARD_ITEM_RESULTS_MAX])
 
 
 class ItemsExecutor(FakeExecutor):
@@ -159,7 +265,7 @@ class SchedulerPost(unittest.TestCase):
         self.assertEqual(row["state"], "rejected")   # 判定照舊：自測紅被退回
         self.assertIn("t1", row["reject_reason"])
         self.assertTrue(calls)
-        self.assertTrue(any("ITEM_RESULTS post_fail n=" in m and "why=對方回 500" in m for m in cm.output), cm.output)
+        self.assertTrue(any("ITEM_RESULTS post_fail batch=" in m and "why=對方回 500" in m for m in cm.output), cm.output)
 
 
 if __name__ == "__main__":

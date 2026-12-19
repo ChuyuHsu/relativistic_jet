@@ -13,3 +13,4 @@ PUSH-RETRY PUSH_RETRY_DELAYS_S tests/test_gitops.py
 SELFTEST-RESERVE reserve_for_selftest tests/test_selftest_reserve.py
 WT-CLEAN DiskGuard tests/test_wt_batch17.py # 符號與 DISK-STARVE 共用，靠測試把關
 BOARD-JOBS-PAGE post_item_results tests/test_item_results.py
+BOARD-JOBS-PAGE-BATCH item_result_batches tests/test_item_results.py

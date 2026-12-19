@@ -4,7 +4,12 @@
 沒有再看 source 設定（清單網址的 origin＋權杖檔），再沒有看 notify 目的地的 hooks/queue 網址。
 項目名、指紋（dep_key）都來自被測專案執行時產生的報告，jet 程式不寫任何專案特定的項目名或指紋算法。
 
-送失敗只印一行 ITEM_RESULTS post_fail，不影響該輪判定、不重試。
+一輪的列分批送（每批 ≤ BOARD_ITEM_RESULTS_MAX）；某批失敗只印一行 ITEM_RESULTS post_fail batch=i/總批，
+其餘批照送；全部成功印一行 ITEM_RESULTS post_ok。紅項（status=fail）排在最前面的批先送；
+任一批失敗，最後補送一筆記號列（result_name=ITEM_RESULTS_INCOMPLETE、缺工作名、缺 dep_key、status=fail），
+讓下游把整窗當「不能沿用」（8+9 presubmit 的 item_result_unnamed），漏一批不會變成「讀起來沒紅」。
+記號列只重試它自己（最多 MARKER_ATTEMPTS 次、總等待 ≤ 10 秒），仍失敗印 ITEM_RESULTS marker_fail。
+批本身不重試，不影響該輪判定，永不拋錯。
 """
 import logging
 import time
@@ -17,6 +22,13 @@ log = logging.getLogger("jet")
 
 SOURCE_BY_KIND = {"baseline": "bg_gate", "selftest": "selftest"}
 POST_TIMEOUT_S = 10.0
+# 看板 POST /api/item-results 一次最多收的筆數。出處：看板 board/src/jobs.js item-results 那行
+# `if (list.length > 1000) return json({ error: '一次最多 1000 筆' }, 400);`（看板端不改）。
+# tests/test_item_results.py 讀那個 js 檔抓數字比對，兩邊不同就紅。
+BOARD_ITEM_RESULTS_MAX = 1000
+INCOMPLETE_MARKER = "ITEM_RESULTS_INCOMPLETE"   # 有批送失敗時補送的記號列 result_name
+MARKER_ATTEMPTS = 3                              # 記號列最多送幾次（Opus High 12-19 15:25 裁定 3b）
+MARKER_RETRY_WAIT_S = (2.0, 4.0)                 # 記號列每次重試前等幾秒；總和 ≤ 10 秒
 
 
 def _origin(url: Optional[str]) -> Optional[str]:
@@ -105,14 +117,34 @@ def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
     return rows
 
 
+def _why(why: Any) -> str:
+    return " ".join(str(why or "?").split())[:200] or "?"
+
+
 def _fail_line(n: int, why: Any) -> str:
-    w = " ".join(str(why or "?").split())[:200] or "?"
-    return f"ITEM_RESULTS post_fail n={n} why={w}"
+    return f"ITEM_RESULTS post_fail n={n} why={_why(why)}"
+
+
+def item_result_batches(rows: List[Dict[str, Any]], size: int = BOARD_ITEM_RESULTS_MAX) -> List[List[Dict[str, Any]]]:
+    """把一輪的列照原順序切成每批 ≤ size 筆；空列表回空（不送）。"""
+    size = max(1, int(size))
+    return [rows[i:i + size] for i in range(0, len(rows), size)]
+
+
+def incomplete_marker(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """有批送失敗時補送的記號列：缺工作名、缺 dep_key 的 fail 列，source／created_at／分支／提交同該輪。"""
+    r0 = rows[0] if rows else {}
+    return {"item": "", "result_name": INCOMPLETE_MARKER, "dep_key": "", "branch": r0.get("branch"),
+            "commit_sha": r0.get("commit_sha"), "status": "fail", "source": r0.get("source"),
+            "job_id": None, "created_at": r0.get("created_at")}
 
 
 def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token_file: str = "",
-                      poster: Optional[Callable[..., None]] = None, timeout: float = POST_TIMEOUT_S) -> bool:
-    """送一批逐項結果到看板 POST /api/item-results（hook 權杖）。成功回 True；失敗印一行 ITEM_RESULTS post_fail 回 False，永不拋錯。"""
+                      poster: Optional[Callable[..., None]] = None, timeout: float = POST_TIMEOUT_S,
+                      sleep: Callable[[float], None] = time.sleep) -> bool:
+    """分批送逐項結果到看板 POST /api/item-results（hook 權杖），每批 ≤ BOARD_ITEM_RESULTS_MAX 筆，紅項排最前面的批。
+    全部批成功回 True 並印一行 ITEM_RESULTS post_ok batches=… n=…；
+    某批失敗印一行 ITEM_RESULTS post_fail batch=i/總批 n=該批筆數 why=…、其餘批照送，最後補送記號列，回 False。永不拋錯。"""
     if not rows:
         return True
     n = len(rows)
@@ -123,8 +155,41 @@ def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token
         if token_file:
             headers["Authorization"] = "Bearer " + _notify.read_token(token_file)
         post = poster or _notify.post_json
-        post(str(base_url).rstrip("/") + "/api/item-results", {"items": rows}, timeout, headers)
-        return True
+        url = str(base_url).rstrip("/") + "/api/item-results"
     except Exception as e:
-        log.warning(_fail_line(n, e))   # 只印一行（jet 的 log），不影響判定、不重試
+        log.warning(_fail_line(n, e))   # 連線設定就失敗：整輪只印一行
         return False
+    ordered = sorted(rows, key=lambda r: 0 if r.get("status") == "fail" else 1)   # 穩定排序：紅項先送，其餘順序不變
+    batches = item_result_batches(ordered)
+    total = len(batches)
+    ok_all = True
+    for i, batch in enumerate(batches, 1):
+        try:
+            post(url, {"items": batch}, timeout, headers)
+        except Exception as e:
+            ok_all = False
+            log.warning(f"ITEM_RESULTS post_fail batch={i}/{total} n={len(batch)} why={_why(e)}")   # 只印一行，其餘批照送
+    if ok_all:
+        log.info(f"ITEM_RESULTS post_ok batches={total} n={n}")
+        return True
+    _post_marker(post, url, incomplete_marker(ordered), timeout, headers, sleep)
+    return False
+
+
+def _post_marker(post, url: str, marker: Dict[str, Any], timeout: float, headers: Dict[str, str],
+                 sleep: Callable[[float], None]) -> bool:
+    """補送記號列：只重試這一筆，最多 MARKER_ATTEMPTS 次；仍失敗印一行 ITEM_RESULTS marker_fail。永不拋錯。"""
+    why: Any = "?"
+    for k in range(MARKER_ATTEMPTS):
+        if k:
+            try:
+                sleep(MARKER_RETRY_WAIT_S[min(k - 1, len(MARKER_RETRY_WAIT_S) - 1)])
+            except Exception:
+                pass
+        try:
+            post(url, {"items": [marker]}, timeout, headers)
+            return True
+        except Exception as e:
+            why = e
+    log.warning(f"ITEM_RESULTS marker_fail tries={MARKER_ATTEMPTS} why={_why(why)}")
+    return False
