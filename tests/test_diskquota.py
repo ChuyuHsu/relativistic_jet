@@ -14,33 +14,72 @@ def cfg(**kw):
     d = dict(disk_quota_mb=100, disk_measure_paths=[], disk_idle_globs=[], disk_idle_exclude=[], disk_idle_marker=[], disk_target_ratio=0.9,
              disk_floor_free_mb=0, disk_sweep_s=600, disk_min_age_s=1800, disk_idle_age_s=86400, disk_idle_owner_up=2,
              disk_worktree_globs=[], disk_worktree_exclude=[], disk_worktree_remote="origin",
-             disk_worktree_min_age_s=86400, disk_worktree_target_ratio=0.95, disk_blocked_after_s=600)
+             disk_worktree_min_age_s=86400, disk_worktree_target_ratio=0.95,
+             disk_blocked_after_s=600, main_branch="main")
     d.update(kw)
     return SimpleNamespace(**d)
 
 
+DEV_IDENT = ("dev", "dev@x", "dev", "dev@x")
+JET_IDENT = ("jet", "jet@localhost", "jet", "jet@localhost")   # 與 gitops._IDENT 一致（排隊器建立提交的身分）
+
+
 class FakeGit:
-    """假 git：預設乾淨＋已推上遠端；dirty／unpushed 用路徑集合控制（第二階段五條件反例用）。"""
+    """假 git：預設乾淨＋已推上遠端；dirty／unpushed（未推數）／no_remote／detached／cherry／contains／ahead／ident 控制（第二階段五條件與第 1、2 類反例用）。"""
 
     def __init__(self):
         self.dirty = set()
         self.unpushed = {}      # 路徑 → 未推提交數（字串）
         self.no_remote = set()  # 路徑：沒有遠端對應
+        self.detached = set()   # 路徑：detached HEAD
+        self.cherry = {}        # 路徑 → (rc, 輸出)
+        self.contains = {}      # 路徑 → (rc, 輸出)（branch -r --contains）
+        self.heads = {}         # 路徑 → HEAD sha
+        self.ahead = {}         # 路徑 → 未推 sha 清單（蓋過 unpushed 數）
+        self.ident = {}         # sha → (作者名, 作者信, 提交者名, 提交者信)
+        self.delete_on_status = set()   # 路徑：status 被查到時先把目錄刪掉（模擬外部每日腳本先刪）
+
+    def ahead_shas(self, p):
+        if p in self.ahead:
+            return list(self.ahead[p])
+        try:
+            n = int(self.unpushed.get(p, "0") or 0)
+        except ValueError:
+            n = 0
+        return ["%040x" % (i + 1) for i in range(n)]
 
     def __call__(self, argv):
         p, args = argv[2], argv[3:]
         if args[:2] == ["rev-parse", "--is-inside-work-tree"]:
             return (0, "true\n")
         if args[:1] == ["status"]:
+            if p in self.delete_on_status:
+                shutil.rmtree(p, ignore_errors=True)
             return (0, " M f\n") if p in self.dirty else (0, "")
         if args[:1] == ["symbolic-ref"]:
-            return (0, "dev/x\n")
+            return (1, "") if p in self.detached else (0, "dev/x\n")
+        if args == ["rev-parse", "HEAD"]:
+            return (0, self.heads.get(p, "a" * 40) + "\n")
         if "@{upstream}" in args:
             return (1, "") if p in self.no_remote else (0, "origin/dev/x\n")
         if args[:1] == ["show-ref"]:
             return (1, "")
         if args[:1] == ["rev-list"]:
-            return (0, self.unpushed.get(p, "0") + "\n")
+            if "--count" in args:
+                return (0, str(len(self.ahead_shas(p))) + "\n")
+            shas = self.ahead_shas(p)
+            return (0, "\n".join(shas) + ("\n" if shas else ""))
+        if args[:1] == ["cherry"]:
+            return self.cherry.get(p, (1, ""))
+        if args[:1] == ["branch"]:
+            return self.contains.get(p, (0, ""))
+        if args[:1] == ["log"] and "--no-walk" in args:
+            out = []
+            for s in args:
+                if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
+                    an, ae, cn, ce = self.ident.get(s, DEV_IDENT)
+                    out.append(f"{s}|{an}|{ae}|{cn}|{ce}")
+            return (0, "\n".join(out) + ("\n" if out else ""))
         if args[:1] == ["worktree"]:
             return (0, "")
         return (1, "")
@@ -319,6 +358,80 @@ class T(unittest.TestCase):
         listed = subprocess.run(["git", "-C", main, "worktree", "list", "--porcelain"],
                                 capture_output=True, text=True, env=env).stdout
         self.assertNotIn("wt_clean", listed)          # git 登記也清掉了
+
+    # ---------- 第 1、2 類豁免與外部刪除 ----------
+    def test_stage2_class2_cherry_all_minus_deleted_and_plus_kept(self):
+        p1, root = self.tree("wt_c2pos", 30, 150)
+        fake1 = FakeGit()
+        fake1.unpushed[p1] = "2"
+        fake1.cherry[p1] = (0, "- " + "c" * 40 + "\n- " + "d" * 40 + "\n")   # 全 `-`：內容已在遠端
+        g1 = self.wt_guard(fake=fake1)
+        g1.sweep(set())
+        self.assertFalse(os.path.exists(p1))
+        p2, _ = self.tree("wt_c2neg", 30, 150, root)
+        fake2 = FakeGit()
+        fake2.unpushed[p2] = "2"
+        fake2.cherry[p2] = (0, "+ " + "c" * 40 + "\n- " + "d" * 40 + "\n")   # 有一個是遠端沒有的內容
+        g2 = self.wt_guard(fake=fake2)
+        g2.sweep(set())
+        self.assertTrue(os.path.exists(p2))
+        self.assertIn("未推上遠端", g2.undeletable_worktrees[0]["reason"])
+
+    def test_stage2_class1_own_shas_and_mixed_kept(self):
+        sa, sb = "0" * 38 + "aa", "0" * 38 + "bb"
+        p1, root = self.tree("wt_c1pos", 30, 150)
+        fake1 = FakeGit()
+        fake1.ahead[p1] = [sa, sb]
+        g1 = self.wt_guard(fake=fake1)
+        g1.own_shas = {sa, sb}                                    # 全部是排隊器自己產的（狀態檔快照）
+        g1.sweep(set())
+        self.assertFalse(os.path.exists(p1))
+        p2, _ = self.tree("wt_c1neg", 30, 150, root)
+        fake2 = FakeGit()
+        fake2.ahead[p2] = [sa, sb]                                # sb 不是排隊器產的（開發串的提交在上面）
+        g2 = self.wt_guard(fake=fake2)
+        g2.own_shas = {sa}
+        g2.sweep(set())
+        self.assertTrue(os.path.exists(p2))
+        self.assertIn("未推上遠端", g2.undeletable_worktrees[0]["reason"])
+
+    def test_stage2_class1_jet_identity_deleted(self):
+        sa, sb = "0" * 38 + "cc", "0" * 38 + "dd"
+        p, _r = self.tree("wt_c1id", 30, 150)
+        fake = FakeGit()
+        fake.ahead[p] = [sa, sb]
+        fake.ident = {sa: JET_IDENT, sb: JET_IDENT}               # 作者＋提交者都是排隊器身分
+        g = self.wt_guard(fake=fake)
+        g.sweep(set())
+        self.assertFalse(os.path.exists(p))
+
+    def test_stage2_target_85pct_stops(self):
+        old, root = self.tree("wt_a", 36, 40)
+        mid, _ = self.tree("wt_b", 34, 40, root)
+        new, _ = self.tree("wt_c", 32, 40, root)
+        g = self.wt_guard(disk_worktree_target_ratio=0.85)        # 用量 120 > 100；刪最舊 40 → 80 ≤ 85 就停
+        g.sweep(set())
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(mid))
+        self.assertTrue(os.path.exists(new))
+        self.assertLessEqual(g.usage_mb, 85)
+
+    def test_stage2_externally_deleted_tree_treated_as_cleaned(self):
+        p, _r = self.tree("wt_gone", 50, 150)
+        fake = FakeGit()
+        fake.delete_on_status.add(p)              # 分類中途目錄被外部（每日腳本）刪掉
+        g = self.wt_guard(fake=fake)
+        g.sweep(set())                             # 不報錯
+        self.assertFalse(os.path.exists(p))
+        self.assertEqual(g.last_worktree_removed, [p])   # 當成已清
+        self.assertEqual(g.undeletable_worktrees, [])
+
+    def test_undeletable_carries_branch_and_size(self):
+        g, p = self._one_blocked_tree(setup=lambda f, x: f.dirty.add(x))
+        e = g.undeletable_worktrees[0]
+        self.assertEqual(e["path"], p)
+        self.assertEqual(e["branch"], "dev/x")
+        self.assertEqual(e["size_mb"], 150)
 
     # ---------- blocked: disk ----------
     def test_blocked_disk_appears_after_10min_and_clears(self):

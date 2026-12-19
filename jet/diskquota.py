@@ -11,9 +11,14 @@
   4. 第二階段：快取清完還是超過 quota，就整棵刪 disk.worktree_globs 裡完全閒置的 worktree
      （不在租約／排隊工作、沒有活行程指到、超過 worktree_min_age_seconds 沒有檔案改動、
      git status 乾淨、目前分支沒有未推上遠端的提交），從最舊的刪起，刪到 quota×
-     worktree_target_ratio（預設 95%）就停；刪不掉的（含原因）留在名單上印出來。
+     worktree_target_ratio（預設 95%，開發機設定改 85%）就停；刪不掉的（含原因、分支、
+     大小）留在名單上印出來。「沒推」有兩種豁免：排隊器自己產的提交（狀態檔裡記著的
+     sha，或用排隊器身分建立的提交）全部未推時不算擋；`git cherry` 對遠端版本全 `-`
+     （內容已在遠端）也算已推。其餘四條照舊。刪之前目錄若已不在（例如被外部每日腳本
+     刪了），當成已清、不報錯。
 清不下去要叫：超額又有排隊單、等超過 blocked_after_seconds 還不派新單，note_blocked 回
-``blocked: disk``（用量／額度／等了幾分鐘／刪不掉名單），恢復時自動清掉。
+``blocked: disk``（用量／額度／等了幾分鐘／刪不掉名單），恢復時自動清掉；看板在
+``/api/workflow`` 頂端把持續超過 20 分鐘的 blocked（任一原因）顯示成一行紅字。
 「在用」的判斷（任何一條成立就不動）：
   · 資料庫裡 queued／running 的工作的 workdir，或排隊器記得的執行中工作目錄；
   · extra_protected_paths 快照裡的路徑（主行程算好放進來，例如還不能清的測試單 log）——
@@ -29,6 +34,8 @@ import subprocess
 import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from .gitops import _IDENT
 
 log = logging.getLogger("jet.disk")
 
@@ -163,6 +170,7 @@ class DiskGuard:
         self.blocked_info: Optional[Dict] = None     # 目前 blocked: disk 資訊（沒有就 None）
         self._pending_since: Optional[float] = None  # 超額期間第一次看到有排隊單的時間
         self.extra_protected_paths: List[str] = []   # 主行程每輪更新的保護快照（路徑清單）；背景清理只讀不算
+        self.own_shas: Set[str] = set()              # 主行程每輪從狀態檔快照進來的「排隊器自己產的提交」sha（第二階段第 1 類用）；背景清理只讀
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
@@ -308,19 +316,65 @@ class DiskGuard:
                 out.append(p)
         return out
 
-    def _git_reason(self, p: str) -> Optional[str]:
-        """git 兩關：status 乾淨、目前分支（或 HEAD）已推上遠端。過回 None，沒過回原因（查不到一律當沒過）。"""
+    def _cherry_all_minus(self, p: str, ref: str) -> bool:
+        """git cherry 對 ref 全 `-`（內容已在遠端，只是 hash 不同）才回 True。"""
+        if not ref:
+            return False
+        rc, out = self._git(p, "cherry", ref, "HEAD")
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        return rc == 0 and bool(lines) and all(ln.startswith("-") for ln in lines)
+
+    def _all_own_commits(self, p: str, shas: List[str]) -> bool:
+        """未推的提交是不是全部排隊器自己產的（第 1 類）：sha 在主行程快照的 own_shas 裡，
+        或作者＋提交者都是排隊器建立提交的身分（gitops._IDENT，壓合／重產／文件提交都用它）。
+        不看提交訊息。有一顆不是自己產的就回 False。"""
+        if not shas:
+            return False
+        own = getattr(self, "own_shas", None) or set()
+        todo = [s for s in shas if s not in own]
+        if not todo:
+            return True
+        jet_id = (_IDENT.get("GIT_AUTHOR_NAME", ""), _IDENT.get("GIT_AUTHOR_EMAIL", ""),
+                  _IDENT.get("GIT_COMMITTER_NAME", ""), _IDENT.get("GIT_COMMITTER_EMAIL", ""))
+        rc, out = self._git(p, "log", "--no-walk", "--format=%H|%an|%ae|%cn|%ce", *todo)
+        ident: Dict[str, Tuple[str, str, str, str]] = {}
+        if rc == 0:
+            for ln in out.splitlines():
+                parts = ln.split("|")
+                if len(parts) == 5:
+                    ident[parts[0]] = (parts[1], parts[2], parts[3], parts[4])
+        return all(ident.get(s) == jet_id for s in todo)
+
+    def _rev_list(self, p: str, *args: str) -> Optional[List[str]]:
+        rc, out = self._git(p, "rev-list", *args)
+        if rc != 0:
+            return None
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _git_detail(self, p: str) -> Dict:
+        """git 狀態一次查清：is_git／dirty_n／branch／head／ref／unpushed_shas／pushed_ok／reason。
+        pushed_ok＝已推（或第 1、2 類豁免）；reason 是沒過的唯一原因（dirty 優先，其餘照舊順序）。"""
+        d: Dict = {"is_git": False, "dirty_n": 0, "branch": "", "head": "", "ref": "",
+                   "unpushed_shas": [], "pushed_ok": False, "reason": None}
         rc, out = self._git(p, "rev-parse", "--is-inside-work-tree")
         if rc != 0 or out.strip() != "true":
-            return "不是 git 工作樹，無法確認狀態乾淨"
+            d["reason"] = "不是 git 工作樹，無法確認狀態乾淨"
+            return d
+        d["is_git"] = True
         rc, out = self._git(p, "status", "--porcelain")
         if rc != 0:
-            return "git status 查不到，無法確認乾淨"
-        if out.strip():
-            return "git status 不乾淨（有未提交改動）"
-        remote = str(getattr(self.cfg, "disk_worktree_remote", "origin") or "origin")
+            d["reason"] = "git status 查不到，無法確認乾淨"
+            return d
+        d["dirty_n"] = len([ln for ln in out.splitlines() if ln.strip()])
         rc, branch = self._git(p, "symbolic-ref", "--short", "-q", "HEAD")
-        branch = branch.strip()
+        d["branch"] = branch.strip() if rc == 0 else ""
+        rc, head = self._git(p, "rev-parse", "HEAD")
+        d["head"] = head.strip() if rc == 0 else ""
+        if d["dirty_n"]:
+            d["reason"] = "git status 不乾淨（有未提交改動）"
+            return d
+        remote = str(getattr(self.cfg, "disk_worktree_remote", "origin") or "origin")
+        branch = d["branch"]
         if branch:
             ref = ""
             rc1, up = self._git(p, "rev-parse", "--abbrev-ref", "@{upstream}")
@@ -331,36 +385,76 @@ class DiskGuard:
                 rc2, _x = self._git(p, "show-ref", "--verify", "-q", f"refs/remotes/{cand}")
                 if rc2 == 0:
                     ref = cand
-            if not ref:
-                return f"分支 {branch} 沒有遠端對應，無法確認已推上遠端"
-            rc3, cnt = self._git(p, "rev-list", "--count", f"{ref}..HEAD")
-            if rc3 != 0:
-                return "查不到未推提交數，無法確認已推上遠端"
-            if cnt.strip() not in ("", "0"):
-                return f"分支 {branch} 有 {cnt.strip()} 個提交未推上遠端"
-            return None
+            d["ref"] = ref
+            if ref:
+                shas = self._rev_list(p, f"{ref}..HEAD")
+                if shas is None:
+                    d["reason"] = "查不到未推提交數，無法確認已推上遠端"
+                    return d
+                d["unpushed_shas"] = shas
+                if not shas:
+                    d["pushed_ok"] = True
+                elif self._all_own_commits(p, shas):
+                    d["pushed_ok"] = True            # 第 1 類：排隊器自己的提交
+                elif self._cherry_all_minus(p, ref):
+                    d["pushed_ok"] = True            # 第 2 類：內容已在遠端
+                else:
+                    d["reason"] = f"分支 {branch} 有 {len(shas)} 個提交未推上遠端"
+                return d
+            # 分支沒有遠端版本：看「不在任何遠端上」的提交，全部第 1 類或 cherry 對主線全 `-` 才豁免
+            shas = self._rev_list(p, "HEAD", "--not", "--remotes")
+            if shas is None:
+                d["reason"] = f"分支 {branch} 沒有遠端對應，無法確認已推上遠端"
+                return d
+            d["unpushed_shas"] = shas
+            main_ref = f"{remote}/{getattr(self.cfg, 'main_branch', 'main') or 'main'}"
+            if self._all_own_commits(p, shas) or self._cherry_all_minus(p, main_ref):
+                d["pushed_ok"] = True
+            else:
+                d["reason"] = f"分支 {branch} 沒有遠端對應，無法確認已推上遠端"
+            return d
+        # detached HEAD：HEAD 在任一遠端分支上就算已推；不在就看第 1、2 類（cherry 對遠端主線）
         rc, out = self._git(p, "branch", "-r", "--contains", "HEAD")
-        if rc != 0 or not out.strip():
-            return "目前 HEAD 不在任何遠端分支上（未推上遠端）"
-        return None
+        if rc == 0 and out.strip():
+            d["pushed_ok"] = True
+            return d
+        shas = self._rev_list(p, "HEAD", "--not", "--remotes")
+        d["unpushed_shas"] = shas or []
+        main_ref = f"{remote}/{getattr(self.cfg, 'main_branch', 'main') or 'main'}"
+        if shas is not None and (self._all_own_commits(p, shas)
+                                 or self._cherry_all_minus(p, main_ref)):
+            d["pushed_ok"] = True
+        else:
+            d["reason"] = "目前 HEAD 不在任何遠端分支上（未推上遠端）"
+        return d
 
-    def _worktree_reason(self, p: str, prot: Set[str], procs: List[str], now: float) -> Tuple[Optional[str], float]:
-        """五個條件全過才回 (None, 最新修改時間)；沒過回 (原因, 最新修改時間)。"""
+    def _git_reason(self, p: str) -> Optional[str]:
+        """git 兩關：status 乾淨、目前分支（或 HEAD）已推上遠端（含第 1、2 類豁免）。過回 None，沒過回原因（查不到一律當沒過）。"""
+        return self._git_detail(p)["reason"]
+
+    def _worktree_reason(self, p: str, prot: Set[str], procs: List[str], now: float) -> Tuple[Optional[str], float, str]:
+        """五個條件全過才回 (None, 最新修改時間, 分支)；沒過回 (原因, 最新修改時間, 分支)。
+        分支只在查到 git 狀態時有值（attached 才有，detached 回空字串）。"""
         mt = newest_mtime_full(p)
         rp = os.path.realpath(p)
         for q in prot:
             if q == rp or q.startswith(rp + os.sep) or rp.startswith(q + os.sep):
-                return "租約或排隊工作仍在用", mt
+                return "租約或排隊工作仍在用", mt, ""
         if _in_use_by_procs(p, procs):
-            return "有活行程的 cwd 或指令列指到它", mt
+            return "有活行程的 cwd 或指令列指到它", mt, ""
         v = getattr(self.cfg, "disk_worktree_min_age_s", 86400)
         min_age = 86400 if v is None else int(v)
         if now - mt < min_age:
-            return f"未超過 {min_age} 秒沒有檔案改動（最近改動約 {max(0, int(now - mt))} 秒前）", mt
-        return self._git_reason(p), mt
+            return f"未超過 {min_age} 秒沒有檔案改動（最近改動約 {max(0, int(now - mt))} 秒前）", mt, ""
+        d = self._git_detail(p)
+        return d["reason"], mt, d.get("branch") or ""
 
     def _remove_worktree(self, path: str) -> int:
         sz = self._du(path)
+        if not os.path.isdir(path):
+            # 目錄已不在（例如被外部每日腳本刪了）：當成已清，不報錯
+            log.info("磁碟清理第二階段：工作樹 %s 已不在，當成已清", path)
+            return sz
         try:
             self._git(path, "worktree", "remove", "--force", path)
         except Exception:
@@ -371,8 +465,9 @@ class DiskGuard:
         return sz
 
     def _sweep_worktrees(self, prot: Set[str], procs: List[str], usage: int, now: float,
-                           cands: List[str]) -> Tuple[int, int, List[str]]:
-        """從最舊的刪起，刪到 quota×worktree_target_ratio 以下就停。回 (freed, 新用量, 刪掉的路徑)。"""
+                           cands: List[str]) -> Tuple[int, int, List[str], List[Dict]]:
+        """從最舊的刪起，刪到 quota×worktree_target_ratio 以下就停。
+        回 (freed, 新用量, 刪掉的路徑, 刪不掉的名單（含原因／分支／大小）)。"""
         ratio_v = getattr(self.cfg, "disk_worktree_target_ratio", 0.95)
         ratio = 0.95 if ratio_v is None else float(ratio_v)
         target = int(self.quota_mb * ratio)
@@ -381,9 +476,10 @@ class DiskGuard:
         for p in cands:
             if not os.path.isdir(p):
                 continue
-            reason, mt = self._worktree_reason(p, prot, procs, now)
+            reason, mt, branch = self._worktree_reason(p, prot, procs, now)
             if reason:
-                und.append({"path": p, "reason": reason})
+                und.append({"path": p, "reason": reason, "branch": branch or "-",
+                            "size_mb": self._du(p)})
             else:
                 elig.append((mt, p))
         removed: List[str] = []
@@ -391,25 +487,23 @@ class DiskGuard:
         for _mt, p in sorted(elig):            # 最舊的（最新改動最久以前）先刪
             if usage <= target:
                 break
+            if not os.path.isdir(p):
+                removed.append(p)              # 已被外部刪掉（每日腳本）：當成已清，不報錯、不列刪不掉
+                continue
             # 分類到刪之間花了時間，刪之前再確認一次——只看這棵本身（跟 _worktree_reason 一樣）：
             # 不可用 _protected 往上找主人，別棵 worktree 或專案根有活行程就會把每一棵都擋下。
             rp = os.path.realpath(p)
             if any(q == rp or q.startswith(rp + os.sep) or rp.startswith(q + os.sep) for q in prot):
-                und.append({"path": p, "reason": "租約或排隊工作仍在用"})
+                und.append({"path": p, "reason": "租約或排隊工作仍在用", "branch": "-", "size_mb": self._du(p)})
                 continue
             if _in_use_by_procs(p, self._procs()):
-                und.append({"path": p, "reason": "有活行程的 cwd 或指令列指到它"})
+                und.append({"path": p, "reason": "有活行程的 cwd 或指令列指到它", "branch": "-", "size_mb": self._du(p)})
                 continue
             sz = self._remove_worktree(p)
             freed += sz
             usage = max(0, usage - sz)
             removed.append(p)
-        self.undeletable_worktrees = und
-        self.last_worktree_removed = removed
-        if und:
-            log.warning("磁碟清理第二階段：刪不掉的工作樹 %d 棵：%s", len(und),
-                        "；".join(f"{u['path']}（{u['reason']}）" for u in und)[:4000])
-        return freed, usage, removed
+        return freed, usage, removed, und
 
     # ---------- blocked: disk（清不下去要叫）----------
     def note_blocked(self, pending: int) -> Optional[Dict]:
@@ -474,10 +568,15 @@ class DiskGuard:
         self.undeletable_worktrees = []
         self.last_worktree_removed = []
         wt_cands = self._worktree_candidates()
-        if usage > self.quota_mb and wt_cands:      # 第二階段：快取清完還是超額才整棵刪工作樹
-            f2, usage, removed2 = self._sweep_worktrees(prot, procs, usage, now, wt_cands)
+        if usage > self.quota_mb and wt_cands:      # 第二階段：快取清完還是超額才整棵刪工作樹（刪到目標比例就停）
+            f2, usage, removed2, und2 = self._sweep_worktrees(prot, procs, usage, now, wt_cands)
             freed += f2
             removed += removed2
+            self.last_worktree_removed = removed2
+            self.undeletable_worktrees = und2
+            if und2:
+                log.warning("磁碟清理第二階段：刪不掉的工作樹 %d 棵：%s", len(und2),
+                            "；".join(f"{u['path']}（{u['reason']}）" for u in und2)[:4000])
         if usage > self.quota_mb:
             if self.over_quota_since is None:
                 self.over_quota_since = now
