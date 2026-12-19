@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import config, executor, store
+from . import config, executor, item_results as _item_results, store
 from .batch import GREEN, RED, PENDING, ladder, judge
 from .cores import CorePool, PhysicalPool, foreign_busy as _foreign_busy, own_leftovers, kill_leftovers
 from .executor import Job
@@ -115,6 +115,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         self._wait_proven: Set[str] = set()                # 因父卡還沒綠而被重排的子分支：父卡綠了才再測
         self._blocked: Dict[str, str] = {}                 # 被父卡擋住的分支 → 原因
         self._stop = False
+        self.item_results_poster = None     # 測試可注入假送法：poster(url, payload, timeout, headers)
         self.draining = False               # 停機中：不再起新的批與自測，只把手上的做完
         self.async_fetch = async_fetch      # 正式跑用背景執行緒 fetch，第一次抓一個大 repo 不會卡住主迴圈
         self._fetch_thread: Optional[threading.Thread] = None
@@ -1043,6 +1044,8 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
             self._release_job(rid, res.status)
             if res.status not in ("infra", "cancelled"):
                 self._infra_streak = 0
+            if j.kind in ("baseline", "selftest"):
+                self._post_item_results(j, res)   # 背景整輪／自測逐項送看板；送失敗只印一行，不影響下面判定
             if j.kind in ("baseline", "loopprobe") and res.status not in ("cancelled",):
                 try:
                     self._record_loop_run(j, res)
@@ -1062,6 +1065,27 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
                 self._on_nightly(j, res)
             else:
                 self._on_point(j, res)
+
+    def _post_item_results(self, j, res):
+        """背景整輪（baseline→bg_gate）與合 main 前自測（selftest）跑完一輪，逐項結果送看板 item_results。
+        看板網址／權杖沿用既有設定（jobs＞source＞notify 目的地）；推不出來或送失敗都不影響判定（post_item_results 只印一行）。"""
+        try:
+            rows = _item_results.build_rows(
+                j.kind, j.branch, j.head_sha, res,
+                main_branch=getattr(self.cfg, "main_branch", "main") or "main", clock=self.clock)
+            if not rows:
+                return
+            base, token_file = _item_results.board_destination(self.cfg)
+            if not base:
+                return                      # 沒接看板就不送，不洗 log
+            _item_results.post_item_results(rows, base, token_file,
+                                            poster=getattr(self, "item_results_poster", None))
+        except Exception as e:
+            log.warning("ITEM_RESULTS post_fail n=0 why=%s", " ".join(str(e).split())[:200])
+            try:
+                print(f"ITEM_RESULTS post_fail n=0 why={' '.join(str(e).split())[:200]}", flush=True)
+            except Exception:
+                pass
 
     def _store_items(self, rid, res, base: Set[str]):
         """紅項寫進 run_items（通知與看板要看）；本來就紅的（已知紅）標成 known，不算這條分支的。"""

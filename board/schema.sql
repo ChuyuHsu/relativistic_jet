@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS thread_redirect (from_thread TEXT PRIMARY KEY, to_thr
 CREATE TABLE IF NOT EXISTS nightly (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, main_sha TEXT, started_at INTEGER, finished_at INTEGER, total INTEGER, red TEXT, timeouts TEXT);
 CREATE TRIGGER IF NOT EXISTS rev_nightly_i AFTER INSERT ON nightly BEGIN UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='rev'; END;
 -- schema 版本（BD-08）：全新資料庫跑 schema.sql 後直接是最新；舊資料庫靠 deploy.sh 逐支補 migration。數字要等於最大的 migrate_NNN（有測試守著）
-INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','21',0);
+INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','22',0);
 -- JET-JOBS 測試單（migrate_021）
 CREATE TABLE IF NOT EXISTS test_jobs (
   id TEXT PRIMARY KEY, branch TEXT, commit_sha TEXT, spec TEXT NOT NULL, actor TEXT, notify_thread TEXT,
@@ -86,3 +86,11 @@ CREATE TABLE IF NOT EXISTS test_jobs (
 );
 CREATE INDEX IF NOT EXISTS test_jobs_status ON test_jobs(status);
 CREATE INDEX IF NOT EXISTS test_jobs_created ON test_jobs(created_at);
+-- 逐項測試結果（migrate_022）：created_at 存毫秒；保留至少 14 天，超過由 housekeeping 清理
+CREATE TABLE IF NOT EXISTS item_results (
+  n INTEGER PRIMARY KEY AUTOINCREMENT,
+  item TEXT NOT NULL, dep_key TEXT NOT NULL DEFAULT '', branch TEXT, commit_sha TEXT,
+  status TEXT NOT NULL, source TEXT, job_id TEXT, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS item_results_created ON item_results(created_at);
+CREATE INDEX IF NOT EXISTS item_results_item ON item_results(item);

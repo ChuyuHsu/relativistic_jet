@@ -182,7 +182,7 @@ async function handleInner(req, env, ctx, gated = false) {
     return revGate(req, env, () => handleInner(req, env, ctx, true));
   }
   if (path === '/hooks/queue') return handleHook(req, env, ctx);
-  if (path === '/hooks/jobs' || path === '/api/queue/jobs' || path.startsWith('/api/jobs')) {   // 測試單（JET-JOBS）
+  if (path === '/hooks/jobs' || path === '/api/queue/jobs' || path.startsWith('/api/jobs') || path === '/api/item-results') {   // 測試單（JET-JOBS）與逐項結果
     const r = await handleJobs(req, env, path, url);
     if (r) return r;
   }

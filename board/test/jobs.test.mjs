@@ -50,6 +50,94 @@ test('whole 透傳給排隊器領單', async () => {
   assert.equal(q.jobs[0].spec.whole, true);
 });
 
+const insertJob = async (e, id, createdSec, status = 'fail') => {
+  await e.DB.prepare("INSERT INTO test_jobs(id,branch,commit_sha,spec,actor,status,created_at) VALUES(?,?,?,?,?,?,?)")
+    .bind(id, 'dev/x', 'abc1234', JSON.stringify({ cmd: 'x', cores: 1, est_s: 1 }), 'dev-1', status, createdSec).run();
+};
+const pageAllJobs = async (e, qs) => {
+  const out = []; let before = null, pages = 0;
+  for (;;) {
+    const p = '/api/jobs?' + qs + (before == null ? '' : `&before=${encodeURIComponent(before)}`);
+    const d = await (await call(e, 'GET', p, undefined, 'rd')).json();
+    out.push(...d.jobs); pages++;
+    if (d.next_before == null) break;
+    before = d.next_before;
+    assert.ok(pages < 20, '翻頁不能無限迴圈');
+  }
+  return { rows: out, pages };
+};
+
+test('翻頁：跨頁、到底、剛好整頁、before+since 同時、毫秒換算', async () => {
+  const e = env();
+  for (let i = 0; i < 6; i++) await insertJob(e, `Jsec${1000 + i}`, 1000 + i);
+  const { rows, pages } = await pageAllJobs(e, 'status=fail&limit=2&since=999500');
+  assert.deepEqual(rows.map(x => x.id), ['Jsec1005', 'Jsec1004', 'Jsec1003', 'Jsec1002', 'Jsec1001', 'Jsec1000']);
+  assert.equal(pages, 3);
+  // 剛好整頁：2 筆 limit=2，最後一頁到底 next_before=null（pageAllJobs 已驗證會停）
+  const e2 = env();
+  await insertJob(e2, 'Ja', 2000); await insertJob(e2, 'Jb', 2001);
+  const exact = await pageAllJobs(e2, 'status=fail&limit=2&since=0');
+  assert.deepEqual(exact.rows.map(x => x.id), ['Jb', 'Ja']);
+  assert.equal(exact.pages, 1);
+  // before+since 同時（毫秒）：[1002s, 1005s) → 1004,1003,1002
+  const win = await (await call(e, 'GET', '/api/jobs?status=fail&since=1002000&before=1005000&limit=200', undefined, 'rd')).json();
+  assert.deepEqual(win.jobs.map(x => x.id), ['Jsec1004', 'Jsec1003', 'Jsec1002']);
+  assert.equal(win.next_before, null);
+});
+
+test('翻頁：同一秒多張單切到頁界不漏不重', async () => {
+  const e = env();
+  for (let i = 0; i < 5; i++) await insertJob(e, `Jtie${i}`, 3000);
+  const { rows } = await pageAllJobs(e, 'status=fail&limit=2&since=0');
+  assert.equal(rows.length, 5);
+  assert.equal(new Set(rows.map(x => x.id)).size, 5);
+});
+
+test('fields=summary 不帶大欄位；舊呼叫仍回陣列原欄位', async () => {
+  const e = env();
+  await insertJob(e, 'Jsum1', 4000);
+  const s = await (await call(e, 'GET', '/api/jobs?status=fail&fields=summary', undefined, 'rd')).json();
+  assert.equal(s.jobs.length, 1);
+  assert.equal(s.next_before, null);
+  assert.equal('result' in s.jobs[0], false);
+  assert.equal('spec' in s.jobs[0], false);
+  assert.equal(s.jobs[0].commit_sha, 'abc1234');
+  const old = await (await call(e, 'GET', '/api/jobs?status=fail', undefined, 'rd')).json();
+  assert.ok(Array.isArray(old));
+  assert.equal(old[0].id, 'Jsum1');
+  assert.equal('cores' in old[0], true);   // 舊列表欄位照舊
+});
+
+test('逐項結果：hook 權杖送入、讀取權杖讀回、篩選與翻頁', async () => {
+  const e = env();
+  const body = { items: [
+    { item: 'item_a', dep_key: 'k1', branch: 'dev/x', commit_sha: 'abc1234', status: 'fail', source: 'bg_gate', created_at: 5000000 },
+    { item: 'item_b', dep_key: '', branch: 'dev/x', commit_sha: 'abc1234', status: 'pass', source: 'bg_gate', created_at: 5001000 },
+    { item: 'item_c', branch: 'dev/y', commit_sha: 'def5678', status: 'fail', source: 'selftest', job_id: 'Jx', created_at: 5002000 },
+  ] };
+  assert.equal((await call(e, 'POST', '/api/item-results', body, 't')).status, 401);   // 寫入權杖不能代送，要 hook
+  const r = await call(e, 'POST', '/api/item-results', body, 'h');
+  assert.equal(r.status, 201);
+  assert.equal((await r.json()).inserted, 3);
+  assert.equal((await call(e, 'POST', '/api/item-results', { items: [{ item: 'x', status: 'timeout', source: 'bg_gate' }] }, 'h')).status, 400);
+  assert.equal((await call(e, 'POST', '/api/item-results', { items: [{ item: 'x', status: 'pass', source: 'bogus' }] }, 'h')).status, 400);
+  const fails = await (await call(e, 'GET', '/api/item-results?status=fail&since=4000000', undefined, 'rd')).json();
+  assert.deepEqual(fails.items.map(x => x.item), ['item_c', 'item_a']);
+  assert.equal(fails.items[0].dep_key, '');
+  const bg = await (await call(e, 'GET', '/api/item-results?source=bg_gate&item=item_a', undefined, 'rd')).json();
+  assert.deepEqual(bg.items.map(x => [x.item, x.dep_key, x.status]), [['item_a', 'k1', 'fail']]);
+  // 翻頁讀滿：limit=2 跟 next_before 到底
+  const seen = []; let before = null;
+  for (;;) {
+    const d = await (await call(e, 'GET', `/api/item-results?limit=2${before == null ? '' : `&before=${before}`}`, undefined, 'rd')).json();
+    seen.push(...d.items.map(x => x.item));
+    if (d.next_before == null) break;
+    before = d.next_before;
+  }
+  assert.deepEqual(seen, ['item_c', 'item_b', 'item_a']);
+  assert.equal((await call(e, 'GET', '/api/item-results', undefined, 'bad')).status, 401);
+});
+
 test('取消', async () => {
   const e = env();
   const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();

@@ -21,6 +21,14 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 
 `result`：`exit_code`、`reason`、`seconds`、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
 
+## 逐項結果上看板（背景整輪與自測）
+
+背景整輪（baseline）與合 main 前自測（selftest）跑完一輪（pass／fail），排隊器把每一項的結果送上看板 `POST /api/item-results`（既有 hook 權杖；看板網址與權杖檔沿用 `jobs` 設定，沒有再沿用 `source` 或 notify 目的地的連線）：`{items: [{item, dep_key, branch, commit_sha, status: pass|fail, source: bg_gate|selftest, job_id, created_at<毫秒>}]}`。`item`、`dep_key` 都取自被測專案的測試報告（報告每項可帶 `dep_key` 指紋欄位，沒有就空）。
+
+送失敗只印一行 `ITEM_RESULTS post_fail n=<筆數> why=<原因>`，不重試、不影響該輪判定。
+
+讀回：`GET /api/item-results?since=<毫秒>&before=<毫秒>&item=&status=&source=&limit=`，同測試單的翻頁法（回 `{items, next_before}`）。保留至少 14 天，超過由看板排程整理刪除。測試單列表的翻頁（`since`／`before`／`fields=summary`）見 `board/README.md`。
+
 ## 工作分支送法（不設 url 時）
 
 推一條 `jetjob/<名>` 分支到排隊器管的 repo。分支尖端就是要測的程式碼，根目錄放 `job.json`：

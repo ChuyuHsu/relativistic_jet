@@ -399,6 +399,7 @@ export async function housekeeping(env) {
   const r = await stuckCheck(env);
   try { await env.DB.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at<?').bind(now() - 86400).run(); } catch { /* 清不掉下次再清 */ }
   try { await env.DB.prepare('DELETE FROM hook_seen WHERE at IS NOT NULL AND at<?').bind(now() - 7 * 86400).run(); } catch { /* 去重只留 7 天（超過 7 天的事件編號不會再重送） */ }
+  try { await env.DB.prepare('DELETE FROM item_results WHERE created_at<?').bind(Date.now() - 14 * 86400 * 1000).run(); } catch { /* 逐項結果只留 14 天（舊資料庫還沒跑 migrate_022 時清不掉就跳過） */ }
   return r;
 }
 
