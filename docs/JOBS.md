@@ -25,7 +25,7 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 
 背景整輪（baseline）與合 main 前自測（selftest）跑完一輪（pass／fail），排隊器把每一項的結果送上看板 `POST /api/item-results`（既有 hook 權杖；看板網址與權杖檔沿用 `jobs` 設定，沒有再沿用 `source` 或 notify 目的地的連線）：`{items: [{item, result_name, dep_key, branch, commit_sha, status: pass|fail, source: bg_gate|selftest, job_id, created_at<毫秒>}]}`。`item` 是被測專案報告裡的工作名（對不到唯一工作就空）、`result_name` 是報告項目名（RESULT 名，留給人看）、`dep_key` 是報告自帶的沿用指紋（沒有就空）。
 
-一輪的列分批送，每批最多 1000 筆（看板 `board/src/jobs.js` 的上限，jet 常數 `BOARD_ITEM_RESULTS_MAX`）。某批失敗印一行 `ITEM_RESULTS post_fail batch=<第幾批>/<總批> n=<該批筆數> why=<原因>`，其餘批照送；全部成功印一行 `ITEM_RESULTS post_ok batches=<批數> n=<總筆數>`。連線設定就失敗（沒有看板網址、讀不到權杖）整輪只印一行 `ITEM_RESULTS post_fail n=<筆數> why=<原因>`。不重試、不影響該輪判定。
+只送紅項（`status=fail`；下游沿用判斷只讀 `?status=fail`，pass 列不送，也省看板每日寫入列數），沒有紅項就不送。分批送，每批最多 40 筆（jet 常數 `ITEM_RESULTS_BATCH_MAX`：看板逐筆 INSERT，D1 Workers Free 每請求 50 次查詢、留 10 次餘裕；看板 `board/src/jobs.js` 一次 1000 筆是另一道上限）。某批失敗印一行 `ITEM_RESULTS post_fail batch=<第幾批>/<總批> n=<該批筆數> why=<原因>`，其餘批照送，最後補送一筆記號列（`item=""`、`dep_key=""`、`status=fail`、`result_name=ITEM_RESULTS_INCOMPLETE`，同 source／created_at），讓下游整窗不沿用；記號列只重試它自己，最多 3 次、總等待 6 秒，仍失敗印 `ITEM_RESULTS marker_fail`。全部成功印一行 `ITEM_RESULTS post_ok batches=<批數> n=<紅項數>`。連線設定就失敗（沒有看板網址、讀不到權杖）整輪只印一行 `ITEM_RESULTS post_fail n=<筆數> why=<原因>`。不影響該輪判定。
 
 讀回：`GET /api/item-results?since=<毫秒>&before=<毫秒>&item=&status=&source=&limit=`，同測試單的翻頁法（回 `{items, next_before}`）。保留至少 14 天，超過由看板排程整理刪除。測試單列表的翻頁（`since`／`before`／`fields=summary`）見 `board/README.md`。
 

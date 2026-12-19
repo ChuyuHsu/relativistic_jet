@@ -4,10 +4,11 @@
 沒有再看 source 設定（清單網址的 origin＋權杖檔），再沒有看 notify 目的地的 hooks/queue 網址。
 項目名、指紋（dep_key）都來自被測專案執行時產生的報告，jet 程式不寫任何專案特定的項目名或指紋算法。
 
-一輪的列分批送（每批 ≤ BOARD_ITEM_RESULTS_MAX）；某批失敗只印一行 ITEM_RESULTS post_fail batch=i/總批，
-其餘批照送；全部成功印一行 ITEM_RESULTS post_ok。紅項（status=fail）排在最前面的批先送；
+只送紅項（status=fail；下游沿用判斷只讀 ?status=fail，pass 列沒人讀，也省看板每日寫入列數），
+分批送（每批 ≤ ITEM_RESULTS_BATCH_MAX）；某批失敗只印一行 ITEM_RESULTS post_fail batch=i/總批，
+其餘批照送；全部成功印一行 ITEM_RESULTS post_ok。
 任一批失敗，最後補送一筆記號列（result_name=ITEM_RESULTS_INCOMPLETE、缺工作名、缺 dep_key、status=fail），
-讓下游把整窗當「不能沿用」（8+9 presubmit 的 item_result_unnamed），漏一批不會變成「讀起來沒紅」。
+讓下游把整窗當「不能沿用」（缺工作名又缺 dep_key 的 fail 列無從對回工作），漏一批不會變成「讀起來沒紅」。
 記號列只重試它自己（最多 MARKER_ATTEMPTS 次、總等待 ≤ 10 秒），仍失敗印 ITEM_RESULTS marker_fail。
 批本身不重試，不影響該輪判定，永不拋錯。
 """
@@ -22,10 +23,11 @@ log = logging.getLogger("jet")
 
 SOURCE_BY_KIND = {"baseline": "bg_gate", "selftest": "selftest"}
 POST_TIMEOUT_S = 10.0
-# 看板 POST /api/item-results 一次最多收的筆數。出處：看板 board/src/jobs.js item-results 那行
-# `if (list.length > 1000) return json({ error: '一次最多 1000 筆' }, 400);`（看板端不改）。
-# tests/test_item_results.py 讀那個 js 檔抓數字比對，兩邊不同就紅。
-BOARD_ITEM_RESULTS_MAX = 1000
+# 每次 POST /api/item-results 最多送幾筆。出處：看板逐筆 INSERT，一筆＝一次 D1 查詢，Cloudflare D1 Workers Free
+# 每個 Worker 請求最多 50 次查詢（https://developers.cloudflare.com/d1/platform/limits ），留 10 次餘裕取 40
+# （Opus High 12-19 15:45 裁定）。看板 board/src/jobs.js item-results 的 `list.length > 1000` 是另一道上限；
+# tests/test_item_results.py 讀那個 js 檔抓數字，常數須 ≤ js 上限且 ≤ 40。看板端不改。
+ITEM_RESULTS_BATCH_MAX = 40
 INCOMPLETE_MARKER = "ITEM_RESULTS_INCOMPLETE"   # 有批送失敗時補送的記號列 result_name
 MARKER_ATTEMPTS = 3                              # 記號列最多送幾次（Opus High 12-19 15:25 裁定 3b）
 MARKER_RETRY_WAIT_S = (2.0, 4.0)                 # 記號列每次重試前等幾秒；總和 ≤ 10 秒
@@ -125,7 +127,7 @@ def _fail_line(n: int, why: Any) -> str:
     return f"ITEM_RESULTS post_fail n={n} why={_why(why)}"
 
 
-def item_result_batches(rows: List[Dict[str, Any]], size: int = BOARD_ITEM_RESULTS_MAX) -> List[List[Dict[str, Any]]]:
+def item_result_batches(rows: List[Dict[str, Any]], size: int = ITEM_RESULTS_BATCH_MAX) -> List[List[Dict[str, Any]]]:
     """把一輪的列照原順序切成每批 ≤ size 筆；空列表回空（不送）。"""
     size = max(1, int(size))
     return [rows[i:i + size] for i in range(0, len(rows), size)]
@@ -142,12 +144,14 @@ def incomplete_marker(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token_file: str = "",
                       poster: Optional[Callable[..., None]] = None, timeout: float = POST_TIMEOUT_S,
                       sleep: Callable[[float], None] = time.sleep) -> bool:
-    """分批送逐項結果到看板 POST /api/item-results（hook 權杖），每批 ≤ BOARD_ITEM_RESULTS_MAX 筆，紅項排最前面的批。
-    全部批成功回 True 並印一行 ITEM_RESULTS post_ok batches=… n=…；
+    """只把紅項（status=fail）分批送到看板 POST /api/item-results（hook 權杖），每批 ≤ ITEM_RESULTS_BATCH_MAX 筆；
+    pass 列不送。沒有紅項就不送、回 True。
+    全部批成功回 True 並印一行 ITEM_RESULTS post_ok batches=… n=<紅項數>；
     某批失敗印一行 ITEM_RESULTS post_fail batch=i/總批 n=該批筆數 why=…、其餘批照送，最後補送記號列，回 False。永不拋錯。"""
-    if not rows:
+    reds = [r for r in rows or () if isinstance(r, dict) and r.get("status") == "fail"]
+    if not reds:
         return True
-    n = len(rows)
+    n = len(reds)
     try:
         if not base_url:
             raise _notify.NotifyError("沒有看板網址（jobs/source 都沒設）")
@@ -159,8 +163,7 @@ def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token
     except Exception as e:
         log.warning(_fail_line(n, e))   # 連線設定就失敗：整輪只印一行
         return False
-    ordered = sorted(rows, key=lambda r: 0 if r.get("status") == "fail" else 1)   # 穩定排序：紅項先送，其餘順序不變
-    batches = item_result_batches(ordered)
+    batches = item_result_batches(reds)
     total = len(batches)
     ok_all = True
     for i, batch in enumerate(batches, 1):
@@ -172,7 +175,7 @@ def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token
     if ok_all:
         log.info(f"ITEM_RESULTS post_ok batches={total} n={n}")
         return True
-    _post_marker(post, url, incomplete_marker(ordered), timeout, headers, sleep)
+    _post_marker(post, url, incomplete_marker(reds), timeout, headers, sleep)
     return False
 
 
