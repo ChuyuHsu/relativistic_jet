@@ -29,8 +29,10 @@
 | 自測中撤回放行：停掉、回等待、不放行不測 | `StateEvents.test_revoke_during_selftest_stops_it_back_to_waiting` |
 | 批測中撤回放行：不推 main、回等放行 | `StateEvents.test_revoke_while_batching_goes_back_to_waiting_not_merged` |
 | 自己那一段又改了：放行失效、`superseded` 只發一次、事件帶舊放行版本與新提交 | `StateEvents.test_own_segment_changed_means_superseded_once_and_unapproved` |
-| 單純 rebase：放行繼續、不發 `superseded` | `StateEvents.test_pure_rebase_keeps_approval_no_superseded_no_retest_needed` |
-| 被退回後單純重新接主線：回自測、`pushed` 事件帶同一個 approved_sha | `StateEvents.test_rejected_then_pure_rebase_goes_back_with_same_approved_sha` |
+| 單純 rebase：放行繼續、不發 `superseded`，但合入要目前版本是放行版本 | `StateEvents.test_pure_rebase_keeps_approval_but_merge_needs_new_approval` |
+| 被退回後單純重新接主線：回自測、`pushed` 事件帶同一個 approved_sha，合入要重新放行 | `StateEvents.test_rejected_then_pure_rebase_goes_back_but_merge_needs_new_approval` |
+| 合入守門：新頭被擋（純文件同形、一般卡、批測）、解衝突內容變判定 no、現場遠端頭 | `ApprovedShaGuardTest`（`tests/test_queue_guard.py`） |
+| 換版防呆：缺守門／缺測試／測試紅的 release 拒切、好的放行 | `DeployGuardCheckTest`（`tests/test_queue_guard.py`） |
 | rebase 時動到自己那一段：算改，要重審 | `StateEvents.test_rebase_that_changed_own_part_needs_new_approval` |
 | 重測（retest 變大）清掉退回、放行保留 | `StateEvents.test_retest_clears_rejected_and_keeps_approval` |
 | 重測清掉暫停 | `StateEvents.test_retest_clears_halted` |
