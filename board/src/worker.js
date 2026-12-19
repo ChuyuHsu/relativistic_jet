@@ -1,7 +1,7 @@
 // 任務卡服務：Cloudflare Worker + D1。env.DB 是 D1，env.TOKEN 是寫入權杖。
 import { bearerIs } from './auth.js';
 import { loadRoster, cleanRoster, reviewerThreads, reviewerFor, watchdog } from './watchdog.js';
-import { loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
+import { EARLY_KEY, loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
 import { stageOf, sameCommit, STAGES } from './stage.js';
 import { handleJobs } from './jobs.js';
 // 卡片自己只管前段與結局：open 空、claimed 已認領、merged 已合併、dropped 放棄；放行是卡片上的欄位（approved_*）。
@@ -347,6 +347,13 @@ async function handleInner(req, env, ctx, gated = false) {
       if (c.submitted_commit && sameCommit(String(body.commit), c.submitted_commit)) {
         if (stage !== 'rejected') return json(view(c));   // 同一版本重送：結果一樣
         return no('版本沒變。被排隊器退回要重測請用 retest；被審查退回請改好再送審新版本');
+      }
+      // 提早撞檔守門：排隊器已經回報「這個版本合不進去」就不收送審（省掉審完才被退回的那一輪）。換了版本就放行——新版本由排隊器重新試合。
+      const ecRow = await db.prepare('SELECT value FROM meta WHERE key=?').bind(EARLY_KEY(c.id)).first();
+      if (ecRow) {
+        let ec = null; try { ec = JSON.parse(ecRow.value); } catch { ec = null; }
+        if (ec && ec.commit && sameCommit(String(body.commit), String(ec.commit)))
+          return no(`這個版本現在合進 ${ec.base || 'main'} 會撞檔（${(ec.files || []).join('、')}），先併進來解掉衝突再送審新版本`);
       }
       if (!await upd(`submitted_commit=?,submitted_at=?,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,${APPROVAL_CLEAR},${QUEUE_CLEAR}`, String(body.commit), now())) return lost();
       // 把上次被退回的原因帶進審查通知：審查要先確認它真的改掉再放行（送審會清掉 rejected_reason，所以從紀錄找最近一筆審查退回）

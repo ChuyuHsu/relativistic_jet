@@ -19,7 +19,8 @@ from urllib.parse import urlparse
 NOTIFY_KINDS = ("rejected", "conflict", "halted", "queue_error")   # 要人處理的（預設只送這些）
 MACHINE_KINDS = ("pushed", "tested_green", "tested_red", "queued", "merged", "approved", "revoked",
                  "superseded", "parent_blocked", "drop_checked", "selftest_started", "batch_started",
-                 "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked")  # 給機器看的狀態變化
+                 "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked",
+                 "conflict_early", "conflict_cleared")  # 給機器看的狀態變化
 ALL_KINDS = NOTIFY_KINDS + MACHINE_KINDS
 KIND_TEXT = {
     "rejected": "被退回", "conflict": "跟 main 撞檔", "halted": "暫停待人處理", "queue_error": "排隊器出狀況",
@@ -207,6 +208,8 @@ def _enrich(con, r) -> Dict[str, Any]:
                 for k in ("pending", "approved_pending", "blockers"):
                     e[k] = d.get(k)
                 d = {"reason": d.get("detail")}
+            if e["kind"] in ("conflict_early", "conflict_cleared"):
+                e["base"], e["files"], e["count"] = d.get("base"), d.get("files") or [], d.get("count") or 0
             if e["kind"] == "state_snapshot":
                 e["branches"] = d.get("branches") or []
                 d = {"reason": f"{len(e['branches'])} 條分支"}

@@ -131,6 +131,7 @@ class Config:
     relative_value_re: str = r"ms=(\d+(?:\.\d+)?)"   # 從項目摘要抽出數字的正規式（第 1 組）
     recheck_red: bool = True          # 自測紅時，先把新紅項放在乾淨 main 上單獨重跑；main 也紅就不算這張卡的錯
     order: str = "parallel"           # review_first＝先審後測；parallel＝不分先後
+    early_conflict: bool = False      # 提早撞檔檢查：還沒放行的卡一推上來就試合，撞了發 conflict_early（只通知，不退回）
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
     source: Optional[dict] = None     # 外部來源（選配）：{url, token_file, poll_seconds, max_age_s, timeout_s}
     base_config_path: str = ""        # 載入時實際用的底設定檔路徑（只有載一份時為空）；給熱重載監看底檔用，不從設定內容來
@@ -276,6 +277,7 @@ def parse(d: dict) -> Config:
         read_key_file=api.get("read_key_file"),
         write_key_file=api.get("write_key_file"),
         order=pol.get("order", "parallel"),
+        early_conflict=pol.get("early_conflict", False),
         recheck_red=pol.get("recheck_red", True),
         flaky_retry=pol.get("flaky_retry", True),
         main_red_ignore=tuple(pol.get("main_red_ignore", ())),
@@ -426,6 +428,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("policy.recheck_red 必須是 true 或 false")
     if c.order not in ("parallel", "review_first"):
         raise ConfigError('policy.order 必須是 "parallel" 或 "review_first"')
+    if not isinstance(c.early_conflict, bool):
+        raise ConfigError("policy.early_conflict 必須是 true 或 false")
     if c.order == "review_first" and not c.require_approval:
         raise ConfigError("policy.order=review_first 需要 policy.require_approval=true")
     if c.source is not None and c.order != "review_first":

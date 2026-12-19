@@ -13,7 +13,7 @@ const PHASE_OF = { pushed: 'pending', tested_green: 'selftest_green', tested_red
 // 需要人處理、要叫醒負責串的種類
 const ATTENTION = new Set(['tested_red', 'rejected', 'conflict', 'superseded']);   // → 領卡的開發者
 const ADMIN_KINDS = new Set(['halted', 'parent_blocked', 'queue_error']);        // → 管理者
-const KIND_TEXT = { job_done: '測試單跑完了', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
+const KIND_TEXT = { job_done: '測試單跑完了', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
 
 // 一批事件在記憶體裡依序處理（卡片狀態用預載的副本，邊處理邊更新），所有寫入收成語句，最後用 D1 batch 一次送出
 // （每個事件的語句整組同進同出，不跨 batch 切開）：一批 50 筆只有幾次往返，一組失敗不會留下做一半的事件。
@@ -23,6 +23,7 @@ async function updateByIds(db, make, pre, ids) {
   for (const c of chunk(ids, 80)) changes += (await db.prepare(make(c.map(() => '?').join(',')) + ' RETURNING n').bind(...pre, ...c).all()).results.length;   // 用 RETURNING 數列：D1 的 meta.changes 會把觸發器改的列也算進去
   return changes;
 }
+export const EARLY_KEY = id => `early_conflict:${id}`;   // meta 鍵：這張卡目前的提早撞檔（{commit, base, files, count, at}）；解除就刪
 const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
 
 export async function handleHook(req, env, ctx) {
@@ -266,6 +267,24 @@ export async function handleHook(req, env, ctx) {
           post([...new Set([owner, ...(admins.length ? admins : [])])], card, 'drop_rejected', card.branch, why, rg);
         }
         return;
+      }
+      // 提早撞檔（EARLY-CONFLICT）：排隊器對「還沒放行」的卡一推上來就試合。只記在 meta、寫紀錄、通知領卡的開發串；
+      // 不改卡片階段、不動送審與放行。送審時（worker.js submit）同一個版本還撞著就拒收。卡已放行、已不在領卡中就不理。
+      if (kind === 'conflict_early' || kind === 'conflict_cleared') {
+        if (card.status !== 'claimed' || card.approved_commit) { stale++; return; }
+        const key = EARLY_KEY(card.id);
+        if (kind === 'conflict_cleared') {
+          q('DELETE FROM meta WHERE key=?', key);
+          logEv(card.id, `提早撞檔解除${detail ? `：${detail}` : ''}`);
+          applied++; return;
+        }
+        const files = Array.isArray(e.files) ? e.files.slice(0, 20).map(f => String(f).slice(0, 200)) : [];
+        const val = JSON.stringify({ commit: e.commit ? String(e.commit) : null, base: e.base ? String(e.base).slice(0, 100) : 'main', files, count: Number(e.count) || files.length, at: T });
+        q('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at', key, val, T);
+        const text = detail || `現在合進去會撞 ${files.length} 個檔：${files.join('、')}`;
+        logEv(card.id, `提早撞檔：${text}`);
+        post([card.owner_thread || ''], card, 'conflict_early', branch, text);
+        applied++; return;
       }
       // 過期回報不算數：卡片沒在跑（沒放行、已放棄），或事件依據的放行版本／重測計數跟卡片現在的不符，一律丟掉（仍回 200）
       const claimedAndApproved = card.status === 'claimed' && card.approved_commit;

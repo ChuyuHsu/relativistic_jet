@@ -420,6 +420,16 @@ class GitRepo:
             return False                                   # 只撞在重產清單內的檔：合入時取 main 那邊再重產，不算撞檔
         return True
 
+    def conflict_files(self, branch_sha: str, base_sha: str) -> List[str]:
+        """撞哪些檔（跟 conflicts_with 用同一個共同祖先；重產清單內的檔合入時會自動處理，不列）。不撞回空。"""
+        mb = self._merge_base_for(branch_sha, base_sha)
+        r = self._git(*self._attr(base_sha), "-c", "core.quotepath=off", "merge-tree", "--write-tree", "--name-only",
+                      "--no-messages", f"--merge-base={mb}", base_sha, branch_sha, check=False)
+        if r.returncode != 1:
+            return []
+        files = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
+        return [f for f in files if not self._in_regen_paths(f)] or files
+
     def _retry_plain_base(self, tip: str, branch_sha: str, used_mb: str) -> Optional[str]:
         """squashed_tips 挑出的共同祖先只對「疊卡的父被 squash」才對；分支歷史裡剛好有已合入分支的舊尖端
         （例如退版後又疊回來的卡，歷史含退版提交）時，拿它當祖先會把 main 之後的改動算成雙邊修改而誤判撞檔

@@ -82,6 +82,10 @@ class FakeRepo:
     def conflicts_with(self, sha, base):
         return self._by_sha(sha)[1]["conflict_main"]
 
+    def conflict_files(self, sha, base):
+        n, b = self._by_sha(sha)
+        return sorted(b["files"]) if b["conflict_main"] else []
+
     def stack(self, base, items):
         kept, names = [], []
         for i, (n, sha) in enumerate(items):

@@ -1357,3 +1357,38 @@ test('loop-reset：看板發出重置二分的指令；清單（with=drop_checks
   const r2 = await (await call(e, 'POST', '/api/loop-reset', { actor: 'cmd' })).json();
   assert.ok(r2.loop_reset.id > r.loop_reset.id);
 });
+
+// ---- 提早撞檔（EARLY-CONFLICT）----
+test('提早撞檔：沒放行的卡收到 conflict_early → 記錄＋通知開發串，階段不變；同版本送審被拒、換版本可送', async () => {
+  const e = mkenv(); await claim(e, 'ec1', 'dev-ec1');
+  const r = await ev(e, 'ec1', { kind: 'conflict_early', commit: SHA, base: 'main', files: ['a.gd', 'b.py'], count: 2, detail: '現在合進 main 會撞 2 個檔：a.gd、b.py' });
+  assert.equal(r.status, 200);
+  assert.equal(await stageOf(e, 'ec1'), 'developing');
+  const out = (await e.DB.prepare("SELECT * FROM outbox WHERE kind='conflict_early'").all()).results;
+  assert.equal(out.length, 1); assert.equal(out[0].owner_thread, 'dev-ec1'); assert.match(out[0].detail, /a\.gd/);
+  const bad = await act(e, 'ec1', 'submit', { commit: SHA, actor: 'w' });
+  assert.equal(bad.status, 409); assert.match((await bad.json()).error, /撞檔.*a\.gd/);
+  assert.equal(await stageOf(e, 'ec1'), 'developing');
+  const ok = await act(e, 'ec1', 'submit', { commit: SHA2, actor: 'w' });
+  assert.equal(ok.status, 200); assert.equal(await stageOf(e, 'ec1'), 'reviewing');
+});
+
+test('提早撞檔：conflict_cleared 之後同版本可以送審；已放行的卡不理 conflict_early', async () => {
+  const e = mkenv(); await claim(e, 'ec2', 'dev-ec2');
+  await ev(e, 'ec2', { kind: 'conflict_early', commit: SHA, base: 'main', files: ['a.gd'], count: 1 });
+  await ev(e, 'ec2', { kind: 'conflict_cleared', commit: SHA, base: 'main' });
+  assert.equal((await act(e, 'ec2', 'submit', { commit: SHA, actor: 'w' })).status, 200);
+  const e2 = mkenv(); await approved(e2, 'ec3', 'dev-ec3');
+  await ev(e2, 'ec3', { kind: 'conflict_early', commit: SHA, base: 'main', files: ['a.gd'], count: 1 });
+  assert.equal((await e2.DB.prepare("SELECT count(*) AS n FROM outbox WHERE kind='conflict_early'").first()).n, 0);
+  assert.equal((await e2.DB.prepare("SELECT count(*) AS n FROM meta WHERE key LIKE 'early_conflict:%'").first()).n, 0);
+  assert.equal(await stageOf(e2, 'ec3'), 'selftesting');
+});
+
+test('提早撞檔：審查中的卡收到也只通知，不退回、不清送審', async () => {
+  const e = mkenv(); await claim(e, 'ec4', 'dev-ec4'); await act(e, 'ec4', 'submit', { commit: SHA, actor: 'w' });
+  await ev(e, 'ec4', { kind: 'conflict_early', commit: SHA, base: 'main', files: ['a.gd'], count: 1 });
+  const c = await getCard(e, 'ec4');
+  assert.equal(c.stage, 'reviewing'); assert.equal(c.submitted_commit, SHA);
+  assert.equal((await e.DB.prepare("SELECT count(*) AS n FROM outbox WHERE kind='conflict_early'").first()).n, 1);
+});
