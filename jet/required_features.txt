@@ -18,3 +18,4 @@ BOARD-JOBS-PAGE-BATCH-ASYNC ItemResultsSender tests/test_item_results_async.py
 EARLY-CONFLICT _early_conflict_step tests/test_early_conflict.py
 APPROVAL-CARRY clean_merge_carry tests/test_approval_carry.py
 TOOL-JOB-WINDOW QUEUE_JOBS_ACCEPTED_PATH tests/test_jetjobs.py
+TOOL-JOB-WINDOW-CANCEL CANCEL_OVERLAP_S tests/test_jetjobs.py
