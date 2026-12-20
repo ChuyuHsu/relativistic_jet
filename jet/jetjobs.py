@@ -13,6 +13,8 @@ import queue
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +30,8 @@ MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
 QUEUE_JOBS_PATH = "/api/queue/jobs"
-QUEUE_JOBS_ACCEPTED_PATH = "/api/queue/jobs?include_accepted=1"   # 啟動重收看板 accepted 用（見 _scan_board）
+QUEUE_JOBS_ACCEPTED_PATH = "/api/queue/jobs?include_accepted=1"   # 啟動重收看板 accepted 用（見 _fetch_board_jobs）
+ACCEPTED_MAX_PAGES = 40     # 重收一輪最多翻幾頁（每頁 50 張 accepted）
 START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單的大頭是 git worktree add 檢出整份遊戲（約 900 MB、1.3 萬檔，
                              # 一張 3～9 秒）；以前在主迴圈裡同步做，16 張單就得一張一張排、主迴圈每輪卡 11 秒。改丟背景後主迴圈不等檢出。
 LOG_KEEP_S = 24 * 3600       # 測試單 log 至少留到所屬卡放行或撤回後這麼久（還沒放行就一直留，見 _job_resolved_at）
@@ -136,7 +139,7 @@ class JobRunner:
         self.started_last_step = 0
         self._pool = ThreadPoolExecutor(max_workers=START_WORKERS, thread_name_prefix="jetjob-start")
         self._starting: Dict[int, Any] = {}                    # 背景建 worktree＋開行程中的單：id → Future
-        self._accepted_recovered = False                      # 看板 accepted 重收完成沒：啟動先帶 include_accepted，直到回來的單裡沒有本地缺的 accepted
+        self._accepted_recovered = False                      # 看板 accepted 重收完成沒：啟動先帶 include_accepted 翻完所有 accepted 才算
         self._last_log_clean = 0.0                             # 上次刷新 log 保護快照的時間（主行程算好、背景只讀）
         self._sha_branch: Dict[str, Optional[str]] = {}        # commit 雜湊 → 所屬分支（查不到是 None）；同一 sha 只查一次
 
@@ -240,30 +243,22 @@ class JobRunner:
     def _scan_board(self):
         con, repo = self.s.con, self.s.repo
         try:
-            path = QUEUE_JOBS_PATH if self._accepted_recovered else QUEUE_JOBS_ACCEPTED_PATH
-            jobs = (self.board(self.cfg, "GET", path) or {}).get("jobs") or []
+            jobs = self._fetch_board_jobs()
         except Exception as e:
             log.warning("領測試單失敗：%s", str(e)[:200])
             return
-        # 重收判準先算（收單前）：回來的單裡有 accepted 且本地沒有就是還沒收齊，下一輪繼續帶 include_accepted；
-        # 本地已有的照 board_id 跳過（下面迴圈的檢查），換版重啟或本地資料庫遺失才不會有單永遠卡在 accepted。
-        missing_accepted = any(
-            str(j.get("status") or "") == "accepted" and str(j.get("id") or "")
-            and not con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'",
-                                 (str(j.get("id")),)).fetchone()
-            for j in jobs)
-        if not missing_accepted:
-            self._accepted_recovered = True
         fetched: Dict[str, bool] = {}       # 同一輪同一分支只 fetch 一次（12-12 一次 16 張同分支，逐張 fetch 讓主迴圈卡 40 秒）
         taken = 0
         for j in jobs:
             bid = str(j.get("id") or "")
             if not bid or con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'", (bid,)).fetchone():
                 continue
-            if taken >= MAX_NEW_PER_SCAN:
-                self._last_poll = 0.0               # 還有沒收的：下一輪馬上再領，不等 jobs_poll_s
-                break
-            taken += 1
+            recovering = str(j.get("status") or "") == "accepted"   # 看板已 accepted、本地沒有：啟動重收，不算進每輪上限（一輪收齊）
+            if not recovering:
+                if taken >= MAX_NEW_PER_SCAN:
+                    self._last_poll = 0.0           # 還有沒收的：下一輪馬上再領，不等 jobs_poll_s
+                    continue                        # 不 break：後面可能還有要重收的 accepted
+                taken += 1
             branch, commit = j.get("branch"), j.get("commit")
             name = str(branch or commit or bid)[:100]           # 用 commit 送的單先以雜湊命名；驗證成功後（下方）改對到所屬分支
             try:
@@ -296,8 +291,32 @@ class JobRunner:
             cur = con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
                               "VALUES(?,?,?,'queued',?,?,?,?)",
                               (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
-            # 單已進本地佇列（租約已 request）：背景回報 accepted，把看板領單窗讓出來（不擋主迴圈；送不出照 report 重送）
-            self._report_async(cur.lastrowid, {"id": bid, "status": "accepted"})
+            # 單已進本地佇列（租約已 request）：背景回報 accepted，把看板領單窗讓出來（不擋主迴圈；送不出照 report 重送）。
+            # 重收的單看板本來就是 accepted，不再送（省一筆寫入）。
+            if not recovering:
+                self._report_async(cur.lastrowid, {"id": bid, "status": "accepted"})
+
+    def _fetch_board_jobs(self) -> list:
+        """領單。平常只領 queued；啟動後（_accepted_recovered 還沒成立）帶 include_accepted=1，照 next_accepted_after
+        把看板上所有 accepted 翻完（每頁 50），一次收齊，翻完才算重收完成；中途失敗下一輪重翻。"""
+        if self._accepted_recovered:
+            return (self.board(self.cfg, "GET", QUEUE_JOBS_PATH) or {}).get("jobs") or []
+        out: Dict[str, dict] = {}
+        cur = None
+        for _ in range(ACCEPTED_MAX_PAGES):
+            path = QUEUE_JOBS_ACCEPTED_PATH + ("" if cur is None else "&accepted_after=" + urllib.parse.quote(str(cur)))
+            d = self.board(self.cfg, "GET", path) or {}
+            for j in d.get("jobs") or []:
+                out.setdefault(str(j.get("id") or ""), j)
+            cur = d.get("next_accepted_after")
+            if not cur:                       # 翻到底（舊版看板沒有這欄也當到底）
+                self._accepted_recovered = True
+                break
+        else:
+            log.warning("看板 accepted 超過 %d 頁，這輪先收到這裡，下輪接著翻", ACCEPTED_MAX_PAGES)
+        jobs = [j for k, j in out.items() if k]
+        jobs.sort(key=lambda j: 0 if str(j.get("status") or "") == "accepted" else 1)   # 重收的先排（不受上限），其餘照看板順序
+        return jobs
 
     def _report(self, rid: int, body: Dict[str, Any]) -> Optional[dict]:
         """送一筆回報給看板；送不出去就存著，下一輪再送（只留最新一筆）。"""
@@ -306,9 +325,36 @@ class JobRunner:
             self.s.con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
             return res
         except Exception as e:
+            if self._drop_accepted_retry(rid, body, e, flushing=True):
+                return None
             log.warning("回報測試單失敗（稍後重送）：%s", str(e)[:200])
             self.s.con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
             return None
+
+    def _drop_accepted_retry(self, rid: int, body: Dict[str, Any], err: Exception, flushing: bool = False) -> bool:
+        """accepted 回報送不出時要不要放棄重送（True＝放棄）。accepted 只是讓出領單窗，掉了最多是窗多佔一格，
+        不能蓋掉更重要的回報：①看板回 4xx（舊版看板不認得 accepted）不重送，否則 5 格重送名額會被卡住；
+        ②本地已不在 queued（開跑或結束了），或已存著別的回報（例如 running 送失敗），不蓋掉它。"""
+        if str(body.get("status") or "") != "accepted":
+            return False
+        con = self.s.con
+        if isinstance(err, urllib.error.HTTPError) and 400 <= err.code < 500:
+            log.warning("看板不收 accepted 回報（HTTP %s，看板可能是舊版），不重送", err.code)
+            if flushing:
+                con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            return True
+        row = con.execute("SELECT status, report FROM jetjobs WHERE id=?", (rid,)).fetchone()
+        if row is None or row["status"] != "queued":
+            if flushing:
+                con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            return True
+        if not flushing and row["report"]:
+            try:
+                if str(json.loads(row["report"]).get("status") or "") != "accepted":
+                    return True
+            except ValueError:
+                pass
+        return False
 
     def _report_async(self, rid: int, body: Dict[str, Any]) -> None:
         """「開跑了」回報丟背景送，不擋主迴圈；結果下一輪 _collect_reports 收（背景執行緒不碰資料庫）。"""
@@ -330,6 +376,8 @@ class JobRunner:
                 return
             self._inflight.pop(rid, None)
             if err is not None:
+                if self._drop_accepted_retry(rid, body, err):
+                    continue
                 log.warning("回報測試單失敗（稍後重送）：%s", str(err)[:200])
                 con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
                 continue

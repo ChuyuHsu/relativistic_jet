@@ -4,7 +4,7 @@
 
 兩種送法，設定擇一：
 
-- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單（只回 `queued`，各一批上限 50），照那個分支當下的尖端跑；單收進本地佇列（租約已 request）後背景回報 `accepted`、開跑回報 `running`、跑完回報結束，都走 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。排隊器啟動後先帶 `?include_accepted=1` 領單，直到回來的單裡沒有「看板 accepted、本地沒有」的為止：本地缺的照新單收（換版或本地資料庫遺失時不會有單永遠卡在 accepted），本地已有的照 `board_id` 跳過。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
+- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單（只回 `queued`，各一批上限 50），照那個分支當下的尖端跑；單收進本地佇列（租約已 request）後背景回報 `accepted`、開跑回報 `running`、跑完回報結束，都走 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。排隊器啟動後第一輪帶 `?include_accepted=1` 領單，accepted 超過 50 張就照回應的 `next_accepted_after` 帶 `&accepted_after=<游標>` 往下翻，翻到 null 才算重收完成（中途失敗下一輪重翻）：本地缺的照新單收、不算進每輪 4 張上限、不再回報 accepted（換版或本地資料庫遺失時不會有單永遠卡在 accepted），本地已有的照 `board_id` 跳過。accepted 回報送不出時：看板回 4xx（舊版看板不認得）就不重送；本地已開跑／結束或已存著別的回報（例如 running 送失敗）不蓋掉。**部署順序：先部署看板再換 jet**（反過來也不會卡，只是 accepted 那段期間不生效）。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
 - **工作分支**：不設 `url` 時，改輪詢 `jetjob/*` 分支（尖端放 `job.json`），結果寫進 `ci/results` 分支、跑完刪工作分支。說明在本文後半。
 
 ## 看板送單

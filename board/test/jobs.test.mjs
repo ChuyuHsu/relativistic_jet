@@ -188,6 +188,27 @@ test('accepted：排隊器已收就離開領單窗、include_accepted 補回、�
   assert.equal(rc.status, 'cancelled');
 });
 
+test('accepted 超過 50 張：include_accepted 照 next_accepted_after 翻頁，不漏不重', async () => {
+  const e = env();
+  for (let i = 0; i < 120; i++) await insertJob(e, `A${String(i).padStart(3, '0')}`, 1000 + Math.floor(i / 7), 'accepted');   // 同一秒多張，翻頁切在同秒也不漏
+  await insertJob(e, 'Q1', 999, 'queued');
+  const seen = []; let cur = null, pages = 0;
+  for (;;) {
+    const d = await (await call(e, 'GET', '/api/queue/jobs?include_accepted=1' + (cur ? `&accepted_after=${encodeURIComponent(cur)}` : ''), undefined, 'h')).json();
+    seen.push(...d.jobs.filter(x => x.status === 'accepted').map(x => x.id)); pages++;
+    assert.ok(d.jobs.some(x => x.id === 'Q1'));                    // queued 每頁照回（排隊器照 id 去重）
+    if (d.next_accepted_after == null) break;
+    cur = d.next_accepted_after;
+  }
+  assert.equal(pages, 3);
+  assert.equal(seen.length, 120);
+  assert.equal(new Set(seen).size, 120);
+  // 沒帶 include_accepted：回應沒有 next_accepted_after、也不含 accepted
+  const plain = await (await call(e, 'GET', '/api/queue/jobs', undefined, 'h')).json();
+  assert.equal(plain.next_accepted_after, undefined);
+  assert.deepEqual(plain.jobs.map(x => x.id), ['Q1']);
+});
+
 test('取消', async () => {
   const e = env();
   const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();

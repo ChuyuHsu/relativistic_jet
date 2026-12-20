@@ -82,14 +82,23 @@ export async function handleJobs(req, env, path, url) {
   if (path === '/api/queue/jobs' && req.method === 'GET') {   // 排隊器領：排隊中的單（依送出先後）
     if (!bearerIs(req, env.HOOK_TOKEN, env.READ_TOKEN, env.TOKEN)) return json({ error: 'unauthorized' }, 401);
     // 只回 queued（排隊器已收進本地佇列的單是 accepted，不再佔領單窗）；帶 include_accepted=1 時 accepted 另補一批（各 LIMIT 50、合併照 created_at），
-    // 供排隊器啟動重收：本地沒有的照新單收、已有的由排隊器照 board_id 跳過。
+    // 供排隊器啟動重收：本地沒有的照新單收、已有的由排隊器照 board_id 跳過。accepted 超過 50 張時照 next_accepted_after 翻頁
+    // （accepted_after=<created_at 秒>:<單號>，依 created_at, id 續翻，不漏不重），翻到 null 為止。
     const q = await db.prepare("SELECT * FROM test_jobs WHERE status='queued' ORDER BY created_at LIMIT 50").all();
-    let rows = q.results;
+    let rows = q.results, nextAcc;
     if (url.searchParams.get('include_accepted') === '1') {
-      const a = await db.prepare("SELECT * FROM test_jobs WHERE status='accepted' ORDER BY created_at LIMIT 50").all();
+      const cur = String(url.searchParams.get('accepted_after') || '');
+      const cm = cur.match(/^(\d+):(.+)$/);
+      const a = cm
+        ? await db.prepare("SELECT * FROM test_jobs WHERE status='accepted' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT 50").bind(Number(cm[1]), Number(cm[1]), cm[2]).all()
+        : await db.prepare("SELECT * FROM test_jobs WHERE status='accepted' ORDER BY created_at, id LIMIT 50").all();
+      const last = a.results[a.results.length - 1];
+      nextAcc = a.results.length === 50 ? `${last.created_at}:${last.id}` : null;
       rows = [...rows, ...a.results].sort((x, y) => (x.created_at - y.created_at) || String(x.id).localeCompare(String(y.id)));
     }
-    return json({ jobs: rows.map(x => ({ id: x.id, branch: x.branch, commit: x.commit_sha, spec: JSON.parse(x.spec), status: x.status })) });
+    const out = { jobs: rows.map(x => ({ id: x.id, branch: x.branch, commit: x.commit_sha, spec: JSON.parse(x.spec), status: x.status })) };
+    if (nextAcc !== undefined) out.next_accepted_after = nextAcc;
+    return json(out);
   }
   if (path === '/hooks/jobs' && req.method === 'POST') {   // 排隊器回報：{id, status:accepted|running|pass|fail|…, ran_sha?, result?}
     if (!bearerIs(req, env.HOOK_TOKEN)) return json({ error: 'unauthorized' }, 401);

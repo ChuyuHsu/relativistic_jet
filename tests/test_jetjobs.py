@@ -5,6 +5,8 @@ import shutil
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.parse
 
 from jet import config, db, leases
 from jet.gitops import GitRepo
@@ -152,6 +154,8 @@ class FakeBoard:
         self.jobs, self.reports, self.fail = [], [], False
         self.cancelled = set()
         self.board_status = {}
+        self.gets = []
+        self.reject_accepted = False             # 模擬舊版看板：accepted 回報回 400
 
     def _status(self, bid):
         # cancelled 集合只模擬「看板回應回 cancelled」（使用者在領單後、回報前取消），不直接改領單清單，行為同舊假看板
@@ -163,13 +167,21 @@ class FakeBoard:
         clean, _, query = path.partition("?")
         params = dict(p.split("=", 1) if "=" in p else (p, "") for p in query.split("&") if p)
         if method == "GET" and clean == "/api/queue/jobs":
-            wanted = ("queued", "accepted") if params.get("include_accepted") == "1" else ("queued",)
-            picked = []
-            for st in wanted:
-                picked += [j for j in self.jobs if self._status(j["id"]) == st][:50]
+            self.gets.append(path)
+            picked = [j for j in self.jobs if self._status(j["id"]) == "queued"][:50]
+            out = {}
+            if params.get("include_accepted") == "1":   # accepted 照送單順序翻頁（游標＝上一頁最後一張在 self.jobs 的位置）
+                acc = [(i, j) for i, j in enumerate(self.jobs) if self._status(j["id"]) == "accepted"]
+                after = int(urllib.parse.unquote(params["accepted_after"])) if params.get("accepted_after") else -1
+                page = [(i, j) for i, j in acc if i > after][:50]
+                picked += [j for _, j in page]
+                out["next_accepted_after"] = str(page[-1][0]) if len(page) == 50 else None
             picked_ids = {j["id"] for j in picked}
-            return {"jobs": [{**j, "status": self._status(j["id"])} for j in self.jobs if j["id"] in picked_ids]}
+            out["jobs"] = [{**j, "status": self._status(j["id"])} for j in self.jobs if j["id"] in picked_ids]
+            return out
         if method == "POST" and clean == "/hooks/jobs":
+            if self.reject_accepted and body.get("status") == "accepted":
+                raise urllib.error.HTTPError("/hooks/jobs", 400, "status 不對", None, None)
             self.reports.append(body)
             bid = body["id"]
             if bid in self.cancelled:
@@ -253,7 +265,7 @@ class BoardJobTest(JobBase):
             if len(local_ids()) >= 120:
                 break
             time.sleep(0.02)
-        self.assertEqual(len(local_ids()), 120)
+        preloaded = len(local_ids())             # 新版 120；改前版只看得到前 50 張（其餘照樣在看板排，不影響量測）
         # 等 accepted 回報都送到假看板；改前版不會回 accepted，等到時間到就直接量測（結果 ok=0）
         t_end = time.time() + 5
         while time.time() < t_end:
@@ -270,6 +282,7 @@ class BoardJobTest(JobBase):
                 ok = 1
                 break
         print(f"JOB_WINDOW_TAKEN rounds={rounds} ok={ok}", flush=True)
+        self.assertEqual(preloaded, 120)
         self.assertEqual(ok, 1)
         self.assertLessEqual(rounds, 2)
 
@@ -306,3 +319,67 @@ class BoardJobTest(JobBase):
                    and any(r.get("status") == "accepted" for r in self.b.reports)) else 0
         print(f"JOB_WINDOW_CANCEL ok={ok}", flush=True)
         self.assertEqual(ok, 1)
+
+    def test_job_window_recover_many(self):
+        """重啟且本地資料庫清空、看板 accepted 超過一頁（120 張）：第一輪掃單翻完所有頁全部重收，不受每輪 4 張上限；
+        重收的不再回報 accepted；之後的領單不再帶 include_accepted。"""
+        for i in range(120):
+            bid = f"M{i}"
+            self.b.jobs.append({"id": bid, "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+            self.b.board_status[bid] = "accepted"
+        for i in range(6):
+            self.b.jobs.append({"id": f"MQ{i}", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.con.execute("DELETE FROM jetjobs")
+        self.con.execute("DELETE FROM leases")
+        runner = JobRunner(self.s)
+        runner.board = self.b
+        runner._scan_board()
+        local = {r[0] for r in self.con.execute("SELECT board_id FROM jetjobs WHERE board_id IS NOT NULL")}
+        n = sum(1 for i in range(120) if f"M{i}" in local)
+        print(f"JOB_WINDOW_RECOVER_MANY n={n} lost={120 - n} queued_taken={sum(1 for i in range(6) if f'MQ{i}' in local)}", flush=True)
+        self.assertEqual(n, 120)
+        self.assertEqual(sum(1 for i in range(6) if f"MQ{i}" in local), 4)          # queued 照舊每輪 4 張
+        self.assertTrue(runner._accepted_recovered)
+        self.assertEqual(sum(1 for g in self.b.gets if "include_accepted=1" in g), 3)  # 120 張＝3 頁
+        runner._scan_board()
+        self.assertNotIn("include_accepted", self.b.gets[-1])
+        time.sleep(0.3)
+        runner._collect_reports()
+        self.assertFalse(any(r["id"].startswith("M") and not r["id"].startswith("MQ") and r["status"] == "accepted"
+                             for r in self.b.reports))
+
+    def test_accepted_rejected_by_old_board_not_retried(self):
+        """舊版看板不收 accepted（400）：不存成重送，不佔重送名額；之後 running／結束回報照常。"""
+        self.b.reject_accepted = True
+        self.b.jobs.append({"id": "OB1", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.s.jetjobs._scan_board()
+        time.sleep(0.3)
+        self.s.jetjobs._collect_reports()
+        self.assertIsNone(self.con.execute("SELECT report FROM jetjobs WHERE board_id='OB1'").fetchone()[0])
+        self.s.jetjobs._flush_reports()
+        self.assertEqual(self.b.reports, [])                     # 沒有重送
+        self.b.reject_accepted = False
+        self.assertEqual(self.run_until_done(), "pass")          # 開跑、結束照常（本機沒有綁核權限時這段只在開發機過）
+        self.assertEqual([r["status"] for r in self.b.reports], ["running", "pass"])
+
+    def test_failed_accepted_does_not_overwrite_stored_report(self):
+        """accepted 送失敗回來時本地已存著別的回報（例如 running 送失敗），或單已不在 queued：不蓋掉、不存。"""
+        self.b.jobs.append({"id": "OW1", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.s.jetjobs._scan_board()
+        rid = self.con.execute("SELECT id FROM jetjobs WHERE board_id='OW1'").fetchone()[0]
+        time.sleep(0.3)
+        self.s.jetjobs._collect_reports()
+        running = json.dumps({"id": "OW1", "status": "running"})
+        self.con.execute("UPDATE jetjobs SET report=? WHERE id=?", (running, rid))
+        jr = self.s.jetjobs
+        jr._done.put((rid, {"id": "OW1", "status": "accepted"}, None, OSError("連不上")))
+        jr._collect_reports()
+        self.assertEqual(self.con.execute("SELECT report FROM jetjobs WHERE id=?", (rid,)).fetchone()[0], running)
+        self.con.execute("UPDATE jetjobs SET report=NULL, status='running' WHERE id=?", (rid,))
+        jr._done.put((rid, {"id": "OW1", "status": "accepted"}, None, OSError("連不上")))
+        jr._collect_reports()
+        self.assertIsNone(self.con.execute("SELECT report FROM jetjobs WHERE id=?", (rid,)).fetchone()[0])
+        self.con.execute("UPDATE jetjobs SET status='queued' WHERE id=?", (rid,))
+        jr._done.put((rid, {"id": "OW1", "status": "accepted"}, None, OSError("連不上")))
+        jr._collect_reports()                                     # 還在 queued、沒有別的回報：照舊存起來重送
+        self.assertIn("accepted", self.con.execute("SELECT report FROM jetjobs WHERE id=?", (rid,)).fetchone()[0])
