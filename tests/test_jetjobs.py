@@ -286,7 +286,7 @@ class BoardJobTest(JobBase):
             if "Wnew" in local_ids():
                 ok = 1
                 break
-        print(f"JOB_WINDOW_TAKEN rounds={rounds} ok={ok}", flush=True)
+        print(f"\nJOB_WINDOW_TAKEN rounds={rounds} ok={ok}", flush=True)
         self.assertEqual(preloaded, 120)
         self.assertEqual(ok, 1)
         self.assertLessEqual(rounds, 2)
@@ -305,7 +305,7 @@ class BoardJobTest(JobBase):
         local = {r[0] for r in self.con.execute("SELECT board_id FROM jetjobs WHERE board_id IS NOT NULL")}
         n = sum(1 for bid in ("R1", "R2", "R3") if bid in local)
         lost = 3 - n
-        print(f"JOB_WINDOW_RECOVER n={n} lost={lost}", flush=True)
+        print(f"\nJOB_WINDOW_RECOVER n={n} lost={lost}", flush=True)
         self.assertEqual(lost, 0)
 
     def test_job_window_cancel(self):
@@ -322,7 +322,7 @@ class BoardJobTest(JobBase):
             time.sleep(0.05)
         ok = 1 if (row and row[0] == "cancelled" and row[1] is None
                    and any(r.get("status") == "accepted" for r in self.b.reports)) else 0
-        print(f"JOB_WINDOW_CANCEL ok={ok}", flush=True)
+        print(f"\nJOB_WINDOW_CANCEL ok={ok}", flush=True)
         self.assertEqual(ok, 1)
 
     def test_job_window_recover_many(self):
@@ -341,7 +341,7 @@ class BoardJobTest(JobBase):
         runner._scan_board()
         local = {r[0] for r in self.con.execute("SELECT board_id FROM jetjobs WHERE board_id IS NOT NULL")}
         n = sum(1 for i in range(120) if f"M{i}" in local)
-        print(f"JOB_WINDOW_RECOVER_MANY n={n} lost={120 - n} queued_taken={sum(1 for i in range(6) if f'MQ{i}' in local)}", flush=True)
+        print(f"\nJOB_WINDOW_RECOVER_MANY n={n} lost={120 - n} queued_taken={sum(1 for i in range(6) if f'MQ{i}' in local)}", flush=True)
         self.assertEqual(n, 120)
         self.assertEqual(sum(1 for i in range(6) if f"MQ{i}" in local), 4)          # queued 照舊每輪 4 張
         self.assertTrue(runner._accepted_recovered)
@@ -412,6 +412,6 @@ class BoardJobTest(JobBase):
         ran = any(r.get("id") == "CA1" and r.get("status") == "running" for r in self.b.reports)
         ok = 1 if (accepted_ok and row and row[0] == "cancelled" and row[1] is None and not ran
                    and lease and lease[0] != "granted") else 0
-        print(f"JOB_WINDOW_CANCEL_AFTER ok={ok} accepted={int(accepted_ok)} local={row[0] if row else None} "
+        print(f"\nJOB_WINDOW_CANCEL_AFTER ok={ok} accepted={int(accepted_ok)} local={row[0] if row else None} "
               f"started={row[1] if row else None} ran={int(ran)} lease={lease[0] if lease else None}", flush=True)
         self.assertEqual(ok, 1)
