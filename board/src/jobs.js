@@ -81,21 +81,34 @@ export async function handleJobs(req, env, path, url) {
   let m;
   if (path === '/api/queue/jobs' && req.method === 'GET') {   // 排隊器領：排隊中的單（依送出先後）
     if (!bearerIs(req, env.HOOK_TOKEN, env.READ_TOKEN, env.TOKEN)) return json({ error: 'unauthorized' }, 401);
-    const r = await db.prepare("SELECT * FROM test_jobs WHERE status='queued' ORDER BY created_at LIMIT 50").all();
-    return json({ jobs: r.results.map(x => ({ id: x.id, branch: x.branch, commit: x.commit_sha, spec: JSON.parse(x.spec) })) });
+    // 只回 queued（排隊器已收進本地佇列的單是 accepted，不再佔領單窗）；帶 include_accepted=1 時 accepted 另補一批（各 LIMIT 50、合併照 created_at），
+    // 供排隊器啟動重收：本地沒有的照新單收、已有的由排隊器照 board_id 跳過。
+    const q = await db.prepare("SELECT * FROM test_jobs WHERE status='queued' ORDER BY created_at LIMIT 50").all();
+    let rows = q.results;
+    if (url.searchParams.get('include_accepted') === '1') {
+      const a = await db.prepare("SELECT * FROM test_jobs WHERE status='accepted' ORDER BY created_at LIMIT 50").all();
+      rows = [...rows, ...a.results].sort((x, y) => (x.created_at - y.created_at) || String(x.id).localeCompare(String(y.id)));
+    }
+    return json({ jobs: rows.map(x => ({ id: x.id, branch: x.branch, commit: x.commit_sha, spec: JSON.parse(x.spec), status: x.status })) });
   }
-  if (path === '/hooks/jobs' && req.method === 'POST') {   // 排隊器回報：{id, status:running|pass|fail|…, ran_sha?, result?}
+  if (path === '/hooks/jobs' && req.method === 'POST') {   // 排隊器回報：{id, status:accepted|running|pass|fail|…, ran_sha?, result?}
     if (!bearerIs(req, env.HOOK_TOKEN)) return json({ error: 'unauthorized' }, 401);
     const b = await req.json().catch(() => ({}));
     const j = b.id ? await db.prepare('SELECT * FROM test_jobs WHERE id=?').bind(String(b.id)).first() : null;
     if (!j) return json({ error: 'not found' }, 404);
     const st = String(b.status || '');
-    if (st !== 'running' && !DONE.includes(st)) return json({ error: 'status 不對' }, 400);
+    if (st !== 'accepted' && st !== 'running' && !DONE.includes(st)) return json({ error: 'status 不對' }, 400);
     if (j.status === 'cancelled') return json({ ok: true, status: 'cancelled' });   // 已取消：排隊器看到會停
     if (DONE.includes(j.status)) return json({ ok: true, status: j.status });       // 重送：不改
     const t = now();
-    if (st === 'running') {
-      await db.prepare("UPDATE test_jobs SET status='running', started_at=?, ran_sha=COALESCE(?,ran_sha) WHERE id=? AND status IN ('queued','running')").bind(t, b.ran_sha || null, j.id).run();
+    if (st === 'accepted') {
+      // 只准 queued→accepted；已 accepted（重送）或已 running（回報交錯）不倒退。
+      if (j.status !== 'queued') return json({ ok: true, status: j.status });
+      await db.prepare("UPDATE test_jobs SET status='accepted' WHERE id=? AND status='queued'").bind(j.id).run();
+      return json({ ok: true, status: 'accepted' });
+    } else if (st === 'running') {
+      // queued→running 或 accepted→running（重送 running 不改 started_at 以外的值）。
+      await db.prepare("UPDATE test_jobs SET status='running', started_at=?, ran_sha=COALESCE(?,ran_sha) WHERE id=? AND status IN ('queued','accepted','running')").bind(t, b.ran_sha || null, j.id).run();
     } else {
       let res = JSON.stringify(b.result ?? null);
       if (res.length > MAX_RESULT) res = JSON.stringify({ truncated: true, note: '結果太大，只留摘要', status: st, captured: (b.result?.captured || []).slice(0, 100), tail: (b.result?.tail || []).slice(-40) });
@@ -216,7 +229,7 @@ export async function handleJobs(req, env, path, url) {
     return json({ id, status: 'queued' }, 201);
   }
   if (req.method === 'POST' && (m = path.match(/^\/api\/jobs\/([^/]+)\/cancel$/))) {
-    const r = await db.prepare("UPDATE test_jobs SET status='cancelled', finished_at=? WHERE id=? AND status IN ('queued','running') RETURNING id").bind(now(), m[1]).all();
+    const r = await db.prepare("UPDATE test_jobs SET status='cancelled', finished_at=? WHERE id=? AND status IN ('queued','accepted','running') RETURNING id").bind(now(), m[1]).all();
     if (!r.results.length) return json({ error: '找不到或已結束' }, 409);
     return json({ ok: true, status: 'cancelled' });
   }

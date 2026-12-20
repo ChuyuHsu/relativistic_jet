@@ -27,6 +27,8 @@ MAX_CAPTURE_LINES = 400
 MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
+QUEUE_JOBS_PATH = "/api/queue/jobs"
+QUEUE_JOBS_ACCEPTED_PATH = "/api/queue/jobs?include_accepted=1"   # 啟動重收看板 accepted 用（見 _scan_board）
 START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單的大頭是 git worktree add 檢出整份遊戲（約 900 MB、1.3 萬檔，
                              # 一張 3～9 秒）；以前在主迴圈裡同步做，16 張單就得一張一張排、主迴圈每輪卡 11 秒。改丟背景後主迴圈不等檢出。
 LOG_KEEP_S = 24 * 3600       # 測試單 log 至少留到所屬卡放行或撤回後這麼久（還沒放行就一直留，見 _job_resolved_at）
@@ -134,6 +136,7 @@ class JobRunner:
         self.started_last_step = 0
         self._pool = ThreadPoolExecutor(max_workers=START_WORKERS, thread_name_prefix="jetjob-start")
         self._starting: Dict[int, Any] = {}                    # 背景建 worktree＋開行程中的單：id → Future
+        self._accepted_recovered = False                      # 看板 accepted 重收完成沒：啟動先帶 include_accepted，直到回來的單裡沒有本地缺的 accepted
         self._last_log_clean = 0.0                             # 上次刷新 log 保護快照的時間（主行程算好、背景只讀）
         self._sha_branch: Dict[str, Optional[str]] = {}        # commit 雜湊 → 所屬分支（查不到是 None）；同一 sha 只查一次
 
@@ -237,10 +240,20 @@ class JobRunner:
     def _scan_board(self):
         con, repo = self.s.con, self.s.repo
         try:
-            jobs = (self.board(self.cfg, "GET", "/api/queue/jobs") or {}).get("jobs") or []
+            path = QUEUE_JOBS_PATH if self._accepted_recovered else QUEUE_JOBS_ACCEPTED_PATH
+            jobs = (self.board(self.cfg, "GET", path) or {}).get("jobs") or []
         except Exception as e:
             log.warning("領測試單失敗：%s", str(e)[:200])
             return
+        # 重收判準先算（收單前）：回來的單裡有 accepted 且本地沒有就是還沒收齊，下一輪繼續帶 include_accepted；
+        # 本地已有的照 board_id 跳過（下面迴圈的檢查），換版重啟或本地資料庫遺失才不會有單永遠卡在 accepted。
+        missing_accepted = any(
+            str(j.get("status") or "") == "accepted" and str(j.get("id") or "")
+            and not con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'",
+                                 (str(j.get("id")),)).fetchone()
+            for j in jobs)
+        if not missing_accepted:
+            self._accepted_recovered = True
         fetched: Dict[str, bool] = {}       # 同一輪同一分支只 fetch 一次（12-12 一次 16 張同分支，逐張 fetch 讓主迴圈卡 40 秒）
         taken = 0
         for j in jobs:
@@ -280,9 +293,11 @@ class JobRunner:
                                                      "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
                                                      "prio": spec["prio"], "note": spec["note"],
                                                      "whole": 1 if spec.get("whole") else 0})
-            con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
-                        "VALUES(?,?,?,'queued',?,?,?,?)",
-                        (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+            cur = con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
+                              "VALUES(?,?,?,'queued',?,?,?,?)",
+                              (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+            # 單已進本地佇列（租約已 request）：背景回報 accepted，把看板領單窗讓出來（不擋主迴圈；送不出照 report 重送）
+            self._report_async(cur.lastrowid, {"id": bid, "status": "accepted"})
 
     def _report(self, rid: int, body: Dict[str, Any]) -> Optional[dict]:
         """送一筆回報給看板；送不出去就存著，下一輪再送（只留最新一筆）。"""
@@ -320,20 +335,32 @@ class JobRunner:
                 continue
             con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
             if res and res.get("status") == "cancelled":           # 送單的人取消了
-                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
-                proc = self.procs.get(rid)
-                if row is None or row["status"] != "running" or proc is None:
-                    continue
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                proc.wait()
-                self._finish(row, "cancelled", None, "送單的人取消")
+                self._stop_if_board_cancelled(rid)
+
+    def _stop_if_board_cancelled(self, rid: int) -> None:
+        """看板回報回 cancelled：還沒開跑（queued，accepted 回報時最常遇到）直接結束本地列、不開跑；
+        正在跑就殺掉收尾；已結束的列不動。"""
+        row = self.s.con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return
+        if row["status"] == "queued":
+            self._finish(row, "cancelled", None, "送單的人取消")
+            return
+        proc = self.procs.get(rid)
+        if row["status"] != "running" or proc is None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        self._finish(row, "cancelled", None, "送單的人取消")
 
     def _flush_reports(self):
         for r in list(self.s.con.execute("SELECT id, report FROM jetjobs WHERE report IS NOT NULL LIMIT 5")):
-            self._report(r["id"], json.loads(r["report"]))
+            res = self._report(r["id"], json.loads(r["report"]))
+            if res and res.get("status") == "cancelled":           # 重送的回報被看板回已取消
+                self._stop_if_board_cancelled(r["id"])
 
     # ---------- log 保留保護（到所屬卡放行／撤回後 24 小時；本卡不新增刪除路徑） ----------
     def _clean_logs_step(self) -> None:

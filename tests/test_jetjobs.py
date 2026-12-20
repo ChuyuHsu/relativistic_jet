@@ -8,6 +8,7 @@ import unittest
 
 from jet import config, db, leases
 from jet.gitops import GitRepo
+from jet.jetjobs import JobRunner
 from jet.scheduler import Scheduler
 from tests.fakes import FakeExecutor
 from tests.test_gitops import sh
@@ -144,18 +145,45 @@ if __name__ == "__main__":
 
 
 class FakeBoard:
+    """假看板：照真看板行為用 board_status 記每單的看板側狀態（queued 起，回報 accepted／running／結束才往前）；
+    領單：平常只回 queued 前 50，帶 include_accepted=1 時 queued 前 50＋accepted 前 50 照送單順序合併。"""
+
     def __init__(self):
         self.jobs, self.reports, self.fail = [], [], False
         self.cancelled = set()
+        self.board_status = {}
+
+    def _status(self, bid):
+        # cancelled 集合只模擬「看板回應回 cancelled」（使用者在領單後、回報前取消），不直接改領單清單，行為同舊假看板
+        return self.board_status.get(bid, "queued")
 
     def __call__(self, cfg, method, path, body=None, timeout=20):
         if self.fail:
             raise OSError("連不上")
-        if method == "GET" and path == "/api/queue/jobs":
-            return {"jobs": [j for j in self.jobs if j["id"] not in {r["id"] for r in self.reports}]}
-        if method == "POST" and path == "/hooks/jobs":
+        clean, _, query = path.partition("?")
+        params = dict(p.split("=", 1) if "=" in p else (p, "") for p in query.split("&") if p)
+        if method == "GET" and clean == "/api/queue/jobs":
+            wanted = ("queued", "accepted") if params.get("include_accepted") == "1" else ("queued",)
+            picked = []
+            for st in wanted:
+                picked += [j for j in self.jobs if self._status(j["id"]) == st][:50]
+            picked_ids = {j["id"] for j in picked}
+            return {"jobs": [{**j, "status": self._status(j["id"])} for j in self.jobs if j["id"] in picked_ids]}
+        if method == "POST" and clean == "/hooks/jobs":
             self.reports.append(body)
-            return {"ok": True, "status": "cancelled"} if body["id"] in self.cancelled else {"ok": True}
+            bid = body["id"]
+            if bid in self.cancelled:
+                self.board_status[bid] = "cancelled"
+                return {"ok": True, "status": "cancelled"}
+            cur = self.board_status.get(bid, "queued")
+            st = body.get("status")
+            if st == "accepted" and cur == "queued":
+                self.board_status[bid] = "accepted"
+            elif st == "running" and cur in ("queued", "accepted", "running"):
+                self.board_status[bid] = "running"
+            elif st in ("pass", "fail", "timeout", "invalid", "infra", "cancelled"):
+                self.board_status[bid] = st
+            return {"ok": True}
         raise AssertionError(path)
 
 
@@ -177,7 +205,7 @@ class BoardJobTest(JobBase):
                                                                    "est_s": 10, "artifacts": ["out.json"]}})
         self.assertEqual(self.run_until_done(), "pass")
         st = [r["status"] for r in self.b.reports]
-        self.assertEqual(st, ["running", "pass"])
+        self.assertEqual(st, ["accepted", "running", "pass"])   # 收進本地佇列先回 accepted，開跑回 running，跑完回結束
         fin = self.b.reports[-1]
         self.assertEqual(fin["ran_sha"], self.dev_sha)
         self.assertEqual(fin["result"]["captured"], ["RESULT ok cores=1"])
@@ -209,3 +237,72 @@ class BoardJobTest(JobBase):
         self.b.cancelled.add("J4")
         self.b.jobs.append({"id": "J4", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 5}})
         self.assertEqual(self.run_until_done(), "cancelled")
+
+    def test_job_window_taken(self):
+        """看板領單窗：120 張單先掃進本地（只掃不跑，租約不授予＝本地核全滿），再送的新單兩輪內進本地佇列。
+        改前版（jetjobs.py＋看板都回舊版）：掃進本地的單在看板仍是 queued 佔著前 50 格，新單掃不到，ok=0。"""
+        for i in range(120):
+            self.b.jobs.append({"id": f"W{i}", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+
+        def local_ids():
+            return {r[0] for r in self.con.execute("SELECT board_id FROM jetjobs WHERE board_id IS NOT NULL")}
+
+        for _ in range(40):
+            self.s.jetjobs._scan_board()
+            self.s.jetjobs._collect_reports()
+            if len(local_ids()) >= 120:
+                break
+            time.sleep(0.02)
+        self.assertEqual(len(local_ids()), 120)
+        # 等 accepted 回報都送到假看板；改前版不會回 accepted，等到時間到就直接量測（結果 ok=0）
+        t_end = time.time() + 5
+        while time.time() < t_end:
+            self.s.jetjobs._collect_reports()
+            if all(self.b.board_status.get(f"W{i}") == "accepted" for i in range(120)):
+                break
+            time.sleep(0.05)
+        self.b.jobs.append({"id": "Wnew", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        rounds, ok = 0, 0
+        for rounds in range(1, 4):
+            self.s.jetjobs._scan_board()
+            self.s.jetjobs._collect_reports()
+            if "Wnew" in local_ids():
+                ok = 1
+                break
+        print(f"JOB_WINDOW_TAKEN rounds={rounds} ok={ok}", flush=True)
+        self.assertEqual(ok, 1)
+        self.assertLessEqual(rounds, 2)
+
+    def test_job_window_recover(self):
+        """排隊器重啟且本地資料庫清空：看板 accepted 的單第一輪掃單就全部重收（include_accepted），不丟單。"""
+        for bid in ("R1", "R2", "R3"):
+            self.b.jobs.append({"id": bid, "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+            self.b.board_status[bid] = "accepted"
+        self.b.jobs.append({"id": "R4", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.con.execute("DELETE FROM jetjobs")
+        self.con.execute("DELETE FROM leases")
+        runner = JobRunner(self.s)                    # 假裝排隊器重啟：新的 runner，第一輪掃單帶 include_accepted
+        runner.board = self.b
+        runner._scan_board()
+        local = {r[0] for r in self.con.execute("SELECT board_id FROM jetjobs WHERE board_id IS NOT NULL")}
+        n = sum(1 for bid in ("R1", "R2", "R3") if bid in local)
+        lost = 3 - n
+        print(f"JOB_WINDOW_RECOVER n={n} lost={lost}", flush=True)
+        self.assertEqual(lost, 0)
+
+    def test_job_window_cancel(self):
+        """accepted 在送出前被取消：看板回 cancelled，本地列直接結束、從沒開跑過。"""
+        self.b.cancelled.add("CX1")
+        self.b.jobs.append({"id": "CX1", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 60}})
+        self.s.jetjobs._scan_board()
+        row = None
+        for _ in range(60):
+            self.s.jetjobs._collect_reports()
+            row = self.con.execute("SELECT status, started_at FROM jetjobs WHERE board_id='CX1'").fetchone()
+            if row and row[0] == "cancelled":
+                break
+            time.sleep(0.05)
+        ok = 1 if (row and row[0] == "cancelled" and row[1] is None
+                   and any(r.get("status") == "accepted" for r in self.b.reports)) else 0
+        print(f"JOB_WINDOW_CANCEL ok={ok}", flush=True)
+        self.assertEqual(ok, 1)

@@ -157,7 +157,7 @@ class BatchStartTest(tj.JobBase):
             time.sleep(0.1)
         self.assertEqual(st[0], "pass")
         self.assertLess(worst, 1.5)                                    # 慢的看板回報（2 秒）不在主迴圈裡等
-        self.assertEqual([r["status"] for r in self.b.reports], ["running", "pass"])   # 順序不變
+        self.assertEqual([r["status"] for r in self.b.reports], ["accepted", "running", "pass"])   # 順序：收單 accepted→開跑 running→結束 pass
 
 
 class SlowStepLogTest(unittest.TestCase):

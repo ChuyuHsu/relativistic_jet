@@ -154,6 +154,40 @@ test('逐項結果：hook 權杖送入、讀取權杖讀回、篩選與翻頁', 
   assert.equal((await call(e, 'GET', '/api/item-results', undefined, 'bad')).status, 401);
 });
 
+test('accepted：排隊器已收就離開領單窗、include_accepted 補回、狀態不倒退、可取消', async () => {
+  const e = env();
+  const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();
+  const { id: id2 } = await (await call(e, 'POST', '/api/jobs', spec)).json();
+  // 排隊器收單後回 accepted：一般領單只回 queued（第二張），accepted 不再佔窗
+  assert.equal((await call(e, 'POST', '/hooks/jobs', { id, status: 'accepted' }, 'h')).status, 200);
+  assert.equal((await (await call(e, 'GET', `/api/jobs/${id}`, undefined, 'rd')).json()).status, 'accepted');
+  const q = await (await call(e, 'GET', '/api/queue/jobs', undefined, 'h')).json();
+  assert.deepEqual(q.jobs.map(x => x.id), [id2]);
+  assert.deepEqual(q.jobs.map(x => x.status), ['queued']);
+  // 啟動重收：include_accepted=1 補回 accepted（照 created_at 合併排序，status 欄位照實）
+  const inc = await (await call(e, 'GET', '/api/queue/jobs?include_accepted=1', undefined, 'h')).json();
+  assert.equal(inc.jobs.length, 2);
+  assert.deepEqual(inc.jobs.map(x => x.id).sort(), [id, id2].sort());
+  assert.deepEqual(inc.jobs.map(x => x.status).sort(), ['accepted', 'queued']);
+  // GET /api/jobs?status=accepted 照實列得出
+  const lst = await (await call(e, 'GET', '/api/jobs?status=accepted', undefined, 'rd')).json();
+  assert.deepEqual(lst.map(x => x.id), [id]);
+  // accepted 重送不改狀態；accepted→running 可以，running 後 accepted 回報不倒退
+  assert.equal((await (await call(e, 'POST', '/hooks/jobs', { id, status: 'accepted' }, 'h')).json()).status, 'accepted');
+  assert.equal((await call(e, 'POST', '/hooks/jobs', { id, status: 'running', ran_sha: 'abc1234' }, 'h')).status, 200);
+  assert.equal((await (await call(e, 'GET', `/api/jobs/${id}`, undefined, 'rd')).json()).status, 'running');
+  assert.equal((await (await call(e, 'POST', '/hooks/jobs', { id, status: 'accepted' }, 'h')).json()).status, 'running');
+  assert.equal((await (await call(e, 'GET', `/api/jobs/${id}`, undefined, 'rd')).json()).status, 'running');
+  // 不合法狀態仍擋
+  assert.equal((await call(e, 'POST', '/hooks/jobs', { id: id2, status: 'bogus' }, 'h')).status, 400);
+  // accepted 可以取消：先把第二張改成 accepted 再取消
+  await call(e, 'POST', '/hooks/jobs', { id: id2, status: 'accepted' }, 'h');
+  assert.equal((await call(e, 'POST', `/api/jobs/${id2}/cancel`, { actor: 'dev-1' })).status, 200);
+  assert.equal((await (await call(e, 'GET', `/api/jobs/${id2}`, undefined, 'rd')).json()).status, 'cancelled');
+  const rc = await (await call(e, 'POST', '/hooks/jobs', { id: id2, status: 'accepted' }, 'h')).json();
+  assert.equal(rc.status, 'cancelled');
+});
+
 test('取消', async () => {
   const e = env();
   const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();
