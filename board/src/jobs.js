@@ -98,6 +98,14 @@ export async function handleJobs(req, env, path, url) {
     }
     const out = { jobs: rows.map(x => ({ id: x.id, branch: x.branch, commit: x.commit_sha, spec: JSON.parse(x.spec), status: x.status })) };
     if (nextAcc !== undefined) out.next_accepted_after = nextAcc;
+    // 帶 cancelled_since=<秒> 時順便回這之後取消的單號（上限 200）與看板現在時間：排隊器拿來結束本地還在等核的單（accepted 之後才取消），
+    // 每輪多一次查詢（索引 test_jobs_status_fin 只讀窗內的取消單）；排隊器下次帶回 now 往前一點，不靠兩邊時鐘對齊。
+    const cs = url.searchParams.get('cancelled_since');
+    if (cs != null && /^\d+$/.test(cs)) {
+      const c = await db.prepare("SELECT id FROM test_jobs WHERE status='cancelled' AND finished_at >= ? ORDER BY finished_at LIMIT 200").bind(Number(cs)).all();
+      out.cancelled = c.results.map(x => x.id);
+      out.now = now();
+    }
     return json(out);
   }
   if (path === '/hooks/jobs' && req.method === 'POST') {   // 排隊器回報：{id, status:accepted|running|pass|fail|…, ran_sha?, result?}

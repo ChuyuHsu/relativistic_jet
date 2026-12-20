@@ -155,6 +155,7 @@ class FakeBoard:
         self.cancelled = set()
         self.board_status = {}
         self.gets = []
+        self.cancel_at = {}                      # 看板上被取消的單 → 取消時間（秒）
         self.reject_accepted = False             # 模擬舊版看板：accepted 回報回 400
 
     def _status(self, bid):
@@ -176,6 +177,10 @@ class FakeBoard:
                 page = [(i, j) for i, j in acc if i > after][:50]
                 picked += [j for _, j in page]
                 out["next_accepted_after"] = str(page[-1][0]) if len(page) == 50 else None
+            if "cancelled_since" in params:             # 領單順便帶回窗內取消的單（看板取消時間記在 cancel_at）
+                since = int(params["cancelled_since"])
+                out["cancelled"] = [b for b, t in self.cancel_at.items() if t >= since]
+                out["now"] = int(time.time())
             picked_ids = {j["id"] for j in picked}
             out["jobs"] = [{**j, "status": self._status(j["id"])} for j in self.jobs if j["id"] in picked_ids]
             return out
@@ -383,3 +388,30 @@ class BoardJobTest(JobBase):
         jr._done.put((rid, {"id": "OW1", "status": "accepted"}, None, OSError("連不上")))
         jr._collect_reports()                                     # 還在 queued、沒有別的回報：照舊存起來重送
         self.assertIn("accepted", self.con.execute("SELECT report FROM jetjobs WHERE id=?", (rid,)).fetchone()[0])
+
+    def test_job_window_cancel_after(self):
+        """已回報 accepted、在本地等核時才被取消：下一輪領單帶回取消清單，本地列直接結束、沒開過行程、沒回報 running；
+        之後核空出來也不會開跑。"""
+        self.b.jobs.append({"id": "CA1", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 60}})
+        jr = self.s.jetjobs
+        jr._scan_board()                                          # 收進本地佇列、背景回報 accepted（不 step：租約還沒授予＝等核）
+        for _ in range(60):
+            jr._collect_reports()
+            if self.b.board_status.get("CA1") == "accepted":
+                break
+            time.sleep(0.05)
+        accepted_ok = self.b.board_status.get("CA1") == "accepted"
+        self.b.board_status["CA1"] = "cancelled"                  # 送單的人在等核期間取消
+        self.b.cancel_at["CA1"] = int(time.time())
+        jr._scan_board()
+        for _ in range(10):                                       # 核本來就空：照常 step，確認不會開跑
+            self.step()
+            time.sleep(0.05)
+        row = self.con.execute("SELECT status, started_at FROM jetjobs WHERE board_id='CA1'").fetchone()
+        lease = self.con.execute("SELECT l.status FROM leases l JOIN jetjobs j ON j.lease_id=l.id WHERE j.board_id='CA1'").fetchone()
+        ran = any(r.get("id") == "CA1" and r.get("status") == "running" for r in self.b.reports)
+        ok = 1 if (accepted_ok and row and row[0] == "cancelled" and row[1] is None and not ran
+                   and lease and lease[0] != "granted") else 0
+        print(f"JOB_WINDOW_CANCEL_AFTER ok={ok} accepted={int(accepted_ok)} local={row[0] if row else None} "
+              f"started={row[1] if row else None} ran={int(ran)} lease={lease[0] if lease else None}", flush=True)
+        self.assertEqual(ok, 1)

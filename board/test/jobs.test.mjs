@@ -209,6 +209,23 @@ test('accepted 超過 50 張：include_accepted 照 next_accepted_after 翻頁�
   assert.deepEqual(plain.jobs.map(x => x.id), ['Q1']);
 });
 
+test('領單帶 cancelled_since：回窗內取消的單號與看板時間；沒帶就沒有這兩欄', async () => {
+  const e = env();
+  await insertJob(e, 'C1', 100, 'accepted');
+  await insertJob(e, 'C2', 100, 'accepted');
+  assert.equal((await call(e, 'POST', '/api/jobs/C1/cancel', { actor: 'dev-1' })).status, 200);
+  const d = await (await call(e, 'GET', '/api/queue/jobs?cancelled_since=0', undefined, 'h')).json();
+  assert.deepEqual(d.cancelled, ['C1']);
+  assert.equal(typeof d.now, 'number');
+  const later = await (await call(e, 'GET', `/api/queue/jobs?cancelled_since=${d.now + 10}`, undefined, 'h')).json();
+  assert.deepEqual(later.cancelled, []);
+  const plain = await (await call(e, 'GET', '/api/queue/jobs', undefined, 'h')).json();
+  assert.equal(plain.cancelled, undefined);
+  assert.equal(plain.now, undefined);
+  const bad = await (await call(e, 'GET', '/api/queue/jobs?cancelled_since=abc', undefined, 'h')).json();
+  assert.equal(bad.cancelled, undefined);
+});
+
 test('取消', async () => {
   const e = env();
   const { id } = await (await call(e, 'POST', '/api/jobs', spec)).json();
