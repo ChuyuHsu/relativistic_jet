@@ -62,9 +62,9 @@ function render(d, nowS) {
   const sha = lp.main_sha || lp.running_sha || '';
   const res = lp.state === 'running' ? `<span class="wait">跑著</span>（上次 ${esc(lp.previous_result ?? '—')}）` : `<span class="${lp.last_result === 'green' ? 'ok' : 'bad'}">${esc(lp.last_result ?? lp.state ?? '—')}</span>`;
   $('main').innerHTML = `<div>頭 <b>${esc(String(sha).slice(0, 9) || '—')}</b>　閘門 ${tpe(lp.last_run_at || lp.previous_run_at)}</div><div>最近整輪 ${res}　連綠 <b>${d.perf ? d.perf.streak_green : '—'}</b></div>`;
-  const jobs = d.jobs || [], q = jobs.filter(j => j.status === 'queued'), run = jobs.filter(j => j.status === 'running');
+  const jobs = d.jobs || [], q = jobs.filter(j => j.status === 'queued'), acc = jobs.filter(j => j.status === 'accepted'), run = jobs.filter(j => j.status === 'running');
   const oldest = q.reduce((a, j) => Math.min(a, j.created_at), Infinity);
-  $('jobs').innerHTML = `排隊 <b>${q.length}</b>　跑著 <b>${run.length}</b>　最舊等 <b>${q.length ? Math.round((nowS - oldest) / 60) : 0}</b> 分`;
+  $('jobs').innerHTML = `排隊 <b>${q.length}</b>　跑著 <b>${run.length}</b>　最舊等 <b>${q.length ? Math.round((nowS - oldest) / 60) : 0}</b> 分${acc.length ? `　已收等核 <b>${acc.length}</b>` : ''}`;
   const n = d.notes || {}, txt = k => n[k] && n[k].text ? `${esc(n[k].text)} <span class="m">${tpe(n[k].updated_at)}</span>` : '<span class="m">還沒寫</span>';
   $('release').innerHTML = txt('release'); $('focus').innerHTML = txt('focus');
   const w = n.waiting_user && n.waiting_user.text; $('b-waiting').hidden = !w; $('waiting').innerHTML = w ? txt('waiting_user') : '';
@@ -72,7 +72,7 @@ function render(d, nowS) {
 }
 async function load() {
   try {
-    const [cards, workflow, perf, jobs, notes] = await Promise.all(['/api/cards', '/api/workflow', '/api/perf?n=30', '/api/jobs?status=queued,running&limit=200', '/api/progress-note'].map(gj));
+    const [cards, workflow, perf, jobs, notes] = await Promise.all(['/api/cards', '/api/workflow', '/api/perf?n=30', '/api/jobs?status=queued,accepted,running&limit=200', '/api/progress-note'].map(gj));
     render({ cards, workflow, perf, jobs, notes }, Math.floor(Date.now() / 1000));
   } catch (e) {
     if (e === 401) { tok = prompt('輸入讀取權杖') || ''; try { localStorage.setItem('rt', tok) } catch (x) {} if (tok) return load(); $('cards').textContent = '需要權杖'; return }

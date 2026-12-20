@@ -4,7 +4,7 @@
 
 兩種送法，設定擇一：
 
-- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單，照那個分支當下的尖端跑，開跑與跑完各回報一次 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
+- **看板（建議）**：設定 `"jobs": {"enabled": true, "url": "<看板網址>", "token_file": "<HOOK_TOKEN 檔>"}`。送單的人在看板 `POST /api/jobs`，指定要測的分支（或提交），不用另開分支；排隊器每 `poll_seconds`（預設 30）秒 `GET /api/queue/jobs` 領單（只回 `queued`，各一批上限 50），照那個分支當下的尖端跑；單收進本地佇列（租約已 request）後背景回報 `accepted`、開跑回報 `running`、跑完回報結束，都走 `POST /hooks/jobs`；結果存在看板，`GET /api/jobs/<單號>` 讀。排隊器啟動後第一輪帶 `?include_accepted=1` 領單，accepted 超過 50 張就照回應的 `next_accepted_after` 帶 `&accepted_after=<游標>` 往下翻，翻到 null 才算重收完成（中途失敗下一輪重翻）：本地缺的照新單收、不算進每輪 4 張上限、不再回報 accepted（換版或本地資料庫遺失時不會有單永遠卡在 accepted），本地已有的照 `board_id` 跳過。accepted 回報送不出時：看板回 4xx（舊版看板不認得）就不重送；本地已開跑／結束或已存著別的回報（例如 running 送失敗）不蓋掉。領單同時帶 `cancelled_since=<看板秒>`，看板回這之後取消的單號（`cancelled`，上限 200）與看板時間 `now`；本地還在等核的單（已回報 accepted 之後才取消）直接結束、不開跑，正在跑的殺掉；下一輪從 `now` 往前 120 秒再問（啟動第一輪問最近 24 小時）。每輪多一次查詢（索引 `test_jobs_status_fin`，`migrate_023.sql`），每天約 2880 輪（30 秒一輪）只讀窗內取消單、不寫入。**部署順序：先部署看板（含 migrate_023）再換 jet**（反過來也不會卡，只是 accepted 那段期間不生效）。設了 `notify_thread` 的話跑完會叫醒那條串（看板信箱 `job_done`）。
 - **工作分支**：不設 `url` 時，改輪詢 `jetjob/*` 分支（尖端放 `job.json`），結果寫進 `ci/results` 分支、跑完刪工作分支。說明在本文後半。
 
 ## 看板送單
@@ -15,11 +15,13 @@ curl -X POST $BOARD/api/jobs -H "authorization: Bearer $TOKEN" -d '{
   "cmd": "python3 tools/x.py --flag", "cores": 2, "est_s": 600, "max_s": 1200,
   "capture": ["RESULT", "FAIL"], "tail": 80, "artifacts": ["tmp/report.json"], "note": "一行說明"}'
 # → {"id":"J…","status":"queued"}
-curl -H "authorization: Bearer $READ_TOKEN" $BOARD/api/jobs/J…        # status：queued→running→pass｜fail｜timeout｜invalid｜infra｜cancelled
-curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{"actor":"worker-1"}'   # 開跑前取消
+curl -H "authorization: Bearer $READ_TOKEN" $BOARD/api/jobs/J…        # status：queued→accepted（排隊器已收、等核）→running→pass｜fail｜timeout｜invalid｜infra｜cancelled；queued 也可直接 running
+curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{"actor":"worker-1"}'   # 開跑前取消（queued／accepted／running 都可）
 ```
 
 `result`：`exit_code`、`reason`、`seconds`、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
+
+**D1 讀寫估算（accepted）**：每個請求的查詢次數不變（領單仍是一次 GET、回報仍是一次 UPDATE 起跳，Workers Free 每請求 50 次查詢的上限不受影響）；讀取列數只在啟動重收期間多一批 accepted（與 queued 各上限 50 列，收齊後不再帶 `include_accepted`）。寫入量每單多 1 列：`accepted` 回報是一筆影響 1 列的 UPDATE（送不出時照既有 report 重送，重送次數另計，順利時每單只多這 1 次）。以每日送單數 N 估：每天多約 N 列寫入，與原來的 `running`＋結束回報同量級（每單原本至少 2 次寫入，多這 1 次）；例如每天 200 張單，多約 200 列寫入。
 
 ## 逐項結果上看板（背景整輪與自測）
 

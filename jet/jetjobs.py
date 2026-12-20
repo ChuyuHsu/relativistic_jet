@@ -13,6 +13,8 @@ import queue
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +29,11 @@ MAX_CAPTURE_LINES = 400
 MAX_TAIL = 400
 NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 MAX_NEW_PER_SCAN = 4         # 一次領單最多收幾張新單；剩下的下次領單（jobs_poll_s 後）再收
+QUEUE_JOBS_PATH = "/api/queue/jobs"
+QUEUE_JOBS_ACCEPTED_PATH = "/api/queue/jobs?include_accepted=1"   # 啟動重收看板 accepted 用（見 _fetch_board_jobs）
+ACCEPTED_MAX_PAGES = 40     # 重收一輪最多翻幾頁（每頁 50 張 accepted）
+CANCEL_FIRST_LOOKBACK_S = 24 * 3600   # 啟動第一輪問看板「多久以內取消的單」（本地等核的單最久等這麼久就夠）
+CANCEL_OVERLAP_S = 120      # 之後每輪從看板上次回的 now 往前重疊這麼多秒，回報與領單交錯也不漏
 START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單的大頭是 git worktree add 檢出整份遊戲（約 900 MB、1.3 萬檔，
                              # 一張 3～9 秒）；以前在主迴圈裡同步做，16 張單就得一張一張排、主迴圈每輪卡 11 秒。改丟背景後主迴圈不等檢出。
 LOG_KEEP_S = 24 * 3600       # 測試單 log 至少留到所屬卡放行或撤回後這麼久（還沒放行就一直留，見 _job_resolved_at）
@@ -134,6 +141,8 @@ class JobRunner:
         self.started_last_step = 0
         self._pool = ThreadPoolExecutor(max_workers=START_WORKERS, thread_name_prefix="jetjob-start")
         self._starting: Dict[int, Any] = {}                    # 背景建 worktree＋開行程中的單：id → Future
+        self._cancel_since: Optional[int] = None              # 下次領單帶的 cancelled_since（看板時間，秒）
+        self._accepted_recovered = False                      # 看板 accepted 重收完成沒：啟動先帶 include_accepted 翻完所有 accepted 才算
         self._last_log_clean = 0.0                             # 上次刷新 log 保護快照的時間（主行程算好、背景只讀）
         self._sha_branch: Dict[str, Optional[str]] = {}        # commit 雜湊 → 所屬分支（查不到是 None）；同一 sha 只查一次
 
@@ -237,20 +246,26 @@ class JobRunner:
     def _scan_board(self):
         con, repo = self.s.con, self.s.repo
         try:
-            jobs = (self.board(self.cfg, "GET", "/api/queue/jobs") or {}).get("jobs") or []
+            jobs, cancelled = self._fetch_board_jobs()
         except Exception as e:
             log.warning("領測試單失敗：%s", str(e)[:200])
             return
+        # 看板上最近取消的單：本地還在等核（accepted 之後才取消）就直接結束、不開跑；正在跑就殺掉（_stop_if_board_cancelled）
+        for cid in cancelled:
+            for r in list(con.execute("SELECT id FROM jetjobs WHERE board_id=? AND status IN ('queued','running')", (str(cid),))):
+                self._stop_if_board_cancelled(r["id"])
         fetched: Dict[str, bool] = {}       # 同一輪同一分支只 fetch 一次（12-12 一次 16 張同分支，逐張 fetch 讓主迴圈卡 40 秒）
         taken = 0
         for j in jobs:
             bid = str(j.get("id") or "")
             if not bid or con.execute("SELECT 1 FROM jetjobs WHERE board_id=? AND status!='interrupted'", (bid,)).fetchone():
                 continue
-            if taken >= MAX_NEW_PER_SCAN:
-                self._last_poll = 0.0               # 還有沒收的：下一輪馬上再領，不等 jobs_poll_s
-                break
-            taken += 1
+            recovering = str(j.get("status") or "") == "accepted"   # 看板已 accepted、本地沒有：啟動重收，不算進每輪上限（一輪收齊）
+            if not recovering:
+                if taken >= MAX_NEW_PER_SCAN:
+                    self._last_poll = 0.0           # 還有沒收的：下一輪馬上再領，不等 jobs_poll_s
+                    continue                        # 不 break：後面可能還有要重收的 accepted
+                taken += 1
             branch, commit = j.get("branch"), j.get("commit")
             name = str(branch or commit or bid)[:100]           # 用 commit 送的單先以雜湊命名；驗證成功後（下方）改對到所屬分支
             try:
@@ -280,9 +295,42 @@ class JobRunner:
                                                      "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
                                                      "prio": spec["prio"], "note": spec["note"],
                                                      "whole": 1 if spec.get("whole") else 0})
-            con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
-                        "VALUES(?,?,?,'queued',?,?,?,?)",
-                        (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+            cur = con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
+                              "VALUES(?,?,?,'queued',?,?,?,?)",
+                              (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+            # 單已進本地佇列（租約已 request）：背景回報 accepted，把看板領單窗讓出來（不擋主迴圈；送不出照 report 重送）。
+            # 重收的單看板本來就是 accepted，不再送（省一筆寫入）。
+            if not recovering:
+                self._report_async(cur.lastrowid, {"id": bid, "status": "accepted"})
+
+    def _fetch_board_jobs(self):
+        """領單，回 (單, 最近取消的單號)。平常只領 queued；啟動後（_accepted_recovered 還沒成立）帶 include_accepted=1，照 next_accepted_after
+        把看板上所有 accepted 翻完（每頁 50），一次收齊，翻完才算重收完成；中途失敗下一輪重翻。
+        第一頁另帶 cancelled_since：看板回這之後取消的單號與看板時間 now，下一輪從 now 往前 CANCEL_OVERLAP_S 再問（不靠兩邊時鐘對齊）。"""
+        since = self._cancel_since if self._cancel_since is not None else int(time.time()) - CANCEL_FIRST_LOOKBACK_S
+        first = (QUEUE_JOBS_PATH + "?" if self._accepted_recovered else QUEUE_JOBS_ACCEPTED_PATH + "&") + f"cancelled_since={max(0, int(since))}"
+        d = self.board(self.cfg, "GET", first) or {}
+        cancelled = [str(x) for x in (d.get("cancelled") or [])]
+        if isinstance(d.get("now"), (int, float)):
+            self._cancel_since = int(d["now"]) - CANCEL_OVERLAP_S
+        if self._accepted_recovered:
+            return d.get("jobs") or [], cancelled
+        out: Dict[str, dict] = {}
+        cur = None
+        for page in range(ACCEPTED_MAX_PAGES):
+            if page:
+                d = self.board(self.cfg, "GET", QUEUE_JOBS_ACCEPTED_PATH + "&accepted_after=" + urllib.parse.quote(str(cur))) or {}
+            for j in d.get("jobs") or []:
+                out.setdefault(str(j.get("id") or ""), j)
+            cur = d.get("next_accepted_after")
+            if not cur:                       # 翻到底（舊版看板沒有這欄也當到底）
+                self._accepted_recovered = True
+                break
+        else:
+            log.warning("看板 accepted 超過 %d 頁，這輪先收到這裡，下輪接著翻", ACCEPTED_MAX_PAGES)
+        jobs = [j for k, j in out.items() if k]
+        jobs.sort(key=lambda j: 0 if str(j.get("status") or "") == "accepted" else 1)   # 重收的先排（不受上限），其餘照看板順序
+        return jobs, cancelled
 
     def _report(self, rid: int, body: Dict[str, Any]) -> Optional[dict]:
         """送一筆回報給看板；送不出去就存著，下一輪再送（只留最新一筆）。"""
@@ -291,9 +339,36 @@ class JobRunner:
             self.s.con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
             return res
         except Exception as e:
+            if self._drop_accepted_retry(rid, body, e, flushing=True):
+                return None
             log.warning("回報測試單失敗（稍後重送）：%s", str(e)[:200])
             self.s.con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
             return None
+
+    def _drop_accepted_retry(self, rid: int, body: Dict[str, Any], err: Exception, flushing: bool = False) -> bool:
+        """accepted 回報送不出時要不要放棄重送（True＝放棄）。accepted 只是讓出領單窗，掉了最多是窗多佔一格，
+        不能蓋掉更重要的回報：①看板回 4xx（舊版看板不認得 accepted）不重送，否則 5 格重送名額會被卡住；
+        ②本地已不在 queued（開跑或結束了），或已存著別的回報（例如 running 送失敗），不蓋掉它。"""
+        if str(body.get("status") or "") != "accepted":
+            return False
+        con = self.s.con
+        if isinstance(err, urllib.error.HTTPError) and 400 <= err.code < 500:
+            log.warning("看板不收 accepted 回報（HTTP %s，看板可能是舊版），不重送", err.code)
+            if flushing:
+                con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            return True
+        row = con.execute("SELECT status, report FROM jetjobs WHERE id=?", (rid,)).fetchone()
+        if row is None or row["status"] != "queued":
+            if flushing:
+                con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
+            return True
+        if not flushing and row["report"]:
+            try:
+                if str(json.loads(row["report"]).get("status") or "") != "accepted":
+                    return True
+            except ValueError:
+                pass
+        return False
 
     def _report_async(self, rid: int, body: Dict[str, Any]) -> None:
         """「開跑了」回報丟背景送，不擋主迴圈；結果下一輪 _collect_reports 收（背景執行緒不碰資料庫）。"""
@@ -315,25 +390,39 @@ class JobRunner:
                 return
             self._inflight.pop(rid, None)
             if err is not None:
+                if self._drop_accepted_retry(rid, body, err):
+                    continue
                 log.warning("回報測試單失敗（稍後重送）：%s", str(err)[:200])
                 con.execute("UPDATE jetjobs SET report=? WHERE id=?", (json.dumps(body, ensure_ascii=False), rid))
                 continue
             con.execute("UPDATE jetjobs SET report=NULL WHERE id=?", (rid,))
             if res and res.get("status") == "cancelled":           # 送單的人取消了
-                row = con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
-                proc = self.procs.get(rid)
-                if row is None or row["status"] != "running" or proc is None:
-                    continue
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                proc.wait()
-                self._finish(row, "cancelled", None, "送單的人取消")
+                self._stop_if_board_cancelled(rid)
+
+    def _stop_if_board_cancelled(self, rid: int) -> None:
+        """看板回報回 cancelled：還沒開跑（queued，accepted 回報時最常遇到）直接結束本地列、不開跑；
+        正在跑就殺掉收尾；已結束的列不動。"""
+        row = self.s.con.execute("SELECT * FROM jetjobs WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return
+        if row["status"] == "queued":
+            self._finish(row, "cancelled", None, "送單的人取消")
+            return
+        proc = self.procs.get(rid)
+        if row["status"] != "running" or proc is None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        self._finish(row, "cancelled", None, "送單的人取消")
 
     def _flush_reports(self):
         for r in list(self.s.con.execute("SELECT id, report FROM jetjobs WHERE report IS NOT NULL LIMIT 5")):
-            self._report(r["id"], json.loads(r["report"]))
+            res = self._report(r["id"], json.loads(r["report"]))
+            if res and res.get("status") == "cancelled":           # 重送的回報被看板回已取消
+                self._stop_if_board_cancelled(r["id"])
 
     # ---------- log 保留保護（到所屬卡放行／撤回後 24 小時；本卡不新增刪除路徑） ----------
     def _clean_logs_step(self) -> None:
