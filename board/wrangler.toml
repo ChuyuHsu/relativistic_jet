@@ -19,3 +19,4 @@ crons = ["* * * * *"]
 URGENT_ACTORS = "coordinator,OpusHigh"
 GRANT_ACTORS = "coordinator,OpusHigh"
 GUARD_SIGNERS = "coordinator,OpusHigh"
+RED_ACKERS = "審查工具測試類,OpusHigh"
