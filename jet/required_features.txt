@@ -21,3 +21,4 @@ TOOL-JOB-WINDOW QUEUE_JOBS_ACCEPTED_PATH tests/test_jetjobs.py
 TOOL-JOB-WINDOW-CANCEL CANCEL_OVERLAP_S tests/test_jetjobs.py
 GUARD-FILES _guard_step tests/test_guard_gate.py
 STABLE-ADVANCE _stable_step tests/test_stable_advance.py
+TOOL-BG-FULL-NET _extra_step tests/test_bg_extra.py

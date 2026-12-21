@@ -25,6 +25,7 @@
 - `code_first`：先發 `loop_triage` 事件（`main_sha`、`green_sha`、`commits`［每個提交的 sha、分支、標題］、`failed_items`［項目＋失敗訊息原文］、`deadline_at`），等對方回報「嫌疑分支」；收到只驗證一次（嫌疑提交與它前一個提交各跑一次紅項），兩者符合（嫌疑紅、前一個綠）就直接發 `loop_culprit`，不符合才縮小範圍續二分；`triage_wait_s`（預設 900）內沒回報就改二分。
 - **點名前先重測**：二分收尾與「從最後綠到現在紅只差一個提交」都一樣，先對兇手候選自己重測紅項一次，仍紅才發 `loop_culprit` 開急修卡；重測沒再紅＝抖動，發 `loop_green`（`unstable_items`，detail 寫明抖動、不點名）、不開急修。偶發紅的根因另外查。
 - **連續綠與重跑**（`workflow.loop.rerun_green_until: N`，預設 0＝關）：對同一個 main 綠了就停；設 N 後，連續整輪全綠不足 N 輪就自動再派一輪 baseline（同 sha 重跑也各算一輪），湊滿停；main 前進則照常測新版並延續計數；綠＝零失敗項的整輪（有已知紅不算）；紅、已知紅、抖動結案、逾時都歸零；infra、cancelled（含換版砍掉的一輪）不算一輪也不斷連續。每輪 baseline 的結果隨 `loop_perf` 事件送看板（`perf.result`：green｜red｜known_red；探測與 infra 為空），`GET /api/perf` 回每輪 `result` 並算 `streak_green`（由新到舊數連續綠的 baseline 輪數）。看板庫要先跑 `migrate_020.sql`（`board/deploy.sh` 會補）。
+- **背景加項**（`workflow.loop.extra`，清單，預設空）：每筆 `{"kind": "<小寫英數底線>", "only": ["<工作名>", …], "cores": N, "timeout_s": S}`。背景整輪（baseline）對某個 main 頭跑完（綠紅都算），對同一個頭每筆各排一次工作（kind `bgextra`，layer `gate`，`{only}`＝工作名逗號串，用同一個 `commands.test`）；同頭不重排；main 換頭時舊頭還沒開跑的取消、等新頭的背景整輪跑完再排。優先序固定 background(3)，永遠不升 normal、有更優先的租約在等或背景整輪升級中就讓；結果不擋合入、不動基準與二分。跑完逐項寫 `item_results`（source `bg_extra:<kind>`），紅或逾時發一則 `bg_extra_red` 事件（`main_sha`、`failed_items`、`extra_kind`）。最近結果在 meta `bg_extra_last`（每種：sha、status、failed_items、run_id）。排隊器重啟時跑到一半的加項不接管，那個頭不重跑。未知鍵原樣保留、`enabled: false` 停用該筆。
 
 回報方式：清單回應（`/api/queue/desired`）的頂層物件加 `loop_suspect: {"main_sha": "<紅的那個 main>", "branch": "<嫌疑分支>"}`；`main_sha` 要對上 `loop_triage` 事件的 `main_sha`（前 12 碼相符），不符就忽略。
 

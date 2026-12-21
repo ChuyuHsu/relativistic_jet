@@ -20,14 +20,14 @@ NOTIFY_KINDS = ("rejected", "conflict", "halted", "queue_error")   # 要人處�
 MACHINE_KINDS = ("pushed", "tested_green", "tested_red", "queued", "merged", "approved", "revoked",
                  "superseded", "parent_blocked", "drop_checked", "selftest_started", "batch_started",
                  "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked",
-                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance")  # 給機器看的狀態變化
+                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance", "bg_extra_red")  # 給機器看的狀態變化
 ALL_KINDS = NOTIFY_KINDS + MACHINE_KINDS
 KIND_TEXT = {
     "rejected": "被退回", "conflict": "跟 main 撞檔", "halted": "暫停待人處理", "queue_error": "排隊器出狀況",
     "pushed": "有新提交", "tested_green": "自測綠", "tested_red": "自測紅", "queued": "進佇列",
     "merged": "已合入", "approved": "已放行", "revoked": "已撤回放行",
     "superseded": "內容變了、放行失效", "parent_blocked": "父分支擋住", "drop_checked": "放棄查核結果", "selftest_started": "開始自測", "batch_started": "開始批測",
-    "workflow_status": "工作流狀態", "loop_red": "背景測試發現主線紅", "loop_green": "背景測試主線綠", "loop_culprit": "背景測試找到兇手", "loop_triage": "背景測試請看板先看代碼找嫌疑", "loop_perf": "背景測試性能量測", "idle_blocked": "開發機沒有可測的卡（被擋住或沒放行）", "state_snapshot": "排隊器現況快照", "full_result": "完整層結果",
+    "workflow_status": "工作流狀態", "loop_red": "背景測試發現主線紅", "loop_green": "背景測試主線綠", "loop_culprit": "背景測試找到兇手", "loop_triage": "背景測試請看板先看代碼找嫌疑", "loop_perf": "背景測試性能量測", "idle_blocked": "開發機沒有可測的卡（被擋住或沒放行）", "state_snapshot": "排隊器現況快照", "full_result": "完整層結果", "bg_extra_red": "背景加項紅（不擋合入）",
 }
 LOOP_KINDS = ("workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf")
 LOOP_FIELDS = ("mode", "loop", "main_sha", "culprit_commit", "culprit_branch", "hotfix_id", "failed_items", "green_sha", "commits", "deadline_at", "perf")
