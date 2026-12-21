@@ -18,8 +18,11 @@ HOLD = {"ok": False, "new_red": 1, "unaccepted": 1, "behind": {"cards": 3, "olde
 
 
 class StableAdvance(CF):
-    def mk_stable(self, mode="push", gate=OK, stable="s0", ancestor=True):
-        s = self.mk(policy={"stable_advance": mode}, commands={"test": ["t"], "stable_gate": ["gate", "{sha}", "{stable}", "{results}"]})
+    def mk_stable(self, mode="push", gate=OK, stable="s0", ancestor=True, workflow=None):
+        over = {}
+        if workflow is not None:
+            over["workflow"] = workflow
+        s = self.mk(policy={"stable_advance": mode}, commands={"test": ["t"], "stable_gate": ["gate", "{sha}", "{stable}", "{results}"]}, **over)
         self.asked, self.pushed = [], []
         self.remote_stable = [stable]
 
@@ -145,6 +148,44 @@ class StableAdvance(CF):
             config.parse(dict(base, policy={"stable_advance": "force"}))
         with self.assertRaises(config.ConfigError):
             config.parse(dict(base, policy={"stable_branch": "main"}))
+
+    def _baseline_done(self, sha="m1"):
+        """假裝閘門整輪跑完：回傳 (job, res)，job 帶 head_sha／run_id，res 帶逐項結果。"""
+        class FakeJob:
+            pass
+        j = FakeJob()
+        j.head_sha, j.run_id = sha, 7
+        res = JobResult(status="fail", exit_code=0, failed_items=["ob_bot"],
+                        item_results=[{"item": "j1", "result_name": "exp_flow:clear", "status": "pass"},
+                                      {"item": "j2", "result_name": "ob_bot", "status": "fail"}])
+        return j, res
+
+    def test_stable_after_round_round_on_defers_until_round_finish(self):
+        """目的（TOOL-JET-STABLE-AFTER-ROUND）：一輪接一輪開時，閘門完不判穩定線（stable_runner 0 次、結果存 pending），
+        整輪摘要寫完（_round_finish）後才判 1 次、sha 相同，判完 pending 清掉。"""
+        wf = {"mode": "direct_merge", "loop": {"enabled": True, "continuous": True}}
+        s = self.mk_stable(workflow=wf)
+        self.assertTrue(s._round_on())
+        j, res = self._baseline_done("m1")
+        s._on_baseline(j, res)                                    # 閘門完：還不判
+        self.assertEqual(self.asked, [])
+        pend = json.loads(store.get_meta(self.con, "stable_pending") or "null")
+        self.assertEqual((pend["sha"], pend["status"], pend["failed_items"], pend["run_id"]), ("m1", "fail", ["ob_bot"], 7))
+        s._round_finish({"sha": "m1", "started_at": self.t[0], "batch": 1})   # 摘要寫完：才判一次
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.asked[0][0], "m1")
+        self.assertEqual(store.get_meta(self.con, "stable_pending"), "")
+
+    def test_stable_round_off_calls_immediately(self):
+        """目的（TOOL-JET-STABLE-AFTER-ROUND）：一輪接一輪關時維持原行為，閘門完馬上判 1 次、sha 相同，不留 pending。"""
+        wf = {"mode": "direct_merge", "loop": {"enabled": True, "continuous": False}}
+        s = self.mk_stable(workflow=wf)
+        self.assertFalse(s._round_on())
+        j, res = self._baseline_done("m1")
+        s._on_baseline(j, res)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.asked[0][0], "m1")
+        self.assertFalse(store.get_meta(self.con, "stable_pending"))
 
 
 class RealGit(unittest.TestCase):

@@ -23,3 +23,4 @@ GUARD-FILES _guard_step tests/test_guard_gate.py
 STABLE-ADVANCE _stable_step tests/test_stable_advance.py
 TOOL-BG-FULL-NET _extra_step tests/test_bg_extra.py
 TOOL-ROUND-HEAVY _round_step tests/test_round_heavy.py
+STABLE-AFTER-ROUND _stable_after_round tests/test_stable_advance.py

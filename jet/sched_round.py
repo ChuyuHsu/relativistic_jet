@@ -256,6 +256,28 @@ class RoundMixin:
         if green_round:
             store.set_meta(self.con, "round_green_sha", sha)      # 下一輪第二批 det 逐格比對的舊版（上一個綠輪的提交，JET_ROUND_PREV_GREEN）
         store.set_meta(self.con, "round_last_summary", json.dumps({"sha": sha, "red": red, "total_s": total_s}))
+        self._stable_after_round(sha)      # 摘要已寫完、ROUND_DONE 已印才判穩定線（閘門要讀 rounds/<sha>.json 的整輪結果）
+
+    def _stable_after_round(self, sha: str):
+        """TOOL-JET-STABLE-AFTER-ROUND：整輪摘要寫完後補判穩定線。
+
+        _on_baseline 在一輪接一輪時把閘門結果存進 meta stable_pending；這裡 pending 的 sha
+        對上剛寫完摘要的這輪才用存的結果呼叫一次 _stable_step，呼叫後清掉；對不上（main 已換頭、
+        那輪被放掉）不呼叫、直接清掉。沒有 pending 就不做事（關閉一輪接一輪時的路徑不會走到這裡存東西）。
+        """
+        raw = store.get_meta(self.con, "stable_pending")
+        if not raw:
+            return
+        try:
+            pend = json.loads(raw)
+        except ValueError:
+            pend = None
+        if isinstance(pend, dict) and pend.get("sha") == sha:
+            res = executor.JobResult(status=pend.get("status") or "fail", exit_code=0,
+                                     failed_items=list(pend.get("failed_items") or ()),
+                                     item_results=list(pend.get("item_results") or ()))
+            self._stable_step(sha, res, pend.get("summ") or {}, pend.get("run_id"))
+        store.set_meta(self.con, "stable_pending", "")
 
     def _round_post(self, summary: dict):
         """每輪摘要的紅項送看板 item_results（source round）；送不出去只印一行，不影響調度。"""
