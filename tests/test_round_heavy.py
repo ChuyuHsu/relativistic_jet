@@ -140,6 +140,58 @@ class SummaryTest(RoundBase):
         print("ROUND_LEN batch=%s total_s=%s" % (sm["batch"], sm["total_s"]) if sm else "ROUND_LEN （沒有）")
         self.assertEqual(ok, 1)
 
+    def _gate_round_with_items(self, main_red, rows, run_status=None):
+        """閘門跑完後把分類寫進 run_items（known／fail／timeout）、再收輪，回 (summary, gate)。"""
+        s = self.mk3()
+        self.repo.main_red = set(main_red)
+        s.main = self.repo.main
+        s._loop_step()
+        s._collect()
+        run = self.con.execute("SELECT id FROM runs WHERE kind='baseline' AND commit_sha='m0' "
+                               "ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertIsNotNone(run)
+        for item_id, status, summary in rows:
+            self.con.execute("INSERT OR REPLACE INTO run_items(run_id,item_id,status,summary) VALUES(?,?,?,?)",
+                             (run["id"], item_id, status, summary))
+        if run_status:
+            self.con.execute("UPDATE runs SET status=? WHERE id=?", (run_status, run["id"]))
+        store.set_meta(self.con, "round_green_sha", "m_prev")          # 哨兵：看得到底有沒有前進
+        s._round_step()
+        sm = self.summary("m0")
+        gate = next((j for j in sm["jobs"] if j["name"] == "gate"), {}) if sm else {}
+        return sm, gate
+
+    def test_gate_known_only_is_green_with_lines(self):
+        # 閘門紅全是 jet 已知紅：摘要照列項目與原行、red= 寫 known，round_green_sha 照綠輪定義前進（補裁）。
+        sm, gate = self._gate_round_with_items({"k_beta", "k_alpha"},
+                                               [("k_beta", "known", "已知紅原行 beta"),
+                                                ("k_alpha", "known", "已知紅原行 alpha")])
+        done = self.infos("round_done")
+        ok = int(sm is not None and gate.get("verdict") == "known_red"
+                 and gate.get("fail_lines") == ["k_alpha 已知紅原行 alpha", "k_beta 已知紅原行 beta"]
+                 and sm["red"] == ["known"] and bool(done) and done[-1].endswith("red=known")
+                 and store.get_meta(self.con, "round_green_sha") == "m0")
+        print(f"\nRH_GATE_KNOWN ok={ok} lines={len(gate.get('fail_lines') or [])}")
+        self.assertEqual(ok, 1)
+
+    def test_gate_fail_or_timeout_not_green(self):
+        # 閘門有新紅（fail）或逾時（timeout）時不是綠輪：red=gate、round_green_sha 不前進（停在哨兵）。
+        sm, gate = self._gate_round_with_items({"f_alpha"}, [("f_alpha", "fail", "新紅原行 alpha")])
+        done = self.infos("round_done")
+        fail_ok = bool(sm and gate.get("verdict") == "red"
+                       and gate.get("fail_lines") == ["f_alpha 新紅原行 alpha"]
+                       and sm["red"] == ["gate"] and done and done[-1].endswith("red=gate")
+                       and store.get_meta(self.con, "round_green_sha") == "m_prev")
+        sm, gate = self._gate_round_with_items({"t_alpha"}, [("逾時", "timeout", "測試逾時 原行")],
+                                               run_status="timeout")
+        done = self.infos("round_done")
+        timeout_ok = bool(sm and gate.get("verdict") == "red"
+                          and gate.get("fail_lines") == ["逾時 測試逾時 原行"]
+                          and sm["red"] == ["gate"] and done and done[-1].endswith("red=gate")
+                          and store.get_meta(self.con, "round_green_sha") == "m_prev")
+        print(f"\nRH_GATE_NOTGREEN fail={int(fail_ok)} timeout={int(timeout_ok)}")
+        self.assertTrue(fail_ok and timeout_ok)
+
     def test_unmeasured_is_not_green(self):
         oks = 0
         for items in ([], [{"id": "a", "status": "skip"}, {"id": "b", "status": "invalid"}]):

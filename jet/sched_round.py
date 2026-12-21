@@ -7,8 +7,9 @@
 - 防餓死（force_after_cards／force_after_s）：距上一輪開跑已合入 ≥N 張卡、或已過 S 秒，下一個空檔一定開一輪，不再讓位：
   背景整輪升 normal（照 _loop_elevated_kinds 既有機制暫停派新自測、等正在跑的自測讓出核），印 ROUND_FORCED。
   extra 永遠是 background(3)，不跟著升。
-- 每輪摘要：閘門＋該頭所有 extra 都完成才寫 state_dir/rounds/<sha>.json，紅項帶原行（≤5 行），送看板 item_results（source round），
+- 每輪摘要：閘門＋該頭所有 extra 都完成才寫 state_dir/rounds/<sha>.json，紅項（fail／known／timeout）帶原行（≤5 行），送看板 item_results（source round），
   印 ROUND_DONE 與 ROUND_LEN，/api/perf 收 kind=round。非文件層至少一項有量到，否則整輪記紅（沒量到不算過）。
+  綠輪＝閘門沒有 fail／timeout（known 不擋、red= 照實寫 known）；round_green_sha 只給第二批 det 當 JET_ROUND_PREV_GREEN 基準。
 """
 import json
 import os
@@ -147,15 +148,27 @@ class RoundMixin:
             measured = sum(1 for it in items if it.get("status") in ("pass", "fail", "timeout"))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-        reds = [str(x["item_id"]) for x in self.con.execute(
-            "SELECT item_id FROM run_items WHERE run_id=? AND status='fail' ORDER BY item_id", (r["id"],))]
+        # 紅項全撈：fail（新紅）、known（最近五輪紅過的已知紅）、timeout（逐項逾時）。
+        # 只撈 fail 會讓全是 known／timeout 的閘門紅摘要只剩 red=gate、沒有項目名與原行（審查退回第 1 點）。
+        rows = list(self.con.execute(
+            "SELECT item_id, status, summary FROM run_items WHERE run_id=? "
+            "AND status IN ('fail','known','timeout') ORDER BY item_id", (r["id"],)))
+        has_fail = any(str(x["status"]) == "fail" for x in rows)
+        has_timeout = r["status"] == "timeout" or any(str(x["status"]) == "timeout" for x in rows)
+        has_known = any(str(x["status"]) == "known" for x in rows)
         sums = executor.read_report_summaries(r["report_path"]) if r["report_path"] else {}
         lines = []
-        for it in reds:
-            lines.append((it + " " + (sums.get(it) or "").splitlines()[0] if sums.get(it) else it).strip())
+        for x in rows:
+            it = str(x["item_id"])
+            summ = str(x["summary"] or "").strip() or str(sums.get(it) or "").strip()
+            if not summ and r["log_path"]:
+                summ = executor.failure_excerpt(r["log_path"], it) or ""
+            first = summ.splitlines()[0].strip() if summ.strip() else ""
+            lines.append((it + " " + first if first else it).strip())
             if len(lines) >= ROUND_FAIL_LINES:
                 break
-        verdict = "pass" if r["status"] == "pass" and not reds else ("red" if reds or r["status"] == "timeout" else "known_red")
+        # 綠輪定義（Opus High 補裁）：閘門沒有 fail、沒有 timeout 就是綠輪，known 不擋（verdict 仍記 known_red、原行照列）。
+        verdict = "red" if has_fail or has_timeout else ("known_red" if has_known else ("pass" if r["status"] == "pass" else "red"))
         return {"name": "gate", "verdict": verdict, "fail_lines": lines, "measured": measured,
                 "wall_s": round(float(r["finished_at"] or 0) - float(r["started_at"] or 0), 1) if r["finished_at"] else None}
 
@@ -199,10 +212,19 @@ class RoundMixin:
         extras: List[dict] = list(self._extra_results(sha))
         jobs = [gate] + extras
         measured = sum(int(j.get("measured", 0) or 0) for j in jobs)
-        red = [j["name"] for j in jobs if j.get("verdict") not in ("pass",)]
+        # 綠輪定義（Opus High 補裁）：閘門層沒有 fail、沒有 timeout（gate verdict 是 pass 或 known_red）
+        # 就算綠，known 只在摘要照列、不擋 round_green_sha；red 欄照實寫 known（不用 gate／- 蓋掉）。
+        # extra 紅／缺與 unmeasured 照舊擋綠輪（沒量到不算過）。
+        def _red_label(j: dict) -> str:
+            return "known" if j.get("verdict") == "known_red" else str(j["name"])
+
+        red = [_red_label(j) for j in jobs if j.get("verdict") not in ("pass",)]
+        blocking = [str(j["name"]) for j in jobs if j.get("verdict") not in ("pass", "known_red")]
         unmeasured = measured == 0
         if unmeasured and "unmeasured" not in red:
             red.append("unmeasured")
+            blocking.append("unmeasured")
+        green_round = not blocking
         started = float(op.get("started_at") or now)
         gate_s = gate.get("wall_s") or 0.0
         total_s = round(now - started, 1)
@@ -227,12 +249,12 @@ class RoundMixin:
         log.info(ln)
         store.add_info_event(self.con, "round_done", None, done)
         store.emit(self.con, "loop_perf", None, {"main_sha": sha, "perf": {
-            "kind": "round", "result": "green" if not red else "red", "wall_s": total_s, "batch": summary["batch"],
+            "kind": "round", "result": "green" if green_round else "red", "wall_s": total_s, "batch": summary["batch"],
             "gate_s": gate_s, "extra_s": extra_s, "items": len(jobs)}, "detail": ln}, force=True)
         self._round_post(summary)
         store.set_meta(self.con, "round_open", "")
-        if not red:
-            store.set_meta(self.con, "round_green_sha", sha)      # 下一輪第二批逐格比對的舊版（上一個綠輪的提交）
+        if green_round:
+            store.set_meta(self.con, "round_green_sha", sha)      # 下一輪第二批 det 逐格比對的舊版（上一個綠輪的提交，JET_ROUND_PREV_GREEN）
         store.set_meta(self.con, "round_last_summary", json.dumps({"sha": sha, "red": red, "total_s": total_s}))
 
     def _round_post(self, summary: dict):
