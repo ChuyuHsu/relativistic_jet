@@ -305,7 +305,7 @@
   - 這一段出任何錯只記一筆 `queue_error`，不影響背景循環。
   - 事件 `stable_advance`：`{state: pushed|would_push|hold|refused, target, stable_before, refused, new_red, unaccepted, lag_cards, oldest_min, blockers, round, auto_accepted, ledger_line, error}`；同一個結論不重發。觀測值 `obs_stable`；推的時候寫一筆 audit `stable-advance`。
 - **看板**：`stable_advance` 整份記在 meta `stable`，`GET /api/stable` 回現況與最近 20 筆前進帳。`pushed`、`refused` 通知管理者；`hold`、`would_push` 不通知。`pushed` 時把 `auto_accepted` 的卡記成驗收過（`accepted_by=round`），已有人工驗收的不蓋。
-- **驗收欄位**（取代手寫驗收帳）：`GET /api/cards`、`GET /api/cards/<id>` 每張卡多 `accepted_merge_sha`、`accepted_job`、`accepted_by`（`round`｜`review`｜null）、`accepted_at`。`POST /api/cards/<id>/accept {actor, job?, note?, merge_sha?}`：只收已合併的卡、記的人不能是領卡的人、`note` 與 `job` 至少一個，`accepted_by` 一律 `review`；`DELETE` 同路徑帶 `reason` 撤回。存在 meta `accepted:<卡>`，沒加資料表欄位。
+- **驗收欄位**（取代手寫驗收帳）：`GET /api/cards`、`GET /api/cards/<id>` 每張卡多 `accepted_merge_sha`、`accepted_job`、`accepted_by`（`round`｜`review`｜null）、`accepted_at`。`POST /api/cards/<id>/accept {actor, job?, note?, merge_sha?}`：一般卡只收已合併的卡；`DIRECT-<提交前8碼>` 放行卡例外，還沒合入（也還沒放棄）即可由審查記驗收，但要有提交可對（`merge_sha` 7~64 碼十六進位，短碼存原值；或卡上 `submitted_commit`／最新結果的 `commit`，兩者都沒有回 400）——閘門 `--board` 從進行中卡讀這些欄位放行對不回卡的直推。記的人不能是領卡的人、`note` 與 `job` 至少一個，`accepted_by` 一律 `review`；`DELETE` 同路徑帶 `reason` 撤回。存在 meta `accepted:<卡>`，沒加資料表欄位。
 
 ## 9.9 起跑名單從修卡產生（STABLE-ADVANCE 補件）
 

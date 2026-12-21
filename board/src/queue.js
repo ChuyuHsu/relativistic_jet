@@ -26,7 +26,7 @@ async function updateByIds(db, make, pre, ids) {
 export const CARRY_KEY = id => `approval_carried:${id}`;   // meta 鍵：排隊器判定舊放行沿用到的新頭（{commit, approved, at}）；merged 稽核認它
 export const CLASS_KEY = id => `card_class:${id}`;   // meta 鍵：排隊器回報的卡種類與護欄檔（{commit, kind, guard:true|false|null, files, thresholds, count, at}）
 export const SIGN_KEY = id => `guard_sign:${id}`;    // meta 鍵：護欄卡的簽核（{commit, actor, at}）；只對那一個版本有效
-export const ACCEPT_KEY = id => `accepted:${id}`;    // meta 鍵：合入後驗收（{merge_sha, job, by:'round'|'review', actor, note, at}）；stable 閘門讀它
+export const ACCEPT_KEY = id => `accepted:${id}`;    // meta 鍵：驗收（{merge_sha, job, by:'round'|'review', actor, note, at}；一般卡合入後記，DIRECT-* 放行卡未合入也可記）；stable 閘門讀它
 export const RED_KEY = id => `red_items:${id}`;      // meta 鍵：修卡要修的紅（[{item, signature, kind, jobs}]；{items, actor, at}）；stable 起跑名單從這裡產生
 export const RED_ACK_KEY = id => `red_ack:${id}`;    // meta 鍵：審查對這張修卡的紅點頭（{by, at}）；red_items 一改就清掉
 export const AUTO_ACTOR = 'auto:unguarded';          // 免放行時 approved_by 記的名字

@@ -136,7 +136,7 @@ function guardView(g, c) {
   const signed = s && s.commit && k.commit && sameCommit(String(s.commit), String(k.commit)) ? { by: s.actor, at: s.at } : null;
   return { commit: k.commit, kind: k.kind ?? null, guard: k.guard === false ? false : k.guard === true ? true : null, count: k.count ?? 0, files: k.files || [], thresholds: k.thresholds || [], signed, at: k.at };
 }
-// 合入後驗收的三個欄位（STABLE-ADVANCE；stable 閘門讀）：沒驗收過三欄都是 null
+// 驗收的三個欄位（STABLE-ADVANCE；stable 閘門讀，一般卡合入後記、DIRECT-* 放行卡未合入即可記）：沒驗收過三欄都是 null
 function acceptView(g, c) {
   const a = g.acc.get(c.id);
   return { accepted_merge_sha: a ? a.merge_sha ?? null : null, accepted_job: a ? a.job ?? null : null, accepted_by: a ? a.by ?? null : null, accepted_at: a ? a.at ?? null : null };
@@ -386,8 +386,8 @@ async function handleInner(req, env, ctx, gated = false) {
       return json({ ok: true, key });
     }
   }
-  // 合入後驗收（STABLE-ADVANCE）：審查串看過畫面後記在卡上（取代手寫的驗收帳文字檔）。{actor, job?, note?, merge_sha?}
-  // 只收已合併的卡；記的人不能是領卡的人；accepted_by 一律 review（round 只由排隊器的 stable_advance 事件寫）。DELETE 同路徑＝撤回（要寫原因）。
+  // 驗收（STABLE-ADVANCE）：審查串看過畫面後記在卡上（取代手寫的驗收帳文字檔）。{actor, job?, note?, merge_sha?}
+  // 一般卡只收已合併的卡；DIRECT-<提交前8碼> 放行卡例外：還沒合入（也還沒放棄）就可由審查記驗收，stable 閘門（--board）從進行中卡讀 accepted_* 放行對不回卡的直推程式提交（第五批裁定 2）。DIRECT 未合併時一定要有提交可對：body.merge_sha（7~64 碼十六進位，短碼存原值，閘門用前綴比對）或卡上 submitted_commit／最新結果的 commit，兩者都沒有就 400。記的人不能是領卡的人；accepted_by 一律 review（round 只由排隊器的 stable_advance 事件寫）。DELETE 同路徑＝撤回（要寫原因）。
   if ((m = path.match(/^\/api\/cards\/([^/]+)\/accept$/)) && (req.method === 'POST' || req.method === 'DELETE')) {
     const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();
     if (!c) return json({ error: 'not found' }, 404);
@@ -397,10 +397,17 @@ async function handleInner(req, env, ctx, gated = false) {
       await log(db, c.id, actor, `撤回驗收：${String(body.reason).slice(0, 300)}`);
       return json({ ok: true, card: c.id, accepted_by: null });
     }
-    if (stageOf(c) !== 'merged') return json({ error: `這張卡還沒合入（現在是「${stageOf(c)}」），合入後才驗收`, stage: stageOf(c) }, 409);
+    const stage = stageOf(c);
+    const directRelease = /^direct-/i.test(c.id) && stage !== 'merged' && stage !== 'dropped';
+    if (stage !== 'merged' && !directRelease) return json({ error: stage === 'dropped' ? '這張卡已放棄，不能記驗收' : `這張卡還沒合入（現在是「${stage}」），合入後才驗收`, stage }, 409);
     if (c.owner && actor === c.owner) return json({ error: '記驗收的人不能是領卡的人' }, 409);
     const res = resultOf(c);
-    const val = { merge_sha: body.merge_sha ? String(body.merge_sha).slice(0, 40) : (res && res.commit ? String(res.commit) : null), job: body.job ? String(body.job).slice(0, 80) : null,
+    const mergeShaRaw = body.merge_sha ? String(body.merge_sha).trim() : '';
+    const mergeSha = mergeShaRaw ? mergeShaRaw.slice(0, directRelease ? 64 : 40)
+      : directRelease ? (c.submitted_commit ? String(c.submitted_commit) : (res && res.commit ? String(res.commit) : null))
+        : (res && res.commit ? String(res.commit) : null);
+    if (directRelease && ((mergeShaRaw && !HEX.test(mergeShaRaw)) || !mergeSha || !HEX.test(mergeSha))) return json({ error: 'DIRECT 放行卡未合入就要記驗收時，要帶 merge_sha（7 到 64 碼十六進位），或卡上要有送審過的提交（submitted_commit）／最新結果的 commit；兩者都沒有就記不了，stable 閘門沒提交可對' }, 400);
+    const val = { merge_sha: mergeSha, job: body.job ? String(body.job).slice(0, 80) : null,
       by: 'review', actor, note: body.note ? String(body.note).slice(0, 300) : null, at: now() };
     if (!val.note && !val.job) return json({ error: '要寫看到什麼（note）或附單號（job）' }, 400);
     await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(ACCEPT_KEY(c.id), JSON.stringify(val), now()).run();
