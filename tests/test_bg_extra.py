@@ -45,7 +45,7 @@ class BgExtraTest(BgExtraBase):
         from jet.leases import KIND_PRIO
         prio = KIND_PRIO["bgextra"]
         self.assertEqual(prio, 3)
-        print(f"BG_EXTRA_LAUNCH kind=bgnet sha={runs[0][1]} prio={prio} only={job.only} n={len(runs)}")
+        print(f"\nBG_EXTRA_LAUNCH kind=bgnet sha={runs[0][1]} prio={prio} only={job.only} n={len(runs)}")
         # 沒跑 baseline 之前不會排：第一個開跑的一定是 baseline
         kinds = [r[0] for r in self.con.execute("SELECT kind FROM runs ORDER BY id")]
         self.assertEqual(kinds[0], "baseline")
@@ -82,7 +82,7 @@ class BgExtraTest(BgExtraBase):
         cancel_ok = "old_head" not in shas
         new_ok = shas == [m0, "m1"]
         ok = int(same_ok and cancel_ok and new_ok)
-        print(f"BG_EXTRA_DEDUP ok={ok}")
+        print(f"\nBG_EXTRA_DEDUP ok={ok}")
         self.assertEqual(ok, 1, (n_same, shas))
 
     def test_yield_and_never_elevated(self):
@@ -113,7 +113,7 @@ class BgExtraTest(BgExtraBase):
         s._extra_step()
         launched_bg = bool(self.extra_runs()) and prios and prios[-1] == PRIOS["background"]
         ok = int(yielded and not_elev and bool(launched_bg))
-        print(f"BG_EXTRA_YIELD ok={ok}")
+        print(f"\nBG_EXTRA_YIELD ok={ok}")
         self.assertEqual(ok, 1, (yielded, elev, prios))
 
     def test_result_and_notify_no_block(self):
@@ -143,7 +143,7 @@ class BgExtraTest(BgExtraBase):
         notify = sum(1 for d in ev if d["main_sha"] == "m0")       # 每個頭紅一次發一則
         self.assertTrue(s._extra_done(self.repo.main))
         block = int("a" not in self.merged())
-        print(f"BG_EXTRA_RESULT posted={posted_ok} notify={notify} block={block}")
+        print(f"\nBG_EXTRA_RESULT posted={posted_ok} notify={notify} block={block}")
         self.assertEqual((posted_ok, notify, block), (1, 1, 0), src)
 
 
