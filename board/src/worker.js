@@ -158,7 +158,8 @@ function cleanRedItems(raw) {
     const item = x.item.trim().slice(0, 120);
     if (seen.has(item)) return [null, `${item} 重複登記`];
     seen.add(item);
-    const signature = x.signature == null ? '' : String(x.signature);
+    const signature = x.signature == null ? '' : String(x.signature).trim();
+    if (!signature) return [null, `${item} 沒寫 signature：要填一段正規式，對得上這個紅在輪次裡的失敗原行（例如 RESULT FAIL 那行裡不會變的字）。空的等於任何樣子的紅都放行，閘門也不收`];
     if (signature.length > RED_SIG_MAX) return [null, `signature 最多 ${RED_SIG_MAX} 字`];
     try { new RegExp(signature); } catch { return [null, `${item} 的 signature 不是合法的正規式`]; }
     const kind = x.kind == null ? 'regression' : String(x.kind);
