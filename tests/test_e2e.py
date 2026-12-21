@@ -3,23 +3,13 @@
 import os, subprocess, tempfile, time, unittest
 
 from jet import config, cores, db, store
-from jet.executor import Executor
+from tests.fakes import make_executor, free_cores
 from jet.gitops import GitRepo
 from jet.scheduler import Scheduler
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOY = os.path.join(ROOT, "examples", "toy_project")
-def _free4():
-    allowed = sorted(os.sched_getaffinity(0))
-    try:
-        busy = cores.foreign_busy(allowed, set())          # 前幾顆核常被別人釘住工作：挑沒被綁的
-    except Exception:
-        busy = set()
-    free = [c for c in allowed if c not in busy]
-    return (free if len(free) >= 4 else allowed)[:4]
-
-
-CORES = _free4()
+CORES = free_cores()[:4]
 
 
 def git(cwd, *a):
@@ -70,7 +60,7 @@ class E2E(unittest.TestCase):
         con = db.connect(os.path.join(r, "state.sqlite"))
         self.addCleanup(con.close)
         repo = GitRepo(cfg.remote, cfg.work_dir, cfg.main_branch, cfg.branch_patterns)
-        s = Scheduler(cfg, con, repo, Executor(cfg.test_cmd))
+        s = Scheduler(cfg, con, repo, make_executor(cfg.test_cmd))
         self.con, self.s = con, s
         return s
 

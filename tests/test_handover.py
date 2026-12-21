@@ -7,7 +7,7 @@ import unittest
 
 from jet import config, db, store
 from jet.cores import own_leftovers
-from jet.executor import Executor
+from tests.fakes import make_executor
 from jet.gitops import GitRepo
 from jet.scheduler import Scheduler
 from tests.test_e2e import E2E, CORES, git
@@ -52,7 +52,7 @@ class Handover(E2E):
         con = db.connect(os.path.join(r, "state.sqlite"))
         self.addCleanup(con.close)
         repo = GitRepo(self.cfg.remote, self.cfg.work_dir, self.cfg.main_branch, self.cfg.branch_patterns)
-        self.s = Scheduler(self.cfg, con, repo, Executor(self.cfg.test_cmd))
+        self.s = Scheduler(self.cfg, con, repo, make_executor(self.cfg.test_cmd))
         self.con = con
         return self.s
 

@@ -184,3 +184,29 @@ class FakeExecutor:
         for c in h.job.cores:
             if c in self.live_cores:
                 self.live_cores.remove(c)
+
+
+# ---- 在看板單裡跑 jet 自測（TOOL-JET-SELFTEST-IN-JOB）----
+# 看板單裡，pytest 和它的祖先（單的 bash -c）都被綁在租到的幾顆核上，是 PID 1 親和的真子集；
+# 它們不在測試 Executor 的 own_pgids 裡，照預設基準會被當成「綁核的外人」。
+# 測試一律拿「測試行程自己的親和」當基準：跟我一樣被綁在這幾顆的不算外人。
+SELF_BASE = frozenset(os.sched_getaffinity(0))
+
+
+def free_cores(n_min: int = 4):
+    """本行程可用的核裡，沒被別人綁住的；不到 n_min 顆就退回全部。"""
+    from jet import cores
+    allowed = sorted(SELF_BASE)
+    try:
+        busy = cores.foreign_busy(allowed, set(), baseline=set(SELF_BASE))
+    except Exception:
+        busy = set()
+    free = [c for c in allowed if c not in busy]
+    return free if len(free) >= n_min else allowed
+
+
+def make_executor(*a, **kw):
+    """測試用的真 Executor：沒指定基準時用測試行程自己的親和。"""
+    from jet.executor import Executor
+    kw.setdefault("baseline_cpus", set(SELF_BASE))
+    return Executor(*a, **kw)

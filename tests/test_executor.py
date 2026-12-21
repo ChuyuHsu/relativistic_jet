@@ -11,22 +11,12 @@ import unittest
 from unittest import mock
 
 from jet import cores
+from tests.fakes import make_executor, free_cores
 from jet.executor import (CoreBusy, Executor, ExecutorError, Job, ResourceLow, fill_argv,
                           read_report)
 
 PY = sys.executable
-def _free_cores():
-    """本行程可用的核裡，沒被別人綁住的（開發機上前幾顆核常被人釘住工作，拿來測會誤報核被佔用）；不夠就退回全部。"""
-    allowed = sorted(os.sched_getaffinity(0))
-    try:
-        busy = cores.foreign_busy(allowed, set())
-    except Exception:
-        busy = set()
-    free = [c for c in allowed if c not in busy]
-    return free if len(free) >= 4 else allowed
-
-
-ALLOWED = _free_cores()
+ALLOWED = free_cores()
 
 
 def alive(pid: int) -> bool:
@@ -57,7 +47,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self._t = tempfile.TemporaryDirectory()
         self.tmp = self._t.name
-        self.ex = Executor(grace_s=1.0)
+        self.ex = make_executor(grace_s=1.0)
         self.addCleanup(self._t.cleanup)
         self.addCleanup(self._kill_leftovers)
         self.handles = []
@@ -187,7 +177,7 @@ class PlaceholderTest(Base):
         self.assertEqual(fill_argv(["{only}"], j), [""])
 
     def test_template_from_constructor_and_cwd(self):
-        ex = Executor(test_cmd=[PY, "-c", "import os,sys;print(os.getcwd(),sys.argv[1:])", "{layer}", "{ncores}", "{only}"])
+        ex = make_executor(test_cmd=[PY, "-c", "import os,sys;print(os.getcwd(),sys.argv[1:])", "{layer}", "{ncores}", "{only}"])
         j = self.job("", only="foo")
         j.argv = None
         h = ex.start(j)
@@ -317,7 +307,7 @@ class CoreExclusivityTest(Base):
         self.addCleanup(lambda: (outsider.kill(), outsider.wait()))
         self.assertTrue(wait_for(lambda: core in cores.foreign_busy([core], set(), baseline=set(ALLOWED))))
         with self.assertRaises(CoreBusy) as cm:
-            Executor(baseline_cpus=set(ALLOWED)).start(self.job("pass", cores_=[core]))
+            make_executor(baseline_cpus=set(ALLOWED)).start(self.job("pass", cores_=[core]))
         self.assertEqual(cm.exception.cores, {core})
         self.assertEqual(self.ex.live_pgids(), set())
 
@@ -367,23 +357,23 @@ class ForeignBusyTest(unittest.TestCase):
 
 class ResourceTest(Base):
     def test_low_memory_pauses(self):
-        ex = Executor(min_free_mem_mb=10 ** 9)
+        ex = make_executor(min_free_mem_mb=10 ** 9)
         with self.assertRaises(ResourceLow) as cm:
             ex.start(self.job("pass"))
         self.assertIn("記憶體", cm.exception.reason)
         self.assertEqual(ex.live_pgids(), set())
 
     def test_low_disk_pauses(self):
-        ex = Executor(min_free_disk_mb=10 ** 12)
+        ex = make_executor(min_free_disk_mb=10 ** 12)
         with self.assertRaises(ResourceLow) as cm:
             ex.start(self.job("pass"))
         self.assertIn("磁碟", cm.exception.reason)
 
     def test_watermark_zero_never_blocks(self):
-        self.assertIsNone(Executor().check_resources(self.tmp))
+        self.assertIsNone(make_executor().check_resources(self.tmp))
 
     def test_ok_above_watermark(self):
-        self.assertIsNone(Executor(min_free_mem_mb=1, min_free_disk_mb=1).check_resources(self.tmp))
+        self.assertIsNone(make_executor(min_free_mem_mb=1, min_free_disk_mb=1).check_resources(self.tmp))
 
 
 LAUNCH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "jet", "_launch.py")
@@ -463,7 +453,7 @@ class ThreadSafetyTest(Base):
 
         def worker(i):
             try:
-                ex = Executor()
+                ex = make_executor()
                 core = ALLOWED[i % len(ALLOWED)]
                 for k in range(5):
                     j = Job(layer="gate", workdir=self.tmp, cores=[core], timeout_s=120,
@@ -518,7 +508,7 @@ class OverloadDetectTest(unittest.TestCase):
         self.assertIsNone(cores.cpu_pressure("/nonexistent/psi"))
 
     def test_was_overloaded_needs_both_conditions(self):
-        ex = Executor(overload_cpu_ratio=0.6)
+        ex = make_executor(overload_cpu_ratio=0.6)
         h = type("H", (), {})()
         h.started = time.monotonic() - 100
         h.job = type("J", (), {"cores": [0, 1, 2, 3]})()
