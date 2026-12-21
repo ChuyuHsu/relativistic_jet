@@ -13,3 +13,9 @@ database_id = "REPLACE_AFTER_d1_create"
 
 [triggers]
 crons = ["* * * * *"]
+
+# 名字是自己填的，等每個角色一把鑰匙上線才擋得住（TOOL-PROCESS-TOOLING1；GUARD_GATE、AUTO_APPROVE_UNGUARDED、QUOTA_MODE 不設＝預設）
+[vars]
+URGENT_ACTORS = "coordinator,OpusHigh"
+GRANT_ACTORS = "coordinator,OpusHigh"
+GUARD_SIGNERS = "coordinator,OpusHigh"
