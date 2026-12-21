@@ -35,6 +35,7 @@ class Running:
     approved_sha: Optional[str] = None   # 開跑時依據的放行版本與重測計數（事件帶這個，不帶送出當下的）
     retest: Optional[int] = None
     workdir: str = ""
+    extra_kind: Optional[str] = None     # kind＝bgextra 時：是 workflow.loop.extra 哪一筆
 
 
 class _NoCtx:

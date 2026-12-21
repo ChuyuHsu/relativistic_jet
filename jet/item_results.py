@@ -93,11 +93,12 @@ def _norm_entry(e: Any) -> Optional[Dict[str, str]]:
 
 
 def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
-               main_branch: str = "main", clock: Callable[[], float] = time.time) -> List[Dict[str, Any]]:
+               main_branch: str = "main", clock: Callable[[], float] = time.time,
+               source: Optional[str] = None) -> List[Dict[str, Any]]:
     """把一次工作結果（JobResult）整理成要送看板的逐項列。只收 baseline/selftest；狀態不是 pass/fail（整輪沒跑完）回空。
     每項狀態以 res.failed_items 的最終判定為準（相對判定改判後的紅項不在清單裡就記 pass）。
     報告沒有逐項清單時退回只送紅項（failed_items）。"""
-    source = SOURCE_BY_KIND.get(kind)
+    source = source or SOURCE_BY_KIND.get(kind)   # 背景加項由呼叫端給 bg_extra:<kind>
     if source is None or getattr(res, "status", None) not in ("pass", "fail"):
         return []
     failed = set(str(x) for x in (getattr(res, "failed_items", None) or []))

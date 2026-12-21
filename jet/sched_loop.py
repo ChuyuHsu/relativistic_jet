@@ -734,3 +734,100 @@ class LoopMixin:
         """main 自己紅著時，只有「自測時這些紅項是綠的」那個版本的卡可以進批。"""
         mr = self._main_red()
         return bool(mr) and mr["fixers"].get(r["name"]) != r["head_sha"]
+
+    # ---------- 背景加項（TOOL-BG-FULL-NET，workflow.loop.extra） ----------
+    # 狀態放 meta：bg_extra_pending＝{kind: 要跑的 main 頭}、bg_extra_done＝{kind: 已開跑過的頭}、
+    # bg_extra_finished＝{kind: 已跑完的頭}。同頭不重排；main 換頭時舊頭還沒開跑的取消；
+    # 優先序固定 background(3)，不進 _loop_elevated_kinds、不擋合入。
+    # 對外三個掛點：_extra_step()（每 tick）、_launch_extra(spec, sha, only)、_extra_done(sha)。
+
+    def _bg_extra_meta(self, key) -> dict:
+        try:
+            v = json.loads(store.get_meta(self.con, key) or "{}")
+            return v if isinstance(v, dict) else {}
+        except ValueError:
+            return {}
+
+    def _bg_extra_set(self, key, d) -> None:
+        store.set_meta(self.con, key, json.dumps(d, sort_keys=True))
+
+    def _extra_specs(self) -> list:
+        return [e for e in (getattr(self.cfg, "loop_extra", ()) or ()) if e.get("enabled", True)]
+
+    def _bg_extra_queue(self, sha) -> None:
+        """背景整輪對 sha 跑完（綠紅都算）：每個加項對同一個頭排一次（已排過或開跑過的不重排）。"""
+        specs = self._extra_specs()
+        if not specs or not sha:
+            return
+        pend, done = self._bg_extra_meta("bg_extra_pending"), self._bg_extra_meta("bg_extra_done")
+        for e in specs:
+            k = e["kind"]
+            if done.get(k) == sha or pend.get(k) == sha:
+                log.info("BG_EXTRA_DEDUP kind=%s sha=%s", k, sha)
+                continue
+            pend[k] = sha
+        self._bg_extra_set("bg_extra_pending", pend)
+
+    def _extra_running_kinds(self) -> set:
+        return {j.extra_kind for j in self.jobs.values() if j.kind == "bgextra"}
+
+    def _launch_extra(self, spec, sha, only) -> bool:
+        """開一個背景加項工作（優先序 background、layer gate、{only}＝逗號串）；開不起來回 False。"""
+        before = set(self.jobs)
+        if not self._launch("bgextra", "gate", sha, spec["cores"], spec["timeout_s"], base_sha=sha, head_sha=sha, only=only):
+            return False
+        for rid in set(self.jobs) - before:
+            self.jobs[rid].extra_kind = spec["kind"]
+        log.info("BG_EXTRA_LAUNCH kind=%s sha=%s prio=%d only=%s n=1", spec["kind"], sha, 3, only)
+        return True
+
+    def _extra_step(self) -> None:
+        """排著的加項：頭已不是 main 的取消；是 main 的照 background 優先序開跑（有更優先的在等就讓）。"""
+        specs = {e["kind"]: e for e in self._extra_specs()}
+        pend = self._bg_extra_meta("bg_extra_pending")
+        if not pend:
+            return
+        running = self._extra_running_kinds()
+        changed = False
+        for k, sha in sorted(pend.items()):
+            if k not in specs or sha != self.main:
+                log.info("BG_EXTRA_CANCEL kind=%s sha=%s main=%s", k, sha, self.main)
+                del pend[k]
+                changed = True
+                continue
+            if k in running:                   # 同種上一個頭還在跑：等它跑完再開（不搶核）
+                continue
+            if not self._launch_extra(specs[k], sha, ",".join(specs[k]["only"])):
+                continue
+            done = self._bg_extra_meta("bg_extra_done")
+            done[k] = sha
+            self._bg_extra_set("bg_extra_done", done)
+            del pend[k]
+            changed = True
+        if changed:
+            self._bg_extra_set("bg_extra_pending", pend)
+
+    def _extra_done(self, sha) -> bool:
+        """這個頭的背景加項是否全部跑完（啟用的每一筆都有一次對 sha 的結果）。"""
+        fin = self._bg_extra_meta("bg_extra_finished")
+        return all(fin.get(e["kind"]) == sha for e in self._extra_specs())
+
+    def _on_bg_extra(self, rid, j, res) -> None:
+        """加項跑完：逐項寫 item_results（source bg_extra:<kind>）；紅了發一則 bg_extra_red。不擋合入、不動基準與二分。"""
+        k = getattr(j, "extra_kind", None) or "unknown"
+        if res.status != "cancelled":
+            fin = self._bg_extra_meta("bg_extra_finished")
+            fin[k] = j.head_sha
+            self._bg_extra_set("bg_extra_finished", fin)
+            last = self._bg_extra_meta("bg_extra_last")      # 每種最近一次結果（輪次摘要讀；紅項原行看 runs.log_path）
+            last[k] = {"sha": j.head_sha, "status": res.status, "failed_items": sorted(res.failed_items or ()),
+                       "run_id": rid}
+            self._bg_extra_set("bg_extra_last", last)
+        if res.status in ("pass", "fail"):
+            self._post_item_results(j, res, source=f"bg_extra:{k}")
+        if res.status in ("fail", "timeout"):
+            items = sorted(res.failed_items or ()) or [res.status]
+            store.emit(self.con, "bg_extra_red", None, {
+                "main_sha": j.head_sha, "failed_items": items, "extra_kind": k,
+                "detail": f"背景加項 {k} 對 main {str(j.head_sha)[:9]} 紅（{res.status}）：{','.join(items)[:300]}；不擋合入"}, force=True)
+        log.info("BG_EXTRA_DONE kind=%s sha=%s status=%s", k, j.head_sha, res.status)

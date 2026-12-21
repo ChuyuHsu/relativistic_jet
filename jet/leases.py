@@ -21,7 +21,7 @@ GROUP_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")   # 群組：不透明字串�
 
 # 排隊器自己的工作對應的優先序（沒列到的當 selftest）
 KIND_PRIO = {"selftest": 1, "recheck": 1, "point": 1, "probe": 1, "pretry": 1, "adhoc": 1,
-             "nightly": 3, "baseline": 3, "loopprobe": 3}
+             "nightly": 3, "baseline": 3, "loopprobe": 3, "bgextra": 3}
 
 
 class LeaseError(Exception):

@@ -8,6 +8,7 @@ import copy
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -110,6 +111,7 @@ class Config:
     loop_probe_parallel: int = 1      # 背景二分同時開幾個探測（1＝一次一個；2～3 讓二分更快、機器更滿）
     loop_timeout_s: int = 0           # 0＝同 limits 的批測逾時
     loop_interval_s: int = 0          # 已測過的 main 距上次完成滿這麼久就再派一輪 baseline；0＝關（只在 main 變化／湊綠輪數時派）
+    loop_extra: tuple = ()            # 背景加項（TOOL-BG-FULL-NET）：每筆 {kind, only:[工作名…], cores, timeout_s}；背景整輪對某個 main 頭跑完後對同一個頭各排一次，優先序固定 background、不升、不擋合入
     loop_max_stale_s: int = 7200      # 背景整輪距上次完成超過這麼久就升 normal 優先序（防餓死）；0＝關
     nightly_at: str = ""              # 每日完整層時刻 "HH:MM"（本機時間）；空＝不跑。到點對 main 最新版跑 full 層一次，紅了只記錄、不擋 main、不二分
     nightly_cores: int = 0            # 完整層用的核數；0＝同 cores.batch_cores
@@ -306,6 +308,7 @@ def parse(d: dict) -> Config:
         loop_timeout_s=int(((d.get("workflow") or {}).get("loop") or {}).get("timeout_s", 0)),
         loop_interval_s=int(((d.get("workflow") or {}).get("loop") or {}).get("interval_s", 0)),
         loop_max_stale_s=int(((d.get("workflow") or {}).get("loop") or {}).get("max_stale_s", 7200)),
+        loop_extra=_parse_loop_extra(((d.get("workflow") or {}).get("loop") or {}).get("extra")),
         nightly_at=_nightly_at((((d.get("workflow") or {}).get("nightly") or {}).get("at", ""))),
         nightly_cores=int(((d.get("workflow") or {}).get("nightly") or {}).get("cores", 0)),
         nightly_timeout_s=int(((d.get("workflow") or {}).get("nightly") or {}).get("timeout_s", 0)),
@@ -419,6 +422,7 @@ def _validate(c: Config) -> None:
         raise ConfigError("workflow.mode 只能是 gate_batch 或 direct_merge")
     if not 0 <= c.loop_rerun_green_until <= 20:
         raise ConfigError("workflow.loop.rerun_green_until 要是 0～20 的整數（0＝關）")
+    _validate_loop_extra(c.loop_extra)
     if c.loop_triage not in ("bisect", "code_first"):
         raise ConfigError("workflow.loop.triage 只能是 bisect 或 code_first")
     import re as _re
@@ -602,3 +606,38 @@ def safe_reload(path: str, old: Optional[Config], base_path: Optional[str] = Non
         if old is None:
             raise
         return old
+
+
+BG_EXTRA_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def _parse_loop_extra(raw) -> tuple:
+    """workflow.loop.extra：清單，每筆 {kind, only:[工作名…], cores, timeout_s}。格式錯交給 validate 報。"""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError("workflow.loop.extra 要是清單")
+    out = []
+    for e in raw:
+        if not isinstance(e, dict):
+            raise ConfigError("workflow.loop.extra 每筆要是物件 {kind, only, cores, timeout_s}")
+        out.append(dict(e))          # 未知鍵原樣保留（疊在上面的卡會加自己的鍵）
+    return tuple(out)
+
+
+def _validate_loop_extra(extra) -> None:
+    seen = set()
+    for e in extra:
+        k = e.get("kind")
+        if not isinstance(k, str) or not BG_EXTRA_KIND_RE.match(k):
+            raise ConfigError("workflow.loop.extra 的 kind 要是小寫英數底線、英文字母開頭、≤32 字")
+        if k in seen:
+            raise ConfigError(f"workflow.loop.extra 的 kind 重複：{k}")
+        seen.add(k)
+        only = e.get("only")
+        if not isinstance(only, list) or not only or not all(isinstance(x, str) and x and "," not in x for x in only):
+            raise ConfigError(f"workflow.loop.extra[{k}].only 要是非空的工作名清單（不含逗號）")
+        for key in ("cores", "timeout_s"):
+            v = e.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ConfigError(f"workflow.loop.extra[{k}].{key} 要是 ≥1 的整數")

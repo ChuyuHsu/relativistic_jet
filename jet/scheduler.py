@@ -503,6 +503,7 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
         if self.cfg.workflow_mode == "direct_merge":
             if not self.draining:
                 self._loop_step()
+                self._extra_step()
                 self._direct_merge_step()
                 self._dispatch_selftests()
                 self._nightly_step()          # 完整層排在自測與閘門之後：只用空出來的核
@@ -859,9 +860,9 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None) -> bool:
         elevated = self._loop_elevated_kinds() if hasattr(self, "_loop_elevated_kinds") else set()
-        if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly"):
+        if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly", "bgextra"):
             return False               # 背景整輪升 normal 等核期間：先不派新的自測／批測／每晚完整層，讓核空出來
-        kind_prio = PRIOS["normal"] if kind in elevated else KIND_PRIO.get(kind, 1)
+        kind_prio = PRIOS["normal"] if kind in elevated and kind != "bgextra" else KIND_PRIO.get(kind, 1)   # 背景加項永遠 background
         if self.leases.blocks(kind, kind_prio):    # 資源池：有更優先的租約在排頭等核，先讓它（配核也會跳過預約圈）
             return False
         seg = None
@@ -1092,7 +1093,10 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
             if res.status not in ("infra", "cancelled"):
                 self._infra_streak = 0
             if j.kind in ("baseline", "selftest"):
-                self._post_item_results(j, res)   # 背景整輪／自測逐項送看板；送失敗只印一行，不影響下面判定
+                self._post_item_results(j, res)
+            if j.kind == "bgextra":
+                self._on_bg_extra(rid, j, res)   # 只寫結果與通知，不碰合入／基準／二分
+                continue   # 背景整輪／自測逐項送看板；送失敗只印一行，不影響下面判定
             if j.kind in ("baseline", "loopprobe") and res.status not in ("cancelled",):
                 try:
                     self._record_loop_run(j, res)
@@ -1113,14 +1117,14 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
             else:
                 self._on_point(j, res)
 
-    def _post_item_results(self, j, res):
+    def _post_item_results(self, j, res, source=None):
         """背景整輪（baseline→bg_gate）與合 main 前自測（selftest）跑完一輪，逐項結果送看板 item_results。
         看板網址／權杖沿用既有設定（jobs＞source＞notify 目的地）；推不出來或送失敗都不影響判定（post_item_results 只印一行）。
         送出交背景執行緒（ItemResultsSender），主迴圈只丟佇列就返回。"""
         try:
             rows = _item_results.build_rows(
                 j.kind, j.branch, j.head_sha, res,
-                main_branch=getattr(self.cfg, "main_branch", "main") or "main", clock=self.clock)
+                main_branch=getattr(self.cfg, "main_branch", "main") or "main", clock=self.clock, source=source)
             if not rows:
                 return
             base, token_file = _item_results.board_destination(self.cfg)
@@ -1227,6 +1231,8 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
             # 整輪在現 main 上跑完：沒紅的 main 紅項記一遍「過」，湊滿兩遍清標記（_loop_result 之外也要記，兩種模式都要）
             self._note_main_pass(j.head_sha, None, set(res.failed_items or ()),
                                  f"baseline#{j.run_id}" if getattr(j, "run_id", None) else "baseline")
+        if res.status in ("pass", "fail"):
+            self._bg_extra_queue(j.head_sha)    # 背景整輪對這個頭跑完（綠紅都算）：各背景加項對同一個頭排一次
         if self.cfg.workflow_mode == "direct_merge":
             try:
                 rp = self.con.execute("SELECT report_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
