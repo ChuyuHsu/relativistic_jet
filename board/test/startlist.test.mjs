@@ -86,8 +86,18 @@ test('紅的內容一改，點頭就作廢；重送一樣的不作廢；撤回�
 
 test('形狀不對不收：空陣列、沒項目名、重複、壞正規式、不認得的 kind', async () => {
   const e = mkenv(); await claimed(e, 'FIX-D');
-  for (const items of [[], [{}], [RED[0], RED[0]], [{ item: 'x', signature: '(' }], [{ item: 'x', kind: 'severe' }], 'x'])
+  for (const items of [[], [{}], [RED[0], RED[0]], [{ item: 'x', signature: '(' }], [{ item: 'x', signature: 'x', kind: 'severe' }], 'x'])
     assert.equal((await act(e, 'FIX-D', 'red', { items })).status, 400);
-  const r = await (await act(e, 'FIX-D', 'red', { items: [{ item: ' x ', jobs: ['J1', 'J1', ''] }] })).json();
-  assert.deepEqual(r.red_items, [{ item: 'x', signature: '', kind: 'regression', jobs: ['J1'] }]);
+  const r = await (await act(e, 'FIX-D', 'red', { items: [{ item: ' x ', signature: ' x fail ', jobs: ['J1', 'J1', ''] }] })).json();
+  assert.deepEqual(r.red_items, [{ item: 'x', signature: 'x fail', kind: 'regression', jobs: ['J1'] }]);
+});
+
+test('signature 必填：沒寫、空字串、只有空白都不收，錯誤訊息寫明要填什麼（閘門也不收空的，兩邊一致）', async () => {
+  const e = mkenv(); await claimed(e, 'FIX-E');
+  for (const signature of [undefined, null, '', '   ']) {
+    const res = await act(e, 'FIX-E', 'red', { items: [{ item: 'ob_bot', signature, jobs: ['J1'] }] });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /沒寫 signature.*正規式.*失敗原行/);
+  }
+  assert.deepEqual((await startlist(e)).cards, []);
 });
