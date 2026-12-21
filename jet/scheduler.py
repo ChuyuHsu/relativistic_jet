@@ -32,6 +32,7 @@ from .sched_source import SourceMixin
 from .sched_drop import DropMixin
 from .sched_selftest import SelftestMixin
 from .sched_loop import LoopMixin
+from .sched_round import RoundMixin
 from .sched_docs import DocsMixin
 from .sched_batch import BatchMixin
 from .sched_relative import RelativeMixin
@@ -68,7 +69,7 @@ def default_resources_ok(cfg, disk=None) -> bool:
     return True
 
 
-class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
+class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
                 EarlyConflictMixin):
     def __init__(self, cfg, con, repo, executor, clock: Callable[[], float] = time.time,
                  resources_ok: Optional[Callable[[], bool]] = None,
@@ -504,6 +505,7 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
             if not self.draining:
                 self._loop_step()
                 self._extra_step()
+                self._round_step()
                 self._direct_merge_step()
                 self._dispatch_selftests()
                 self._nightly_step()          # 完整層排在自測與閘門之後：只用空出來的核
@@ -858,7 +860,7 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
 
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
-                base_sha=None, head_sha=None, only=None) -> bool:
+                base_sha=None, head_sha=None, only=None, env=None) -> bool:
         elevated = self._loop_elevated_kinds() if hasattr(self, "_loop_elevated_kinds") else set()
         if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly", "bgextra"):
             return False               # 背景整輪升 normal 等核期間：先不派新的自測／批測／每晚完整層，讓核空出來
@@ -900,6 +902,8 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
                     break
         except Exception:
             env_extra = None
+        if env:
+            env_extra = dict(env_extra or {}, **env)
         try:
             handle = self.executor.start(Job(layer=layer, workdir=wd, cores=cores, timeout_s=timeout,
                                              report_path=rep_p, log_path=log_p, only=only, env_extra=env_extra))
@@ -1354,6 +1358,7 @@ class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, 
     def _after_merge(self, names, new_main, failed: Optional[Set[str]], main_before: str):
         """合入後：基準、刪分支、子分支脫離、撞檔檢查。"""
         c = self.con
+        self._round_note_merge(len(names))            # TOOL-ROUND-HEAVY 防餓死：距上一輪開跑合入幾張
         self._sync_squashed_tips()
         for n in names:
             row = store.get_branch(c, n)
