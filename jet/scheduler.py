@@ -1244,7 +1244,16 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             except Exception:
                 summ = {}
             self._loop_result(j.head_sha, res, summ)
-            self._stable_step(j.head_sha, res, summ, getattr(j, "run_id", None))
+            if self._round_on():
+                # 一輪接一輪時穩定線等整輪摘要寫完才判（TOOL-JET-STABLE-AFTER-ROUND）：先把閘門結果存 meta，
+                # _round_finish 寫完 rounds/<sha>.json 後由 _stable_after_round 補判；存 meta 是重啟後還在。
+                store.set_meta(self.con, "stable_pending", json.dumps({
+                    "sha": j.head_sha, "status": res.status,
+                    "failed_items": list(res.failed_items or ()),
+                    "item_results": list(getattr(res, "item_results", None) or ()),
+                    "summ": summ, "run_id": getattr(j, "run_id", None)}))
+            else:
+                self._stable_step(j.head_sha, res, summ, getattr(j, "run_id", None))
         self._set_baseline_all(j.head_sha, set(res.failed_items))
 
     def _ancestor_unproven(self, name) -> bool:
