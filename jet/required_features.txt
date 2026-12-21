@@ -26,3 +26,4 @@ TOOL-ROUND-HEAVY _round_step tests/test_round_heavy.py
 ADOPT-EXIT-RACE _poll_adopted tests/test_handover.py
 STABLE-AFTER-ROUND _stable_after_round tests/test_stable_advance.py
 LOOP-FIX-NOT-HOTFIX _loop_conclude tests/test_loop_fix.py
+ITEMRES-RUNID build_rows tests/test_item_results.py

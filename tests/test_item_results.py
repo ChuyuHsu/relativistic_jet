@@ -59,6 +59,24 @@ class BuildRows(unittest.TestCase):
         rows = item_results.build_rows("selftest", "dev/x", "s1", res, clock=lambda: 2.0)
         self.assertEqual([(r["item"], r["result_name"], r["status"], r["dep_key"]) for r in rows], [("", "t9", "fail", "")])
 
+    def test_job_id_carried_in_all_sources(self):
+        # TOOL-JET-ITEMRES-RUNID：三種來源（bg_gate／selftest／bg_extra:<kind>）每列都帶呼叫端給的 job_id；
+        # 沒給 job_id 時照舊 None，報告沒有逐項清單的退回列與記號列也帶同一個 job_id。
+        res = JobResult("fail", 1, ["t1"], item_results=[
+            {"item": "job_t1", "result_name": "t1", "status": "fail", "dep_key": "k1"},
+            {"item": "job_t2", "result_name": "t2", "status": "pass", "dep_key": ""},
+        ])
+        for kind, source in [("baseline", None), ("selftest", None), ("bgextra", "bg_extra:bgnet")]:
+            rows = item_results.build_rows(kind, "dev/x", "s1", res, clock=lambda: 10.0, source=source, job_id="4242")
+            self.assertTrue(rows)
+            self.assertEqual({r["job_id"] for r in rows}, {"4242"}, (kind, source))
+        rows = item_results.build_rows("selftest", "dev/x", "s1", JobResult("fail", 1, ["t9"]),
+                                       clock=lambda: 10.0, job_id="4242")   # 退回只送紅項那條路
+        self.assertEqual([r["job_id"] for r in rows], ["4242"])
+        self.assertEqual(item_results.incomplete_marker(rows)["job_id"], "4242")   # 補送記號列帶同一 job_id
+        rows = item_results.build_rows("baseline", None, "m0", res, clock=lambda: 10.0)   # 沒帶 job_id 照舊 None
+        self.assertEqual({r["job_id"] for r in rows}, {None})
+
 
 class Destination(unittest.TestCase):
     def test_precedence(self):
@@ -253,6 +271,25 @@ class SchedulerPost(unittest.TestCase):
         self.assertIn("t9", [r["result_name"] for r in bg])
         self.assertIn("job_t9", [r["item"] for r in bg])
         self.assertNotIn("item_ok", [r["result_name"] for r in bg])   # 15:45 裁定只送紅項：pass 列不送
+        self.assertTrue(all(r["job_id"] for r in bg), bg)   # TOOL-JET-ITEMRES-RUNID：看板列帶得到這一跑編號
+        for jid in {r["job_id"] for r in bg}:   # 且對得回 state/runs/<job_id>/ 那個夾
+            self.assertTrue(os.path.isdir(os.path.join(self.t.name, "st", "runs", jid)), jid)
+
+    def test_post_item_results_sends_run_id_as_job_id(self):
+        # TOOL-JET-ITEMRES-RUNID：_post_item_results 把 j.run_id 字串化當 job_id 送出（跟 state/runs/<編號>/ 夾名同值），
+        # selftest／bg_gate／bg_extra 三路徑都走這一支（_collect 與 _on_bg_extra 都呼叫它）。
+        self.mk()
+        sent = []
+        self.s.item_results_poster = lambda url, payload, timeout, headers: sent.append((url, payload))
+        res = JobResult("fail", 1, ["t1"], item_results=[
+            {"item": "job_t1", "result_name": "t1", "status": "fail", "dep_key": ""}])
+        for kind, source, run_id in [("selftest", None, 777), ("baseline", None, 778), ("bgextra", "bg_extra:bgnet", 779)]:
+            j = SimpleNamespace(kind=kind, branch="dev/x", head_sha="s1", run_id=run_id)
+            self.s._post_item_results(j, res, source=source)
+        self.assertTrue(self.s._item_sender.wait_idle(10))
+        rows = [row for _, payload in sent for row in payload["items"]]
+        self.assertEqual({r["source"]: r["job_id"] for r in rows},
+                         {"selftest": "777", "bg_gate": "778", "bg_extra:bgnet": "779"})
 
     def test_selftest_500_does_not_change_verdict(self):
         self.mk()
