@@ -307,6 +307,18 @@
 - **看板**：`stable_advance` 整份記在 meta `stable`，`GET /api/stable` 回現況與最近 20 筆前進帳。`pushed`、`refused` 通知管理者；`hold`、`would_push` 不通知。`pushed` 時把 `auto_accepted` 的卡記成驗收過（`accepted_by=round`），已有人工驗收的不蓋。
 - **驗收欄位**（取代手寫驗收帳）：`GET /api/cards`、`GET /api/cards/<id>` 每張卡多 `accepted_merge_sha`、`accepted_job`、`accepted_by`（`round`｜`review`｜null）、`accepted_at`。`POST /api/cards/<id>/accept {actor, job?, note?, merge_sha?}`：只收已合併的卡、記的人不能是領卡的人、`note` 與 `job` 至少一個，`accepted_by` 一律 `review`；`DELETE` 同路徑帶 `reason` 撤回。存在 meta `accepted:<卡>`，沒加資料表欄位。
 
+## 9.9 起跑名單從修卡產生（STABLE-ADVANCE 補件）
+
+穩定線先容忍的紅（起跑名單）不由人維護。一項＝一張**還沒合入、沒放棄**的修卡登記的紅，而且審查點過頭：
+
+- `POST /api/cards/<id>/red`：`{actor, items: [{item, signature, kind, jobs}]}`。`item`＝輪次裡的項目名；`signature`＝紅的原行要對得上的正規式（空＝不比）；`kind`＝`regression`（回歸，預設）或 `flaky`（不穩）；`jobs`＝單號。整份取代；內容有變就清掉點頭。`DELETE` 同路徑＝拿掉。已合入、已放棄的卡不收。
+- `POST /api/cards/<id>/red_ack`：`{actor}`。只收環境變數 `RED_ACKERS`（逗號分隔的名字，填工具測試類審查串）上的人，**沒設就一律不收**；點頭的人不能是領卡的人，也不能是登記那份紅的人。`DELETE` 同路徑＝撤回（要寫 `reason`）。
+- 卡片多兩欄：`red_items`（沒登記是 `[]`）、`red_ack`（`{by, at}` 或 `null`）。
+- `GET /api/stable/startlist`：`{cards: [{id, stage, red_items, red_ack}]}`，只列還沒合入、沒放棄的卡（合入或放棄就自動不見）。夠不夠格進名單（有沒有點頭、不穩類兩張單號、回歸類一張）由遊戲 repo 的 `tools/dev/stable_gate.py` 判，規則只留那一份；看板只管形狀。
+
+排隊器這一半沒有改：它照舊每輪呼叫 `commands.stable_gate`（帶 `--board`），閘門自己來讀這個端點；讀不到或看板還是舊版就退回讀 repo 裡的快照。
+名字是自己填的，等每個角色一把鑰匙上線才擋得住冒名。
+
 ## 10. 純文件的卡
 
 走同一條線。審查通過後，排隊器判定是純文件就不測，直接合併：看板上會從審查通過自測中直接變成已合併。有父卡的純文件卡，要等父卡合併了才合。

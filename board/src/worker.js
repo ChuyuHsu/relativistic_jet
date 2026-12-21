@@ -1,7 +1,7 @@
 // 任務卡服務：Cloudflare Worker + D1。env.DB 是 D1，env.TOKEN 是寫入權杖。
 import { bearerIs } from './auth.js';
 import { loadRoster, cleanRoster, reviewerThreads, reviewerFor, watchdog } from './watchdog.js';
-import { EARLY_KEY, CLASS_KEY, SIGN_KEY, ACCEPT_KEY, AUTO_ACTOR, autoApproveOk, readJson, loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
+import { EARLY_KEY, CLASS_KEY, SIGN_KEY, ACCEPT_KEY, RED_KEY, RED_ACK_KEY, AUTO_ACTOR, autoApproveOk, readJson, loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
 import { stageOf, sameCommit, STAGES } from './stage.js';
 import { handleJobs } from './jobs.js';
 // 卡片自己只管前段與結局：open 空、claimed 已認領、merged 已合併、dropped 放棄；放行是卡片上的欄位（approved_*）。
@@ -116,10 +116,11 @@ async function log(db, id, actor, note) {
 // 給排隊器定時拉：所有「已認領、有分支、還沒合入」的卡 = 排隊器該管的分支（已放棄、釋放的不在內）。出錯一律回非 200。
 // 護欄檔閘門：一次讀出所有卡的分類與簽核（meta），回 {cls: Map, sign: Map}
 async function guardMaps(db) {
-  const rows = (await db.prepare("SELECT key,value FROM meta WHERE key LIKE 'card_class:%' OR key LIKE 'guard_sign:%' OR key LIKE 'accepted:%'").all()).results;
-  const cls = new Map(), sign = new Map(), acc = new Map();
-  for (const r of rows) { const v = readJson(r.value); if (!v) continue; if (r.key.startsWith('card_class:')) cls.set(r.key.slice(11), v); else if (r.key.startsWith('guard_sign:')) sign.set(r.key.slice(11), v); else acc.set(r.key.slice(9), v); }
-  return { cls, sign, acc };
+  const rows = (await db.prepare("SELECT key,value FROM meta WHERE key LIKE 'card_class:%' OR key LIKE 'guard_sign:%' OR key LIKE 'accepted:%' OR key LIKE 'red_items:%' OR key LIKE 'red_ack:%'").all()).results;
+  const cls = new Map(), sign = new Map(), acc = new Map(), red = new Map(), ack = new Map();
+  const where = { card_class: cls, guard_sign: sign, accepted: acc, red_items: red, red_ack: ack };
+  for (const r of rows) { const v = readJson(r.value); if (!v) continue; const i = r.key.indexOf(':'); const m = where[r.key.slice(0, i)]; if (m) m.set(r.key.slice(i + 1), v); }
+  return { cls, sign, acc, red, ack };
 }
 // 這張卡放行的版本過不過護欄檔閘門：沒碰護欄檔，或這個版本有人簽過
 function guardCleared(g, c) {
@@ -139,6 +140,33 @@ function guardView(g, c) {
 function acceptView(g, c) {
   const a = g.acc.get(c.id);
   return { accepted_merge_sha: a ? a.merge_sha ?? null : null, accepted_job: a ? a.job ?? null : null, accepted_by: a ? a.by ?? null : null, accepted_at: a ? a.at ?? null : null };
+}
+// 這張修卡要修的紅與審查點頭（STABLE-ADVANCE 補件）：沒登記 red_items 是 []、沒點頭 red_ack 是 null
+function redView(g, c) {
+  const r = g.red.get(c.id), a = g.ack.get(c.id);
+  return { red_items: r && Array.isArray(r.items) ? r.items : [], red_ack: r && a ? { by: a.by, at: a.at } : null };
+}
+const RED_KINDS = ['regression', 'flaky'];   // 回歸（某次合入引入的紅）、不穩（同一版兩次結果不同）
+const RED_ITEMS_MAX = 20, RED_SIG_MAX = 300, RED_JOBS_MAX = 6;
+// 檢查並整理 red_items；回 [整理好的陣列, 錯誤訊息]。單號夠不夠（不穩兩張、回歸一張）由 stable_gate.py 產生名單時判，這裡只管形狀。
+function cleanRedItems(raw) {
+  if (!Array.isArray(raw) || !raw.length) return [null, 'items 要是非空陣列：[{item, signature, kind, jobs}]'];
+  if (raw.length > RED_ITEMS_MAX) return [null, `一張修卡最多登記 ${RED_ITEMS_MAX} 項紅`];
+  const out = [], seen = new Set();
+  for (const x of raw) {
+    if (!x || typeof x !== 'object' || typeof x.item !== 'string' || !x.item.trim()) return [null, '每一項都要有 item（輪次裡的項目名）'];
+    const item = x.item.trim().slice(0, 120);
+    if (seen.has(item)) return [null, `${item} 重複登記`];
+    seen.add(item);
+    const signature = x.signature == null ? '' : String(x.signature);
+    if (signature.length > RED_SIG_MAX) return [null, `signature 最多 ${RED_SIG_MAX} 字`];
+    try { new RegExp(signature); } catch { return [null, `${item} 的 signature 不是合法的正規式`]; }
+    const kind = x.kind == null ? 'regression' : String(x.kind);
+    if (!RED_KINDS.includes(kind)) return [null, `kind 只能是 ${RED_KINDS.join('、')}`];
+    const jobs = Array.isArray(x.jobs) ? [...new Set(x.jobs.map(j => String(j).trim()).filter(Boolean))].slice(0, RED_JOBS_MAX) : [];
+    out.push({ item, signature, kind, jobs });
+  }
+  return [out, null];
 }
 async function desired(req, env) {
   if (req.method !== 'GET') return json({ error: 'GET only' }, 405);
@@ -277,7 +305,7 @@ async function handleInner(req, env, ctx, gated = false) {
     if (want.length) { const w = new Set(want); out = out.filter(c => w.has(c.stage)); }
     else if (!all && !status) out = out.filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
     const gm = await guardMaps(db);   // 護欄檔閘門：每張卡帶 guard（種類、有沒有碰護欄檔、簽了沒）；沒回報過是 null
-    out = out.map(c => ({ ...c, guard: guardView(gm, c), ...acceptView(gm, c) }));
+    out = out.map(c => ({ ...c, guard: guardView(gm, c), ...acceptView(gm, c), ...redView(gm, c) }));
     if (sp.get('guard') === '1') out = out.filter(c => c.guard && c.guard.guard !== false);   // ?guard=1 只回護欄卡（每天一頁用）
     return json(out);
   }
@@ -334,7 +362,7 @@ async function handleInner(req, env, ctx, gated = false) {
     if (!c) return json({ error: 'not found' }, 404);
     const ev = await db.prepare('SELECT at,actor,note FROM events WHERE card_id=? ORDER BY n').bind(m[1]).all();
     const gm1 = await guardMaps(db);
-    return json({ ...(await withParent(db, [view(c)]))[0], guard: guardView(gm1, c), ...acceptView(gm1, c), events: ev.results });
+    return json({ ...(await withParent(db, [view(c)]))[0], guard: guardView(gm1, c), ...acceptView(gm1, c), ...redView(gm1, c), events: ev.results });
   }
   const body = write ? await req.json().catch(() => ({})) : {};
   let actor = String(body.actor ?? '').trim();
@@ -377,6 +405,66 @@ async function handleInner(req, env, ctx, gated = false) {
     await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(ACCEPT_KEY(c.id), JSON.stringify(val), now()).run();
     await log(db, c.id, actor, `驗收過${val.job ? ` 單 ${val.job}` : ''}${val.note ? `：${val.note}` : ''}`);
     return json({ ok: true, card: c.id, accepted_merge_sha: val.merge_sha, accepted_job: val.job, accepted_by: 'review' });
+  }
+  // 修卡要修的紅（STABLE-ADVANCE 補件）：起跑名單不再手寫，一項＝一張還沒合入、沒放棄的修卡登記的 red_items，而且審查點過頭。
+  // POST {actor, items:[{item, signature, kind:'regression'|'flaky', jobs:[單號]}]} 整份取代；內容有變就清掉點頭（點頭只對看過的那一份有效）。DELETE＝拿掉（連點頭）。
+  if ((m = path.match(/^\/api\/cards\/([^/]+)\/red$/)) && (req.method === 'POST' || req.method === 'DELETE')) {
+    const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();
+    if (!c) return json({ error: 'not found' }, 404);
+    const st = stageOf(c);
+    if (st === 'merged' || st === 'dropped') return json({ error: `這張卡已經「${st}」，它的紅已經不在起跑名單，不能再登記`, stage: st }, 409);
+    if (req.method === 'DELETE') {
+      await db.prepare('DELETE FROM meta WHERE key=? OR key=?').bind(RED_KEY(c.id), RED_ACK_KEY(c.id)).run();
+      await log(db, c.id, actor, '拿掉這張修卡登記的紅（起跑名單同步移除）');
+      return json({ ok: true, card: c.id, red_items: [], red_ack: null });
+    }
+    const [items, err] = cleanRedItems(body.items);
+    if (err) return json({ error: err }, 400);
+    const old = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(RED_KEY(c.id)).first())?.value);
+    const same = old && JSON.stringify(old.items) === JSON.stringify(items);
+    await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(RED_KEY(c.id), JSON.stringify({ items, actor, at: now() }), now()).run();
+    if (!same) await db.prepare('DELETE FROM meta WHERE key=?').bind(RED_ACK_KEY(c.id)).run();
+    if (!same) await log(db, c.id, actor, `登記要修的紅：${items.map(x => `${x.item}（${x.kind === 'flaky' ? '不穩' : '回歸'}）`).join('、')}；等審查點頭才進起跑名單`);
+    const ack = same ? readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(RED_ACK_KEY(c.id)).first())?.value) : null;
+    return json({ ok: true, card: c.id, red_items: items, red_ack: ack ? { by: ack.by, at: ack.at } : null });
+  }
+  // 審查點頭：{actor}。只收 RED_ACKERS（逗號分隔的名字，審查串）上的人；沒設就一律不收（沒點頭的紅算名單外、擋 stable，是安全的那一邊）。
+  // 點頭的人不能是領卡的人，也不能是登記那份紅的人。DELETE＝撤回（要寫原因）。名字是自己填的，等每個角色一把鑰匙上線才擋得住冒名。
+  if ((m = path.match(/^\/api\/cards\/([^/]+)\/red_ack$/)) && (req.method === 'POST' || req.method === 'DELETE')) {
+    const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();
+    if (!c) return json({ error: 'not found' }, 404);
+    if (req.method === 'DELETE') {
+      if (!body.reason) return json({ error: '撤回點頭要寫原因（reason）' }, 400);
+      await db.prepare('DELETE FROM meta WHERE key=?').bind(RED_ACK_KEY(c.id)).run();
+      await log(db, c.id, actor, `撤回對紅的點頭：${String(body.reason).slice(0, 300)}`);
+      return json({ ok: true, card: c.id, red_ack: null });
+    }
+    const red = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(RED_KEY(c.id)).first())?.value);
+    if (!red || !Array.isArray(red.items) || !red.items.length) return json({ error: '這張卡沒有登記要修的紅（先 POST /api/cards/<id>/red）' }, 409);
+    const st = stageOf(c);
+    if (st === 'merged' || st === 'dropped') return json({ error: `這張卡已經「${st}」，不用點頭`, stage: st }, 409);
+    const ackers = String(env.RED_ACKERS || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (!ackers.length) return json({ error: '看板還沒設 RED_ACKERS（可以點頭的審查串名字），先不收點頭' }, 403);
+    if (!ackers.includes(actor)) return json({ error: `只有 ${ackers.join('、')} 可以對紅點頭` }, 403);
+    if ((c.owner && actor === c.owner) || actor === red.actor) return json({ error: '點頭的人不能是領卡的人，也不能是登記這份紅的人' }, 409);
+    const val = { by: actor, at: now() };
+    await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(RED_ACK_KEY(c.id), JSON.stringify(val), now()).run();
+    await log(db, c.id, actor, `對這張修卡的紅點頭：${red.items.map(x => x.item).join('、')}（進起跑名單，這張卡合入或放棄就自動移除）`);
+    return json({ ok: true, card: c.id, red_items: red.items, red_ack: val });
+  }
+  // 起跑名單的來源（只讀）：所有登記了紅、還沒合入也沒放棄的卡。夠不夠格進名單（有沒有點頭、單號夠不夠）由 stable_gate.py 判，規則只留那一份。
+  if (path === '/api/stable/startlist' && req.method === 'GET') {
+    const gm = await guardMaps(db), ids = [...gm.red.keys()];
+    const cards = [];
+    for (const id of ids) {
+      const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
+      if (!c) continue;
+      const st = stageOf(c);
+      if (st === 'merged' || st === 'dropped') continue;
+      cards.push({ id, stage: st, ...redView(gm, c) });
+    }
+    cards.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return json({ cards, at: now() });
   }
   if (path === '/api/stable' && req.method === 'GET') {   // 穩定線現況：排隊器最近一次閘門結論（落後幾張、多久、誰擋）與最近的前進帳（每天一頁用）
     const st = readJson((await db.prepare("SELECT value FROM meta WHERE key='stable'").first())?.value);
