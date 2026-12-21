@@ -65,6 +65,15 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 | env | 否 | 額外環境變數。另外一定有 `JET_CORES`（租到的邏輯核）、`JET_NCORES`、`JET_JOB` |
 | commit | 否 | 改測別的提交（要在 repo 裡），不給就測分支尖端 |
 
+## 測試額度（TEST-QUOTA；看板加總，預設只記不擋）
+
+每張卡合入前用了多少開發機時間（核心 × 秒）由看板加總。單屬於哪張卡：`group`（8+9 的 `submit_job.py --group`，預設就是卡號）對得到看板上的卡，或分支就是某張卡的分支；對不到卡的單（輪次、預熱、主線紅燈）不計入任何卡。跑完的單用排隊器回報的 `result.seconds`，在跑的算到現在，還在排的用預估（pending）；跑完卻沒有秒數也沒有起訖時間＝沒量到，用預估頂著算並在 `unmeasured_jobs` 標出來，不當 0。排隊器自測的用量不在這裡（之後要加由排隊器回報）。
+
+- `POST /api/jobs` 回應多帶 `usage:{card, kind, used_core_min, pending_core_min, this_job_core_min, quota_core_min, over, mode}`；超過額度時記一筆在卡的紀錄與 `quota_notes`。
+- `GET /api/usage?card=<卡號>`：一張卡的用量、額度、加額紀錄。`GET /api/usage[?hours=24]`：這段時間各群組用量、超過額度的卡、記下的事（每天一頁用）。
+- `POST /api/usage/grant {card, core_min, actor, reason}`：加額，理由必填，記在卡的紀錄。
+- 看板環境變數：`QUOTA_MODE`＝`off`｜`record`（預設）｜`enforce`（超過就 409 拒收）；`QUOTA_GENERAL_CORE_MIN`（預設 10）、`QUOTA_TOOL_CORE_MIN`（預設 60）；`QUOTA_WINDOW_DAYS`（預設 14）；`URGENT_ACTORS`（只有這些名字的單可以用 urgent，沒設不檢查；`record` 只記、`enforce` 回 403）；`GRANT_ACTORS`（誰可以加額，沒設不檢查）。卡的種類用排隊器回報的 `card_class`（沒有就看卡號是不是 `TOOL-` 開頭）。
+
 ## 結果
 
 排隊器跑完會：

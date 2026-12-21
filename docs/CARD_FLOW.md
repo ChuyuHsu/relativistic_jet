@@ -285,6 +285,16 @@
 沿用：發 `approval_carried`（`reason=clean_merge`），照舊放行進自測，自測綠才合；看板記下新頭，合入稽核認它不告警。
 任一條不成立：發 `approval_void`（`reason=` not_ancestor／non_merge／not_main_merge／merge_conflict／tree_differs／git_error），照舊擋住不合、看板通知領卡的開發串重新送審。同一對（新頭、放行版本）只發一次。
 
+## 9.7 護欄檔閘門（GUARD-FILES；`policy.guard_gate`，預設關）
+
+護欄檔＝測試判讀、基準與期望值、名單與帳本、門檻、檢查工具、流程規則。清單與判斷在被測專案裡（8+9：`tools/jet/guard_files.json`、`tools/jet/classify.py`、`tools/jet/guard_files.py`）；分類指令在「主線的檢出」裡跑，卡改不到自己的裁判。
+
+- **排隊器**（`jet/sched_guard.py`，`policy.guard_gate: "mark"` 才開）：清單上每張卡（放行沒放行都算）分支頭一動就跑一次分類指令，多帶 `--base <main> --head <頭>`；結果記在 meta `gd:<分支>`，發 `card_class` 事件：`{commit, card_kind: general|tool|net, guard: true|false|null, files:[{path,group,why}], thresholds:[…], count}`。分類指令失敗、逾時、沒回 `guard` 欄＝`guard: null`（判不出來，當護欄卡）。主線上 `tools/jet/` 有變才全部重問，平常主線往前不重問。每輪最多問 6 張。只發事件，不改分支狀態、不退回、不動放行。觀測值 `obs_guard_cards`。
+- **看板**：`card_class` 記在 meta `card_class:<卡>`；護欄卡（`guard` 不是 false）寫一筆紀錄、通知審查串與管理者（`guard_card`）。`GET /api/cards`、`GET /api/cards/<id>` 每張卡多一欄 `guard`（沒回報過是 null）；`GET /api/cards?guard=1` 只回護欄卡（每天一頁用）。
+- **簽核**：`POST /api/cards/<id>/guard-sign {actor, commit}`，只對排隊器回報的那個版本有效，簽的人不能是領卡的人；設了 `GUARD_SIGNERS`（逗號分隔）就只收名單上的名字。名字是自己填的：每個角色一把鑰匙上線之前，這一步留紀錄、擋不住冒簽。
+- **擋的開關**（看板環境變數 `GUARD_GATE=block`，預設不設＝只標示）：`/api/queue/desired` 只在「排隊器回報過這個放行版本沒碰護欄檔」或「這個版本有人簽過」時才帶 `approved_sha`；沒回報、判不出來、碰了沒簽都不帶（排隊器當成還沒放行）。已知限制：放行後乾淨併 main 沿用放行（9.6）的新頭在這個模式下要等排隊器回報新頭才放。
+- **免放行**（看板環境變數 `AUTO_APPROVE_UNGUARDED=1`，預設不設；接 TOOL-JET-NO-APPROVE）：送審的完整 hash＝排隊器回報的版本、`guard === false`、種類在 `AUTO_APPROVE_KINDS`（預設 `general`）→ 看板自己放行，`approved_by` 記 `auto:unguarded`。其餘（護欄卡、工具卡、聯機卡、判不出來）照舊等人放行。排隊器端不用改：它照舊只認清單上的 `approved_sha`。
+
 ## 10. 純文件的卡
 
 走同一條線。審查通過後，排隊器判定是純文件就不測，直接合併：看板上會從審查通過自測中直接變成已合併。有父卡的純文件卡，要等父卡合併了才合。

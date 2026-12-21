@@ -20,7 +20,7 @@ NOTIFY_KINDS = ("rejected", "conflict", "halted", "queue_error")   # 要人處�
 MACHINE_KINDS = ("pushed", "tested_green", "tested_red", "queued", "merged", "approved", "revoked",
                  "superseded", "parent_blocked", "drop_checked", "selftest_started", "batch_started",
                  "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked",
-                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void")  # 給機器看的狀態變化
+                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class")  # 給機器看的狀態變化
 ALL_KINDS = NOTIFY_KINDS + MACHINE_KINDS
 KIND_TEXT = {
     "rejected": "被退回", "conflict": "跟 main 撞檔", "halted": "暫停待人處理", "queue_error": "排隊器出狀況",
@@ -210,6 +210,10 @@ def _enrich(con, r) -> Dict[str, Any]:
                 d = {"reason": d.get("detail")}
             if e["kind"] in ("conflict_early", "conflict_cleared"):
                 e["base"], e["files"], e["count"] = d.get("base"), d.get("files") or [], d.get("count") or 0
+            if e["kind"] == "card_class":                       # 護欄檔閘門：卡的種類與碰了哪些護欄檔
+                for k in ("guard", "files", "thresholds", "count"):
+                    e[k] = d.get(k)
+                e["card_kind"] = d.get("kind")
             if e["kind"] in ("approval_carried", "approval_void"):   # 舊放行沿用／作廢（TOOL-MERGE-DAG）：原因碼給看板
                 e["reason"], e["head"] = d.get("reason"), d.get("head")
                 d = {"reason": d.get("text") or d.get("reason")}

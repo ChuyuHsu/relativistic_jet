@@ -75,6 +75,60 @@ const ITEM_SOURCES = ['bg_gate', 'selftest', 'presubmit'];
 const itemView = r => ({ item: r.item || '', result_name: r.result_name || '', dep_key: r.dep_key || '', branch: r.branch, commit_sha: r.commit_sha,
   status: r.status, source: r.source, job_id: r.job_id, created_at: r.created_at });
 
+// ---- 測試額度（TEST-QUOTA）：每張卡用了多少開發機時間（核心 × 秒），由看板加總；預設只記不擋 ----
+// 單屬於哪張卡：群組（submit_job.py 的 --group，預設就是卡號）對得到看板上的卡，或分支就是某張卡的分支。對不到卡的單（輪次、預熱、主線紅燈）不計入任何卡。
+// 開關與數字都在看板的環境變數（不在文件、不在遊戲 repo）：
+//   QUOTA_MODE=off｜record（預設，只記）｜enforce（超過就拒收）
+//   QUOTA_GENERAL_CORE_MIN（預設 10）、QUOTA_TOOL_CORE_MIN（預設 60）：一般與聯機卡／工具卡合入前的額度，核心分鐘
+//   QUOTA_WINDOW_DAYS（預設 14）：只加總這幾天內的單
+//   URGENT_ACTORS：逗號分隔，只有這些名字的單可以用 urgent；沒設就不檢查
+//   GRANT_ACTORS：逗號分隔，只有這些名字可以加額；沒設就誰都可以（名字是自己填的，等每個角色一把鑰匙上線才擋得住）
+const QUOTA_MODES = ['off', 'record', 'enforce'];
+const QUOTA_DEFAULT = { general: 10, tool: 60, window_days: 14 };
+const GRANT_KEY = id => `quota_grant:${id}`;
+const envNum = (v, d) => (v != null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0) ? Number(v) : d;
+const envList = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+export const quotaCfg = env => ({
+  mode: QUOTA_MODES.includes(env.QUOTA_MODE) ? env.QUOTA_MODE : 'record',
+  general: envNum(env.QUOTA_GENERAL_CORE_MIN, QUOTA_DEFAULT.general), tool: envNum(env.QUOTA_TOOL_CORE_MIN, QUOTA_DEFAULT.tool),
+  windowS: envNum(env.QUOTA_WINDOW_DAYS, QUOTA_DEFAULT.window_days) * 86400,
+  urgent: envList(env.URGENT_ACTORS), granters: envList(env.GRANT_ACTORS),
+});
+const parse = v => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+const r1 = x => Math.round(x * 10) / 10;
+// 一張單用掉的核心秒：跑完的用排隊器回報的秒數（沒有就用起訖時間）；在跑的算到現在；還在排的算預估（pending）。
+// 回 [used, pending, measured]；跑完卻沒有秒數也沒有起訖時間＝沒量到（measured=false），用預估秒數頂著算，不當 0。
+export function jobCoreSeconds(row, t) {
+  const cores = Number(row.cores) || 1, est = Number(row.est) || 0;
+  if (row.status === 'queued' || row.status === 'accepted') return [0, cores * est, true];
+  if (row.status === 'running') return [cores * Math.max(0, t - (Number(row.started_at) || t)), 0, true];
+  if (row.status === 'cancelled' && !row.started_at) return [0, 0, true];
+  const secs = row.secs != null && Number.isFinite(Number(row.secs)) ? Number(row.secs)
+    : (row.started_at && row.finished_at ? Math.max(0, row.finished_at - row.started_at) : null);
+  return secs == null ? [cores * est, 0, false] : [cores * secs, 0, true];
+}
+const USAGE_COLS = "id, status, started_at, finished_at, json_extract(spec,'$.cores') AS cores, json_extract(spec,'$.est_s') AS est, json_extract(result,'$.seconds') AS secs, json_extract(spec,'$.group') AS grp, branch";
+async function cardFor(db, group, branch) {
+  if (group) { const c = await db.prepare('SELECT * FROM cards WHERE id=? COLLATE NOCASE').bind(String(group)).first(); if (c) return c; }
+  if (branch) { const c = await db.prepare("SELECT * FROM cards WHERE branch=? AND status!='dropped' ORDER BY created_at DESC LIMIT 1").bind(String(branch)).first(); if (c) return c; }
+  return null;
+}
+// 這張卡的用量與額度。kind：排隊器回報過（card_class）就用它的，沒有就看卡號是不是 TOOL- 開頭。
+export async function cardUsage(db, env, card, t = now()) {
+  const cfg = quotaCfg(env);
+  const rows = (await db.prepare(`SELECT ${USAGE_COLS} FROM test_jobs WHERE created_at >= ? AND (json_extract(spec,'$.group') = ? COLLATE NOCASE OR (json_extract(spec,'$.group') IS NULL AND branch = ?))`)
+    .bind(t - cfg.windowS, card.id, card.branch || '').all()).results;
+  let used = 0, pending = 0, unmeasured = 0;
+  for (const r of rows) { const [u, p, ok] = jobCoreSeconds(r, t); used += u; pending += p; if (!ok) unmeasured++; }
+  const cls = parse((await db.prepare('SELECT value FROM meta WHERE key=?').bind(`card_class:${card.id}`).first())?.value);
+  const kind = cls && cls.kind ? String(cls.kind) : (/^TOOL-/i.test(card.id) ? 'tool' : 'general');
+  const grants = parse((await db.prepare('SELECT value FROM meta WHERE key=?').bind(GRANT_KEY(card.id)).first())?.value) || [];
+  const granted = grants.reduce((a, g) => a + (Number(g.core_min) || 0), 0);
+  const quota = (kind === 'tool' ? cfg.tool : cfg.general) + granted;
+  return { card: card.id, kind, jobs: rows.length, used_core_min: r1(used / 60), pending_core_min: r1(pending / 60), quota_core_min: quota, granted_core_min: granted,
+    unmeasured_jobs: unmeasured, over: (used + pending) / 60 > quota, mode: cfg.mode };
+}
+
 // 回 Response 或 null（不是測試單的路徑）
 export async function handleJobs(req, env, path, url) {
   const db = env.DB;
@@ -195,6 +249,56 @@ export async function handleJobs(req, env, path, url) {
     }
     return json({ items: page.map(itemView), next_before });
   }
+  if (path === '/api/usage' && req.method === 'GET') {   // 測試額度：?card=<卡號> 一張卡的用量；不帶 card 回最近 ?hours=（預設 24）各群組用量（每天一頁用）
+    if (!bearerIs(req, env.TOKEN, env.READ_TOKEN)) return json({ error: 'unauthorized' }, 401);
+    const t = now(), cfg = quotaCfg(env), cid = url.searchParams.get('card');
+    if (cid) {
+      const c = await db.prepare('SELECT * FROM cards WHERE id=? COLLATE NOCASE').bind(cid).first();
+      if (!c) return json({ error: 'not found' }, 404);
+      return json({ ...(await cardUsage(db, env, c, t)), grants: parse((await db.prepare('SELECT value FROM meta WHERE key=?').bind(GRANT_KEY(c.id)).first())?.value) || [] });
+    }
+    const hours = Math.max(1, Math.min(Number(url.searchParams.get('hours')) || 24, 24 * 14));
+    const rows = (await db.prepare(`SELECT ${USAGE_COLS} FROM test_jobs WHERE created_at >= ?`).bind(t - hours * 3600).all()).results;
+    const by = new Map(), byBranch = new Map();
+    for (const r of rows) {
+      let key = r.grp;
+      if (!key && r.branch) {   // 沒帶群組：分支是某張卡的分支就算那張卡的
+        if (!byBranch.has(r.branch)) byBranch.set(r.branch, (await cardFor(db, null, r.branch))?.id || null);
+        key = byBranch.get(r.branch);
+      }
+      key = key || '（沒有群組）';
+      const g = by.get(key) || { group: key, jobs: 0, used: 0, pending: 0, unmeasured: 0 };
+      const [u, p, ok] = jobCoreSeconds(r, t); g.jobs++; g.used += u; g.pending += p; if (!ok) g.unmeasured++;
+      by.set(key, g);
+    }
+    const groups = [];
+    for (const g of by.values()) {
+      const c = g.group === '（沒有群組）' ? null : await db.prepare('SELECT * FROM cards WHERE id=? COLLATE NOCASE').bind(g.group).first();
+      const u = c ? await cardUsage(db, env, c, t) : null;   // 額度比的是整張卡（視窗內全部），不是只有這幾個小時
+      groups.push({ group: g.group, card: c ? c.id : null, jobs: g.jobs, core_min: r1(g.used / 60), pending_core_min: r1(g.pending / 60), unmeasured_jobs: g.unmeasured,
+        card_total_core_min: u ? u.used_core_min : null, quota_core_min: u ? u.quota_core_min : null, over: u ? u.over : null });
+    }
+    groups.sort((a, b) => b.core_min - a.core_min);
+    const notes = parse((await db.prepare("SELECT value FROM meta WHERE key='quota_notes'").first())?.value) || [];
+    return json({ mode: cfg.mode, hours, quota: { general: cfg.general, tool: cfg.tool }, total_core_min: r1(groups.reduce((a, g) => a + g.core_min, 0)),
+      card_core_min: r1(groups.filter(g => g.card).reduce((a, g) => a + g.core_min, 0)), over: groups.filter(g => g.over).map(g => g.card), groups, notes: notes.filter(x => x.at >= t - hours * 3600) });
+  }
+  if (path === '/api/usage/grant' && req.method === 'POST') {   // 加額：{card, core_min, actor, reason}；記在卡的紀錄裡，每天一頁看得到
+    if (!bearerIs(req, env.TOKEN)) return json({ error: 'unauthorized' }, 401);
+    const b = await req.json().catch(() => ({}));
+    const actor = String(b.actor ?? '').trim(), reason = String(b.reason ?? '').trim().slice(0, 200), cfg = quotaCfg(env);
+    if (!actor || actor.toLowerCase() === 'unknown') return json({ error: 'actor 必填（誰加的）' }, 400);
+    if (!isNum(b.core_min, 1) || b.core_min > 6000) return json({ error: 'core_min 必填：1 到 6000 的數字（核心分鐘）' }, 400);
+    if (!reason) return json({ error: 'reason 必填：為什麼讀不出來、非跑不可' }, 400);
+    if (cfg.granters.length && !cfg.granters.includes(actor)) return json({ error: `只有 ${cfg.granters.join('、')} 可以加額` }, 403);
+    const c = b.card ? await db.prepare('SELECT * FROM cards WHERE id=? COLLATE NOCASE').bind(String(b.card)).first() : null;
+    if (!c) return json({ error: '找不到這張卡' }, 404);
+    const t = now(), list = parse((await db.prepare('SELECT value FROM meta WHERE key=?').bind(GRANT_KEY(c.id)).first())?.value) || [];
+    list.push({ core_min: b.core_min, actor, reason, at: t });
+    await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(GRANT_KEY(c.id), JSON.stringify(list.slice(-50)), t).run();
+    await db.prepare('INSERT INTO events(card_id,at,actor,note) VALUES(?,?,?,?)').bind(c.id, t, actor, `測試額度加 ${b.core_min} 核心分鐘：${reason}`).run();
+    return json({ ok: true, ...(await cardUsage(db, env, c, t)) });
+  }
   if (!path.startsWith('/api/jobs')) return null;
   const write = req.method !== 'GET';
   if (!(write ? bearerIs(req, env.TOKEN) : bearerIs(req, env.TOKEN, env.READ_TOKEN))) return json({ error: 'unauthorized' }, 401);
@@ -240,10 +344,38 @@ export async function handleJobs(req, env, path, url) {
     const [err, spec] = checkSpec(b);
     if (err) return json({ error: err }, 400);
     const t = now();
+    // 測試額度與優先權：預設只記不擋（QUOTA_MODE=record）。回應多帶 usage；超過額度、不該用 urgent 的單記一筆（卡的紀錄＋每天一頁）。
+    const qc = quotaCfg(env);
+    let usage = null, prio_note = null;
+    if (qc.mode !== 'off') {
+      const note = async (kind, text, cardId) => {
+        const list = parse((await db.prepare("SELECT value FROM meta WHERE key='quota_notes'").first())?.value) || [];
+        list.push({ at: t, kind, actor, card: cardId || null, text });
+        await db.prepare("INSERT INTO meta(key,value,updated_at) VALUES('quota_notes',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind(JSON.stringify(list.slice(-200)), t).run();
+        if (cardId) await db.prepare('INSERT INTO events(card_id,at,actor,note) VALUES(?,?,?,?)').bind(cardId, t, actor, text).run();
+      };
+      if (spec.prio === 'urgent' && qc.urgent.length && !qc.urgent.includes(actor)) {
+        prio_note = `urgent 只給 ${qc.urgent.join('、')} 的單用`;
+        if (qc.mode === 'enforce') return json({ error: prio_note + '；請改 normal' }, 403);
+        await note('urgent', `測試單優先權：${actor} 送了 urgent（${prio_note}；只記不擋）`, null);
+      }
+      const card = await cardFor(db, spec.group, b.branch);
+      if (card) {
+        usage = await cardUsage(db, env, card, t);
+        const want = usage.used_core_min + usage.pending_core_min + spec.cores * spec.est_s / 60;
+        usage.this_job_core_min = r1(spec.cores * spec.est_s / 60);
+        usage.over = want > usage.quota_core_min;
+        if (usage.over) {
+          const text = `測試額度：這張卡已用 ${usage.used_core_min}＋排隊中 ${usage.pending_core_min}＋這張單預估 ${usage.this_job_core_min}，超過額度 ${usage.quota_core_min} 核心分鐘`;
+          if (qc.mode === 'enforce') return json({ error: text + '。額度用完，先讀 log；真的非跑不可請 Opus High 加額（POST /api/usage/grant）', usage }, 409);
+          await note('over', text + '（只記不擋）', card.id);
+        }
+      } else usage = { card: null, mode: qc.mode, note: '這張單沒有對到卡（群組不是卡號、分支也不是卡的分支），不計入任何卡的額度' };
+    }
     const id = 'J' + t.toString(36) + Math.random().toString(36).slice(2, 7);
     await db.prepare("INSERT INTO test_jobs(id,branch,commit_sha,spec,actor,notify_thread,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)")
       .bind(id, b.branch || null, b.commit || null, JSON.stringify(spec), actor, b.notify_thread ? String(b.notify_thread) : null, t).run();
-    return json({ id, status: 'queued' }, 201);
+    return json({ id, status: 'queued', ...(usage ? { usage } : {}), ...(prio_note ? { prio_note } : {}) }, 201);
   }
   if (req.method === 'POST' && (m = path.match(/^\/api\/jobs\/([^/]+)\/cancel$/))) {
     const r = await db.prepare("UPDATE test_jobs SET status='cancelled', finished_at=? WHERE id=? AND status IN ('queued','accepted','running') RETURNING id").bind(now(), m[1]).all();

@@ -37,6 +37,7 @@ from .sched_batch import BatchMixin
 from .sched_relative import RelativeMixin
 from .sched_idle import IdleMixin
 from .sched_early import EarlyConflictMixin
+from .sched_guard import GuardMixin
 
 
 def make_pool(cfg):
@@ -66,7 +67,7 @@ def default_resources_ok(cfg, disk=None) -> bool:
     return True
 
 
-class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
+class Scheduler(SourceMixin, GuardMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
                 EarlyConflictMixin):
     def __init__(self, cfg, con, repo, executor, clock: Callable[[], float] = time.time,
                  resources_ok: Optional[Callable[[], bool]] = None,
@@ -478,6 +479,7 @@ class Scheduler(SourceMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, Bat
         if self.source is not None:
             self._apply_source_approvals()
             self._early_conflict_step()
+        self._guard_step()
         self._collect()
         self.leases.hold_prio = PRIOS["normal"] if self._loop_elevated_kinds() else None
         self.leases.step()

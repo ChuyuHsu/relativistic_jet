@@ -1,7 +1,7 @@
 // 任務卡服務：Cloudflare Worker + D1。env.DB 是 D1，env.TOKEN 是寫入權杖。
 import { bearerIs } from './auth.js';
 import { loadRoster, cleanRoster, reviewerThreads, reviewerFor, watchdog } from './watchdog.js';
-import { EARLY_KEY, loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
+import { EARLY_KEY, CLASS_KEY, SIGN_KEY, AUTO_ACTOR, autoApproveOk, readJson, loadRedirects, resolveThread, handleHook, notifyKids, autoFlush, outboxClaim, outboxAck, outboxRelease, outboxPending, outboxSignal, resultOf, stuckCheck, housekeeping } from './queue.js';
 import { stageOf, sameCommit, STAGES } from './stage.js';
 import { handleJobs } from './jobs.js';
 // 卡片自己只管前段與結局：open 空、claimed 已認領、merged 已合併、dropped 放棄；放行是卡片上的欄位（approved_*）。
@@ -114,6 +114,27 @@ async function log(db, id, actor, note) {
 }
 
 // 給排隊器定時拉：所有「已認領、有分支、還沒合入」的卡 = 排隊器該管的分支（已放棄、釋放的不在內）。出錯一律回非 200。
+// 護欄檔閘門：一次讀出所有卡的分類與簽核（meta），回 {cls: Map, sign: Map}
+async function guardMaps(db) {
+  const rows = (await db.prepare("SELECT key,value FROM meta WHERE key LIKE 'card_class:%' OR key LIKE 'guard_sign:%'").all()).results;
+  const cls = new Map(), sign = new Map();
+  for (const r of rows) { const v = readJson(r.value); if (!v) continue; if (r.key.startsWith('card_class:')) cls.set(r.key.slice(11), v); else sign.set(r.key.slice(11), v); }
+  return { cls, sign };
+}
+// 這張卡放行的版本過不過護欄檔閘門：沒碰護欄檔，或這個版本有人簽過
+function guardCleared(g, c) {
+  const k = g.cls.get(c.id), s = g.sign.get(c.id);
+  if (s && s.commit && sameCommit(String(s.commit), c.approved_commit)) return true;
+  return !!(k && k.commit && sameCommit(String(k.commit), c.approved_commit) && k.guard === false);
+}
+// 卡片上顯示的護欄資訊（沒有回報過回 null）
+function guardView(g, c) {
+  const k = g.cls.get(c.id);
+  if (!k) return null;
+  const s = g.sign.get(c.id);
+  const signed = s && s.commit && k.commit && sameCommit(String(s.commit), String(k.commit)) ? { by: s.actor, at: s.at } : null;
+  return { commit: k.commit, kind: k.kind ?? null, guard: k.guard === false ? false : k.guard === true ? true : null, count: k.count ?? 0, files: k.files || [], thresholds: k.thresholds || [], signed, at: k.at };
+}
 async function desired(req, env) {
   if (req.method !== 'GET') return json({ error: 'GET only' }, 405);
   if (!bearerIs(req, env.HOOK_TOKEN, env.READ_TOKEN, env.TOKEN)) return json({ error: 'unauthorized' }, 401);
@@ -131,12 +152,15 @@ async function desired(req, env) {
       for (const r of (await env.DB.prepare(`SELECT * FROM cards WHERE id IN (${ch.map(() => '?').join(',')})`).bind(...ch).all()).results) by.set(r.id, r);
     }
     const out = [];
+    // 護欄檔閘門擋的模式（GUARD_GATE=block，預設不擋）：放行的版本要嘛排隊器回報過「沒碰護欄檔」，要嘛有人對這個版本簽過護欄卡，才把放行交給排隊器；
+    // 還沒回報、判不出來、或碰了沒簽，一律先不給（排隊器當成還沒放行，照舊不合）。
+    const gate = env.GUARD_GATE === 'block' ? await guardMaps(env.DB) : null;
     for (const c of mine) {
       if (!(c.status === 'claimed' && c.branch && c.phase !== 'merged' && !c.dropping_at)) continue;
       const e = { branch: c.branch };
       const p = parentInfo(env, c, by);
       if (p) Object.assign(e, p);
-      if (c.approved_commit) e.approved_sha = c.approved_commit;
+      if (c.approved_commit && (!gate || guardCleared(gate, c))) e.approved_sha = c.approved_commit;
       e.retest = c.retest;
       e.priority = c.priority;   // 數字小的先（跟看板排序一致）；排隊器拿來排自測與批測順序
       out.push(e);
@@ -182,7 +206,7 @@ async function handleInner(req, env, ctx, gated = false) {
     return revGate(req, env, () => handleInner(req, env, ctx, true));
   }
   if (path === '/hooks/queue') return handleHook(req, env, ctx);
-  if (path === '/hooks/jobs' || path === '/api/queue/jobs' || path.startsWith('/api/jobs') || path === '/api/item-results') {   // 測試單（JET-JOBS）與逐項結果
+  if (path === '/hooks/jobs' || path === '/api/queue/jobs' || path.startsWith('/api/jobs') || path === '/api/item-results' || path.startsWith('/api/usage')) {   // 測試單（JET-JOBS）與逐項結果
     const r = await handleJobs(req, env, path, url);
     if (r) return r;
   }
@@ -247,6 +271,9 @@ async function handleInner(req, env, ctx, gated = false) {
     let out = (await withParent(db, rows.results.map(view), rows.results));
     if (want.length) { const w = new Set(want); out = out.filter(c => w.has(c.stage)); }
     else if (!all && !status) out = out.filter(c => c.stage !== 'merged' && c.stage !== 'dropped');
+    const gm = await guardMaps(db);   // 護欄檔閘門：每張卡帶 guard（種類、有沒有碰護欄檔、簽了沒）；沒回報過是 null
+    out = out.map(c => ({ ...c, guard: guardView(gm, c) }));
+    if (sp.get('guard') === '1') out = out.filter(c => c.guard && c.guard.guard !== false);   // ?guard=1 只回護欄卡（每天一頁用）
     return json(out);
   }
   if (path === '/api/roster' && req.method === 'GET') {   // 串名冊（審查串、開發串、傳令；總指揮維護、雲端串推上來）；沒有時回 null
@@ -301,7 +328,7 @@ async function handleInner(req, env, ctx, gated = false) {
     const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();
     if (!c) return json({ error: 'not found' }, 404);
     const ev = await db.prepare('SELECT at,actor,note FROM events WHERE card_id=? ORDER BY n').bind(m[1]).all();
-    return json({ ...(await withParent(db, [view(c)]))[0], events: ev.results });
+    return json({ ...(await withParent(db, [view(c)]))[0], guard: guardView(await guardMaps(db), c), events: ev.results });
   }
   const body = write ? await req.json().catch(() => ({})) : {};
   let actor = String(body.actor ?? '').trim();
@@ -323,6 +350,21 @@ async function handleInner(req, env, ctx, gated = false) {
       await db.prepare("INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind('progress_note:' + key, JSON.stringify({ text, actor }), now()).run();
       return json({ ok: true, key });
     }
+  }
+  // 護欄卡簽核（GUARD-FILES）：{actor, commit}。只對排隊器回報的那個版本有效；簽的人不能是領卡的人；
+  // 設了 GUARD_SIGNERS（逗號分隔的名字）就只收名單上的人。在每個角色一把鑰匙上線之前，名字是自己填的，這一步只留紀錄、擋不住冒簽。
+  if (req.method === 'POST' && (m = path.match(/^\/api\/cards\/([^/]+)\/guard-sign$/))) {
+    const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(m[1]).first();
+    if (!c) return json({ error: 'not found' }, 404);
+    const cls = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(CLASS_KEY(c.id)).first())?.value);
+    if (!cls || cls.guard === false) return json({ error: '這張卡沒有被標成護欄卡，不用簽' }, 409);
+    if (!HEX.test(String(body.commit || '')) || !sameCommit(String(body.commit), String(cls.commit))) return json({ error: `要簽的版本跟排隊器回報的版本不同（回報 ${String(cls.commit).slice(0, 12)}）` }, 409);
+    if (c.owner && actor === c.owner) return json({ error: '簽護欄卡的人不能是領卡的人' }, 409);
+    const signers = String(env.GUARD_SIGNERS || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (signers.length && !signers.includes(actor)) return json({ error: `只有 ${signers.join('、')} 可以簽護欄卡` }, 403);
+    await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(SIGN_KEY(c.id), JSON.stringify({ commit: String(cls.commit), actor, at: now() }), now()).run();
+    await log(db, c.id, actor, `簽護欄卡 ${String(cls.commit).slice(0, 12)}（${(cls.files || []).slice(0, 6).map(f => f.path).join('、')}）`);
+    return json({ ok: true, card: c.id, commit: cls.commit, signed_by: actor });
   }
   // ---- 卡片動作（轉移表見 docs/CARD_FLOW.md）。表外的動作一律 409 並回現在的 stage；同一動作重送結果一樣。----
   if (req.method === 'POST' && (m = path.match(/^\/api\/cards\/([^/]+)\/(submit|reject|approve|revoke|retest)$/))) {
@@ -362,6 +404,13 @@ async function handleInner(req, env, ctx, gated = false) {
       const ros = await loadRoster(db);       // 有名冊：只寄給卡號首字母對應的那條審查串（補位審查只由看門狗 30 分鐘時叫）；沒名冊用環境變數全寄
       const to = ros && ros.reviewers && ros.reviewers.length ? [reviewerFor(ros, c.id).thread] : reviewerThreads(env, ros);
       await notify(db, to, c, 'review_requested', String(body.commit).slice(0, 12) + prev);
+      // 免放行（AUTO_APPROVE_UNGUARDED=1，預設關）：排隊器已經回報過這個版本沒碰護欄檔，就由看板直接放行；還沒回報的等 card_class 事件到了再放（queue.js）。
+      const cls = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(CLASS_KEY(c.id)).first())?.value);
+      if (autoApproveOk(env, { ...c, submitted_commit: String(body.commit), approved_commit: null, rejected_reason: null }, cls)) {
+        const r = await db.prepare('UPDATE cards SET approved_commit=?,approved_by=?,approved_at=?,updated_at=? WHERE id=? AND submitted_commit=? AND approved_commit IS NULL AND rejected_reason IS NULL RETURNING id')
+          .bind(String(body.commit), AUTO_ACTOR, now(), now(), c.id, String(body.commit)).all();
+        if (r.results.length === 1) await log(db, c.id, AUTO_ACTOR, `免放行：沒碰護欄檔的${cls.kind}卡，看板自動放行 ${String(body.commit).slice(0, 12)}`);
+      }
       return done(`送審 ${String(body.commit).slice(0, 12)}`);
     }
     if (act === 'reject') {

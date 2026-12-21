@@ -13,7 +13,7 @@ const PHASE_OF = { pushed: 'pending', tested_green: 'selftest_green', tested_red
 // 需要人處理、要叫醒負責串的種類
 const ATTENTION = new Set(['tested_red', 'rejected', 'conflict', 'superseded']);   // → 領卡的開發者
 const ADMIN_KINDS = new Set(['halted', 'parent_blocked', 'queue_error']);        // → 管理者
-const KIND_TEXT = { job_done: '測試單跑完了', approval_void: '放行後又有新頭、不是乾淨併 main：放行不能沿用，請重新送審', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
+const KIND_TEXT = { job_done: '測試單跑完了', approval_void: '放行後又有新頭、不是乾淨併 main：放行不能沿用，請重新送審', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', guard_card: '這張卡碰了護欄檔（測試、門檻、名單、檢查工具、規則）：合入前請多一個人看這幾個檔', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
 
 // 一批事件在記憶體裡依序處理（卡片狀態用預載的副本，邊處理邊更新），所有寫入收成語句，最後用 D1 batch 一次送出
 // （每個事件的語句整組同進同出，不跨 batch 切開）：一批 50 筆只有幾次往返，一組失敗不會留下做一半的事件。
@@ -24,6 +24,20 @@ async function updateByIds(db, make, pre, ids) {
   return changes;
 }
 export const CARRY_KEY = id => `approval_carried:${id}`;   // meta 鍵：排隊器判定舊放行沿用到的新頭（{commit, approved, at}）；merged 稽核認它
+export const CLASS_KEY = id => `card_class:${id}`;   // meta 鍵：排隊器回報的卡種類與護欄檔（{commit, kind, guard:true|false|null, files, thresholds, count, at}）
+export const SIGN_KEY = id => `guard_sign:${id}`;    // meta 鍵：護欄卡的簽核（{commit, actor, at}）；只對那一個版本有效
+export const AUTO_ACTOR = 'auto:unguarded';          // 免放行時 approved_by 記的名字
+export const readJson = v => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+// 免放行（接 TOOL-JET-NO-APPROVE）：AUTO_APPROVE_UNGUARDED=1 才開（預設關）。條件全成立才由看板自己放行：
+// 送審的是完整 hash、還沒放行、沒被退回；排隊器回報的版本就是送審的版本、確定沒碰護欄檔（guard===false，判不出來不算）、種類在 AUTO_APPROVE_KINDS（預設 general）。
+export function autoApproveOk(env, card, cls) {
+  if (env.AUTO_APPROVE_UNGUARDED !== '1' || !card || !cls) return false;
+  if (card.status !== 'claimed' || !card.submitted_commit || card.approved_commit || card.rejected_reason) return false;
+  if (String(card.submitted_commit).length < 40 || !cls.commit || !sameCommit(String(cls.commit), String(card.submitted_commit))) return false;
+  if (cls.guard !== false) return false;
+  const kinds = String(env.AUTO_APPROVE_KINDS || 'general').split(',').map(x => x.trim()).filter(Boolean);
+  return kinds.includes(String(cls.kind || ''));
+}
 export const EARLY_KEY = id => `early_conflict:${id}`;   // meta 鍵：這張卡目前的提早撞檔（{commit, base, files, count, at}）；解除就刪
 const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
 
@@ -268,6 +282,31 @@ export async function handleHook(req, env, ctx) {
           post([...new Set([owner, ...(admins.length ? admins : [])])], card, 'drop_rejected', card.branch, why, rg);
         }
         return;
+      }
+      // 護欄檔閘門（GUARD-FILES）：排隊器回報這張卡的種類與有沒有碰護欄檔。只記在 meta、寫紀錄、通知審查串與管理者；不改卡片階段。
+      // guard 不是布林（分類壞了、沒量到）一律記 null，當護欄卡看待，不能當成「沒碰」。
+      if (kind === 'card_class') {
+        if (card.status !== 'claimed' || !e.commit) { stale++; return; }
+        const guard = e.guard === true ? true : e.guard === false ? false : null;
+        const files = (Array.isArray(e.files) ? e.files : []).slice(0, 20).map(f => ({ path: String((f && f.path) ?? f).slice(0, 200), group: String((f && f.group) || '').slice(0, 40), why: String((f && f.why) || '').slice(0, 80) }));
+        const thresholds = (Array.isArray(e.thresholds) ? e.thresholds : []).slice(0, 20).map(x => String(x).slice(0, 200));
+        const val = { commit: String(e.commit), kind: e.card_kind ? String(e.card_kind).slice(0, 20) : null, guard, files, thresholds, count: Number(e.count) || files.length, at: T };
+        const prev = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(CLASS_KEY(card.id)).first())?.value);
+        q('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at', CLASS_KEY(card.id), JSON.stringify(val), T);
+        const changed = !prev || prev.commit !== val.commit || prev.guard !== guard;
+        if (guard !== false && changed) {
+          const text = guard === null ? `護欄檔判不出來（當護欄卡處理）${detail ? `：${detail}` : ''}`
+            : `碰了 ${val.count} 個護欄檔：${files.slice(0, 6).map(f => f.path).join('、')}${thresholds.length ? `｜門檻：${thresholds.slice(0, 4).join('；')}` : ''}`;
+          logEv(card.id, `護欄卡 ${val.commit.slice(0, 12)}：${text}`.slice(0, 900));
+          const ros = await loadRoster(db);
+          const owners = [...new Set([...reviewerThreads(env, ros), ...admins])];
+          post(owners.length ? owners : [''], card, 'guard_card', branch, text.slice(0, 500));
+        } else if (guard === false && prev && prev.guard !== false) logEv(card.id, `這個版本 ${val.commit.slice(0, 12)} 沒碰護欄檔`);
+        if (autoApproveOk(env, card, val)) {
+          patch(card, { approved_commit: card.submitted_commit, approved_by: AUTO_ACTOR, approved_at: T, phase: null, phase_at: null, last_result: null, updated_at: T });
+          logEv(card.id, `免放行：沒碰護欄檔的${val.kind}卡，看板自動放行 ${String(card.submitted_commit).slice(0, 12)}`);
+        }
+        applied++; return;
       }
       // 提早撞檔（EARLY-CONFLICT）：排隊器對「還沒放行」的卡一推上來就試合。只記在 meta、寫紀錄、通知領卡的開發串；
       // 不改卡片階段、不動送審與放行。送審時（worker.js submit）同一個版本還撞著就拒收。卡已放行、已不在領卡中就不理。
