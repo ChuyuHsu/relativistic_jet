@@ -355,8 +355,12 @@ class Executor:
         if rc is not None:
             self._sweep(handle, signal.SIGKILL, wait_s=5.0)        # 領頭寫完檔走了，留下的孫行程一律清掉
             return self._finish(handle, None, rc=rc)
-        if not _cores.group_members(handle.pgid):                  # 群組沒了、又沒留下 exit.json（被 SIGKILL、或舊版啟動器）：不知道結果
-            return self._finish(handle, None, rc=-1)
+        if not _cores.group_members(handle.pgid):                  # 群組沒了：先重讀 exit.json（領頭可能在掃群組時剛寫完走掉）
+            rc = read_exit(handle.exit_path)
+            if rc is not None:
+                self._sweep(handle, signal.SIGKILL, wait_s=5.0)        # 跟上面同一路：掃掉留下的孫行程再照 rc 收
+                return self._finish(handle, None, rc=rc)
+            return self._finish(handle, None, rc=-1)                   # 還是沒有（被 SIGKILL、或舊版啟動器）：不知道結果
         if time.monotonic() >= handle.deadline:
             handle.cpu_s = _cores.group_cpu_seconds(handle.pgid)
             handle.overloaded = self._was_overloaded(handle, handle.cpu_s)

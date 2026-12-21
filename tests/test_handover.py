@@ -207,5 +207,39 @@ class Handover(E2E):
         self.assertGreaterEqual(self.con.execute("SELECT COUNT(*) FROM runs WHERE kind='selftest' AND branch='a'").fetchone()[0], 2)
 
 
+class AdoptExitRace(unittest.TestCase):
+    """TOOL-JET-ADOPT-EXIT-RACE：掃群組時領頭剛寫完 exit.json，不誤判 rc=-1。"""
+
+    def test_poll_adopted_exit_race(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        from jet.executor import Executor, Job
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rundir = os.path.join(tmp, "run")
+            os.makedirs(rundir)
+            log_path = os.path.join(rundir, "all.log")
+            report_path = os.path.join(rundir, "report.json")
+            with open(report_path, "w", encoding="utf-8") as f:
+                json.dump({"schema": 1, "items": [{"id": "x", "status": "pass"}]}, f)
+            job = Job(layer="selftest", workdir=tmp, cores=[0], timeout_s=60,
+                      report_path=report_path, log_path=log_path)
+            ex = Executor()
+            h = ex.adopt(job, pgid=9999999, remaining_s=60)   # 不存在的 pgid：_sweep 的 killpg 只會 ESRCH
+            exit_path = h.exit_path
+
+            def fake_group_members(pgid):
+                with open(exit_path, "w", encoding="utf-8") as f:
+                    json.dump({"rc": 0}, f)
+                return []
+
+            with patch("jet.executor._cores.group_members", fake_group_members):
+                result = ex.poll(h)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.exit_code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
