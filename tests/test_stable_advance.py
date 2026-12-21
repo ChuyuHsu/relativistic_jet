@@ -155,7 +155,8 @@ class StableAdvance(CF):
             pass
         j = FakeJob()
         j.head_sha, j.run_id = sha, 7
-        res = JobResult(status="fail", exit_code=0, failed_items=["ob_bot"],
+        # x_extra_red 只在 failed_items、不在 item_results：驗 _stable_summary 會用 failed_items 補上這一項
+        res = JobResult(status="fail", exit_code=0, failed_items=["ob_bot", "x_extra_red"],
                         item_results=[{"item": "j1", "result_name": "exp_flow:clear", "status": "pass"},
                                       {"item": "j2", "result_name": "ob_bot", "status": "fail"}])
         return j, res
@@ -166,14 +167,46 @@ class StableAdvance(CF):
         wf = {"mode": "direct_merge", "loop": {"enabled": True, "continuous": True}}
         s = self.mk_stable(workflow=wf)
         self.assertTrue(s._round_on())
+        # 閘門報告檔＋runs 列：讓 _on_baseline 真的讀到 summ（兩項紅的原行），不是空 dict
+        os.makedirs(self.cfg.state_dir, exist_ok=True)
+        rp_path = os.path.join(self.cfg.state_dir, "report7.json")
+        with open(rp_path, "w", encoding="utf-8") as f:
+            json.dump({"items": [{"id": "ob_bot", "status": "fail", "summary": "RESULT FAIL ob_bot 測的店已下架"},
+                                 {"id": "x_extra_red", "status": "fail", "summary": "RESULT FAIL x_extra_red 附加紅項原行"}]}, f)
+        self.con.execute("INSERT INTO runs(id,kind,layer,commit_sha,status,report_path) VALUES(7,'baseline','gate','m1','fail',?)", (rp_path,))
+        # spy 包住 _stable_step：記下 _stable_after_round 餵進去的實參，再照常呼叫原函式（stable_runner 照樣會被叫）
+        seen = []
+        orig_step = s._stable_step
+
+        def spy(sha, res, summ=None, run_id=None):
+            seen.append((sha, res, summ, run_id))
+            return orig_step(sha, res, summ, run_id)
+        s._stable_step = spy
         j, res = self._baseline_done("m1")
         s._on_baseline(j, res)                                    # 閘門完：還不判
         self.assertEqual(self.asked, [])
+        self.assertEqual(seen, [])
         pend = json.loads(store.get_meta(self.con, "stable_pending") or "null")
-        self.assertEqual((pend["sha"], pend["status"], pend["failed_items"], pend["run_id"]), ("m1", "fail", ["ob_bot"], 7))
+        self.assertEqual((pend["sha"], pend["status"], pend["failed_items"], pend["run_id"]), ("m1", "fail", ["ob_bot", "x_extra_red"], 7))
+        self.assertEqual(pend["item_results"], res.item_results)
+        self.assertEqual(pend["summ"], {"ob_bot": "RESULT FAIL ob_bot 測的店已下架", "x_extra_red": "RESULT FAIL x_extra_red 附加紅項原行"})
         s._round_finish({"sha": "m1", "started_at": self.t[0], "batch": 1})   # 摘要寫完：才判一次
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.asked[0][0], "m1")
+        # _stable_after_round 餵進 _stable_step 的五欄都與閘門完存下的一致（改壞任一欄這裡就紅）
+        self.assertEqual(len(seen), 1)
+        step_sha, step_res, step_summ, step_run = seen[0]
+        self.assertEqual(step_sha, "m1")
+        self.assertEqual((step_res.status, step_res.failed_items, step_res.item_results), ("fail", ["ob_bot", "x_extra_red"], res.item_results))
+        self.assertEqual(step_summ, pend["summ"])
+        self.assertEqual(step_run, 7)
+        # 再往下：_stable_summary 真的吃到這些欄位（item_results 兩項＋failed_items 補上 x_extra_red、原行來自 summ、finished／round 來自 status／run_id）
+        gate_summ = self.asked[0][2]
+        self.assertEqual((gate_summ["commit"], gate_summ["finished"], gate_summ["round"]), ("m1", True, "baseline#7"))
+        by = {i["item"]: i for i in gate_summ["items"]}
+        self.assertEqual(by["exp_flow:clear"], {"item": "exp_flow:clear", "status": "pass", "line": ""})
+        self.assertEqual(by["ob_bot"]["line"], "RESULT FAIL ob_bot 測的店已下架")
+        self.assertEqual(by["x_extra_red"], {"item": "x_extra_red", "status": "fail", "line": "RESULT FAIL x_extra_red 附加紅項原行"})
         self.assertEqual(store.get_meta(self.con, "stable_pending"), "")
 
     def test_stable_round_off_calls_immediately(self):
