@@ -113,6 +113,9 @@ class Config:
     loop_interval_s: int = 0          # 已測過的 main 距上次完成滿這麼久就再派一輪 baseline；0＝關（只在 main 變化／湊綠輪數時派）
     loop_extra: tuple = ()            # 背景加項（TOOL-BG-FULL-NET）：每筆 {kind, only:[工作名…], cores, timeout_s}；背景整輪對某個 main 頭跑完後對同一個頭各排一次，優先序固定 background、不升、不擋合入
     loop_max_stale_s: int = 7200      # 背景整輪距上次完成超過這麼久就升 normal 優先序（防餓死）；0＝關
+    loop_continuous: bool = False     # TOOL-ROUND-HEAVY：一輪接一輪（整輪＋該頭 extra 都完成、沒有待合卡就馬上用當下 main 頭開下一輪；同頭不重跑、不看 interval_s）
+    loop_force_after_cards: int = 0   # 一輪接一輪時：距上一輪開跑已合入 ≥N 張卡，下一個空檔一定開一輪（不再讓位給待合卡）；0＝關
+    loop_force_after_s: int = 0       # 同上，距上一輪開跑滿這麼多秒；0＝關
     nightly_at: str = ""              # 每日完整層時刻 "HH:MM"（本機時間）；空＝不跑。到點對 main 最新版跑 full 層一次，紅了只記錄、不擋 main、不二分
     nightly_cores: int = 0            # 完整層用的核數；0＝同 cores.batch_cores
     nightly_timeout_s: int = 0        # 完整層逾時；0＝同 limits 的批測逾時
@@ -309,6 +312,9 @@ def parse(d: dict) -> Config:
         loop_interval_s=int(((d.get("workflow") or {}).get("loop") or {}).get("interval_s", 0)),
         loop_max_stale_s=int(((d.get("workflow") or {}).get("loop") or {}).get("max_stale_s", 7200)),
         loop_extra=_parse_loop_extra(((d.get("workflow") or {}).get("loop") or {}).get("extra")),
+        loop_continuous=((d.get("workflow") or {}).get("loop") or {}).get("continuous", False),
+        loop_force_after_cards=int(((d.get("workflow") or {}).get("loop") or {}).get("force_after_cards", 0)),
+        loop_force_after_s=int(((d.get("workflow") or {}).get("loop") or {}).get("force_after_s", 0)),
         nightly_at=_nightly_at((((d.get("workflow") or {}).get("nightly") or {}).get("at", ""))),
         nightly_cores=int(((d.get("workflow") or {}).get("nightly") or {}).get("cores", 0)),
         nightly_timeout_s=int(((d.get("workflow") or {}).get("nightly") or {}).get("timeout_s", 0)),
@@ -492,6 +498,10 @@ def _validate(c: Config) -> None:
         raise ConfigError("workflow.loop.interval_s 必須是 ≥0 的數字（0＝關）")
     if isinstance(c.loop_max_stale_s, bool) or c.loop_max_stale_s < 0:
         raise ConfigError("workflow.loop.max_stale_s 必須是 ≥0 的數字（0＝關）")
+    if not isinstance(c.loop_continuous, bool):
+        raise ConfigError("workflow.loop.continuous 必須是 true 或 false")
+    if c.loop_force_after_cards < 0 or c.loop_force_after_s < 0:
+        raise ConfigError("workflow.loop.force_after_cards／force_after_s 必須 ≥0（0＝關）")
     if isinstance(c.drain_max_s, bool) or not isinstance(c.drain_max_s, (int, float)) or c.drain_max_s < 0:
         raise ConfigError("limits.drain_max_s 必須 ≥ 0（0＝一直等）")
     if not isinstance(c.handover, bool):
@@ -641,3 +651,8 @@ def _validate_loop_extra(extra) -> None:
             v = e.get(key)
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ConfigError(f"workflow.loop.extra[{k}].{key} 要是 ≥1 的整數")
+        for key in ("per_job", "enabled"):                 # TOOL-ROUND-HEAVY
+            if key in e and not isinstance(e[key], bool):
+                raise ConfigError(f"workflow.loop.extra[{k}].{key} 要是 true 或 false")
+        if "batch" in e and e["batch"] not in (1, 2):
+            raise ConfigError(f"workflow.loop.extra[{k}].batch 只能是 1 或 2")

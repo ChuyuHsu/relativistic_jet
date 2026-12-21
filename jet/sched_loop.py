@@ -378,6 +378,17 @@ class LoopMixin:
                 inflight.add(sha)
             return
         main = self.main
+        if self._round_on():
+            # TOOL-ROUND-HEAVY 一輪接一輪：同頭不重跑（不看 interval_s／湊綠輪數）；新頭在上一輪全部完成、沒有待合卡（或防餓死到）時馬上開
+            if store.get_meta(self.con, "loop_tested") != main and self._round_may_start(main):
+                if self._launch("baseline", "gate", main, cores, to, base_sha=main):
+                    self._round_started(main)
+                return
+            prev = self._wf_prev()
+            self._wf_status("green" if store.get_meta(self.con, "loop_green") == main else "idle", main_sha=main,
+                            last_run_at=prev.get("last_run_at"), last_result=prev.get("last_result"),
+                            failed_items=prev.get("failed_items", []))
+            return
         if (store.get_meta(self.con, "loop_tested") == main and store.get_meta(self.con, "loop_green") == main
                 and self.cfg.loop_rerun_green_until and self._loop_streak() < self.cfg.loop_rerun_green_until):
             store.set_meta(self.con, "loop_tested", "")          # 同一個 main 綠了但連續綠還不夠：再跑一輪（湊滿 N 輪停）
@@ -430,6 +441,10 @@ class LoopMixin:
             out.add("loopprobe")
         baseline_blocked_by_bisect = bool(bisect_st) and not (
             bisect_st.get("answered") and bisect_st.get("red_sha") != self.main)
+        if not baseline_blocked_by_bisect and "baseline" not in running and self._round_on():
+            if self._round_force_due():
+                out.add("baseline")       # TOOL-ROUND-HEAVY 防餓死：下一個空檔一定開一輪（暫停派新自測、等正在跑的讓出核）
+            return out
         if not baseline_blocked_by_bisect and "baseline" not in running and self._loop_baseline_due():
             rerun = bool(self.cfg.loop_rerun_green_until
                          and store.get_meta(self.con, "loop_tested") == self.main
@@ -752,7 +767,16 @@ class LoopMixin:
         store.set_meta(self.con, key, json.dumps(d, sort_keys=True))
 
     def _extra_specs(self) -> list:
-        return [e for e in (getattr(self.cfg, "loop_extra", ()) or ()) if e.get("enabled", True)]
+        """啟用的加項。per_job＝true 的一筆展開成每個工作名各一個（kind＝<kind>:<工作名>、group＝原 kind；TOOL-ROUND-HEAVY）。"""
+        out = []
+        for e in (getattr(self.cfg, "loop_extra", ()) or ()):
+            if not e.get("enabled", True):
+                continue
+            if e.get("per_job"):
+                out += [dict(e, kind=f"{e['kind']}:{n}", only=[n], group=e["kind"]) for n in e["only"]]
+            else:
+                out.append(dict(e, group=e["kind"]))
+        return out
 
     def _bg_extra_queue(self, sha) -> None:
         """背景整輪對 sha 跑完（綠紅都算）：每個加項對同一個頭排一次（已排過或開跑過的不重排）。"""
@@ -774,7 +798,8 @@ class LoopMixin:
     def _launch_extra(self, spec, sha, only) -> bool:
         """開一個背景加項工作（優先序 background、layer gate、{only}＝逗號串）；開不起來回 False。"""
         before = set(self.jobs)
-        if not self._launch("bgextra", "gate", sha, spec["cores"], spec["timeout_s"], base_sha=sha, head_sha=sha, only=only):
+        env = {"JET_ROUND_SHA": sha, "JET_ROUND_PREV_GREEN": store.get_meta(self.con, "round_green_sha") or ""}   # 輪次第二批 det 用
+        if not self._launch("bgextra", "gate", sha, spec["cores"], spec["timeout_s"], base_sha=sha, head_sha=sha, only=only, env=env):
             return False
         for rid in set(self.jobs) - before:
             self.jobs[rid].extra_kind = spec["kind"]
@@ -790,7 +815,7 @@ class LoopMixin:
         running = self._extra_running_kinds()
         changed = False
         for k, sha in sorted(pend.items()):
-            if k not in specs or sha != self.main:
+            if k not in specs or (sha != self.main and not self._round_on()):   # 一輪接一輪時舊頭只在排新頭時被蓋掉（_bg_extra_queue），不在換頭當下砍
                 log.info("BG_EXTRA_CANCEL kind=%s sha=%s main=%s", k, sha, self.main)
                 del pend[k]
                 changed = True
