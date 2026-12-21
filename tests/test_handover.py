@@ -98,6 +98,11 @@ class Handover(E2E):
         self.assertTrue(set(map(int, run["cores"].split(","))) <= self.s.pool.busy)   # 核池記帳接回來，不超賣
         os.kill(pg, 0)                                            # 測試還活著
         self.open_gate()
+        d = os.path.dirname(run["log_path"])                      # 等領頭寫好 exit.json 再收（同 test_finished_while_down）：單裡 poll 掃群組慢，先讀檔後掃群組會錯過而判 infra 重跑
+        end = time.time() + 20
+        while not os.path.exists(os.path.join(d, "exit.json")) and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(os.path.join(d, "exit.json")))
         self.tick_until(lambda: self.state("a") == "merged")
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM runs WHERE kind='selftest' AND branch='a'").fetchone()[0], 1)
         self.assertEqual(self.con.execute("SELECT status FROM runs WHERE id=?", (run["id"],)).fetchone()[0], "pass")

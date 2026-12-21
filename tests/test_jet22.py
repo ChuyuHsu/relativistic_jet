@@ -6,7 +6,7 @@ import time
 import unittest
 
 from jet import config, store
-from jet.cores import own_leftovers
+from jet.cores import default_baseline, own_leftovers
 from tests.test_scheduler import Base
 
 
@@ -15,6 +15,11 @@ class _Spawn:
         r = subprocess.run(["setsid", "sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], cwd=cwd, capture_output=True, text=True)
         self.pid = int(r.stdout.strip())
         time.sleep(0.2)
+        try:
+            # 子行程繼承本行程親和（看板單裡是租到的核，PID 1 親和的真子集），還原成基準才是「沒釘核」
+            os.sched_setaffinity(self.pid, default_baseline())
+        except (OSError, AttributeError):
+            pass
 
     def alive(self):
         try:
