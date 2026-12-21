@@ -13,7 +13,7 @@ const PHASE_OF = { pushed: 'pending', tested_green: 'selftest_green', tested_red
 // 需要人處理、要叫醒負責串的種類
 const ATTENTION = new Set(['tested_red', 'rejected', 'conflict', 'superseded']);   // → 領卡的開發者
 const ADMIN_KINDS = new Set(['halted', 'parent_blocked', 'queue_error']);        // → 管理者
-const KIND_TEXT = { job_done: '測試單跑完了', approval_void: '放行後又有新頭、不是乾淨併 main：放行不能沿用，請重新送審', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', guard_card: '這張卡碰了護欄檔（測試、門檻、名單、檢查工具、規則）：合入前請多一個人看這幾個檔', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
+const KIND_TEXT = { job_done: '測試單跑完了', approval_void: '放行後又有新頭、不是乾淨併 main：放行不能沿用，請重新送審', conflict_early: '還沒送審就撞檔了：先併新的 main（或前面的卡）解掉再送審', stable_advance: '穩定線（stable）', guard_card: '這張卡碰了護欄檔（測試、門檻、名單、檢查工具、規則）：合入前請多一個人看這幾個檔', watchdog_review: '送審太久沒人審', watchdog_dev: '開發串閒置，請領下一張卡', watchdog_nocard: '開發串閒置且看板沒卡可領', watchdog_replace: '開發串閒置超過 2 小時，請換串', drop_rejected: '放棄沒成立：這張卡還有改動不在 main 也不在接手的卡裡', drop_discarded: '卡被放棄，且仍有改動不在 main（事後請看一眼）',  parent_blocked: '父卡被放棄或不存在，子卡被擋住',  waiting_done: '接手卡已進 main，等待中的卡已結案',  loop_culprit: '背景循環在 main 上紅了，已 bisect 出兇手並自動開急修卡',  loop_triage: 'main 紅燈待判斷：請總指揮讀 diff 指出嫌疑分支',  superseded: '送審後內容又改了，要重新送審', stuck: '卡住沒動靜', review_requested: '送審待審', review_rejected: '審查退回，請修改後重新送審', tested_red: '自測紅', rejected: '被退回', conflict: '跟 main 撞檔', halted: '排隊器暫停待人處理', queue_error: '排隊器出狀況' };
 
 // 一批事件在記憶體裡依序處理（卡片狀態用預載的副本，邊處理邊更新），所有寫入收成語句，最後用 D1 batch 一次送出
 // （每個事件的語句整組同進同出，不跨 batch 切開）：一批 50 筆只有幾次往返，一組失敗不會留下做一半的事件。
@@ -26,6 +26,7 @@ async function updateByIds(db, make, pre, ids) {
 export const CARRY_KEY = id => `approval_carried:${id}`;   // meta 鍵：排隊器判定舊放行沿用到的新頭（{commit, approved, at}）；merged 稽核認它
 export const CLASS_KEY = id => `card_class:${id}`;   // meta 鍵：排隊器回報的卡種類與護欄檔（{commit, kind, guard:true|false|null, files, thresholds, count, at}）
 export const SIGN_KEY = id => `guard_sign:${id}`;    // meta 鍵：護欄卡的簽核（{commit, actor, at}）；只對那一個版本有效
+export const ACCEPT_KEY = id => `accepted:${id}`;    // meta 鍵：合入後驗收（{merge_sha, job, by:'round'|'review', actor, note, at}）；stable 閘門讀它
 export const AUTO_ACTOR = 'auto:unguarded';          // 免放行時 approved_by 記的名字
 export const readJson = v => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
 // 免放行（接 TOOL-JET-NO-APPROVE）：AUTO_APPROVE_UNGUARDED=1 才開（預設關）。條件全成立才由看板自己放行：
@@ -135,6 +136,35 @@ export async function handleHook(req, env, ctx) {
         const metrics = mt ? JSON.stringify({ items: num(mt.items), fps_avg: num(mt.fps_avg), fps_min: num(mt.fps_min), draw_calls_avg: num(mt.draw_calls_avg), draw_calls_max: num(mt.draw_calls_max), lowest_fps: rank(mt.lowest_fps), most_draw_calls: rank(mt.most_draw_calls) }) : null;
         q('INSERT INTO loop_perf(at,main_sha,kind,wall_s,cores,cpu_util,items,top,metrics,result) VALUES(?,?,?,?,?,?,?,?,?,?)', T, e.main_sha ? String(e.main_sha).slice(0, 40) : null, p.kind ? String(p.kind).slice(0, 40) : null, num(p.wall_s), num(p.cores), num(p.cpu_util ?? p.cpu_pct ?? p.cpu_percent ?? p.cpu), num(p.items), JSON.stringify(top), metrics, ['green', 'red', 'known_red'].includes(p.result) ? p.result : null);
         q('DELETE FROM loop_perf WHERE n NOT IN (SELECT n FROM loop_perf ORDER BY n DESC LIMIT 200)');
+        applied++; return;
+      }
+      // 穩定線自動前進（STABLE-ADVANCE）：排隊器每輪結束回報閘門的結論。整份記在 meta 'stable'（落後幾張、誰擋住、前進帳那一行）；
+      // 真的推了（pushed）或被拒（refused）才通知管理者，沒過（hold）與只印不推（would_push）不吵人。
+      // pushed 時把這一輪「登記項全綠」的卡記成驗收過（accepted_by=round）；已經有人工驗收的不蓋。
+      if (kind === 'stable_advance') {
+        const STATES = ['pushed', 'would_push', 'hold', 'refused'];
+        if (!STATES.includes(e.state) || !e.target) { stale++; hl(e, 'stable_advance 要帶 state 與 target'); return; }
+        const strs = (a, n) => (Array.isArray(a) ? a : []).slice(0, n).map(x => String(x).slice(0, 120));
+        const val = { state: e.state, target: String(e.target).slice(0, 40), stable_before: e.stable_before ? String(e.stable_before).slice(0, 40) : null,
+          refused: e.refused ? String(e.refused).slice(0, 40) : null, new_red: Number(e.new_red) || 0, unaccepted: Number(e.unaccepted) || 0,
+          lag_cards: Number(e.lag_cards) || 0, oldest_min: Number(e.oldest_min) || 0, blockers: strs(e.blockers, 60), round: e.round ? String(e.round).slice(0, 80) : null,
+          ledger_line: e.ledger_line ? String(e.ledger_line).slice(0, 300) : null, error: e.error ? String(e.error).slice(0, 300) : null, at: T };
+        q("INSERT INTO meta(key,value,updated_at) VALUES('stable',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", JSON.stringify(val), T);
+        if (e.state === 'pushed') {
+          for (const id of strs(e.auto_accepted, 60)) {
+            const c = await db.prepare('SELECT id FROM cards WHERE id=? COLLATE NOCASE').bind(id).first();
+            if (!c) continue;
+            const had = await db.prepare('SELECT 1 AS x FROM meta WHERE key=?').bind(ACCEPT_KEY(c.id)).first();
+            if (had) continue;
+            q('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?)', ACCEPT_KEY(c.id), JSON.stringify({ merge_sha: val.target, job: val.round, by: 'round', actor: 'queue', note: '輪次裡登記的目的項全綠', at: T }), T);
+            logEv(c.id, `驗收過（輪次 ${val.round || val.target.slice(0, 12)} 登記項全綠，自動記）`);
+          }
+          const list = readJson((await db.prepare("SELECT value FROM meta WHERE key='stable_ledger'").first())?.value) || [];
+          list.push({ at: T, target: val.target, line: val.ledger_line });
+          q("INSERT INTO meta(key,value,updated_at) VALUES('stable_ledger',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", JSON.stringify(list.slice(-100)), T);
+        }
+        if (e.state === 'pushed' || e.state === 'refused')
+          post(admins.length ? admins : [''], null, 'stable_advance', null, (e.state === 'pushed' ? `stable 快轉到 ${val.target.slice(0, 12)}｜${val.ledger_line || ''}` : `stable 沒推：${val.refused || val.error || ''}（目標 ${val.target.slice(0, 12)}）`).slice(0, 500));
         applied++; return;
       }
       if (kind === 'full_result') {   // 每晚（或發版前）完整層一輪的結果：{main_sha, started_at, finished_at, total, red:[{item,summary}], timeouts:[{item,summary}]}；留最近 14 次

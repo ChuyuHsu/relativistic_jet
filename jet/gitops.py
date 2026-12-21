@@ -87,6 +87,10 @@ class Repo(Protocol):
         推失敗而遠端 main 沒動時退避重試（見 GitRepo.PUSH_RETRY_DELAYS_S）；遠端已動不重試。"""
     def is_ancestor(self, a: str, b: str) -> bool:
         """a 是不是 b 的祖先（含相同）。復原時用來看批測的終點有沒有已經進了 main。"""
+    def branch_sha(self, branch: str) -> Optional[str]:
+        """遠端這條分支現在的頭；沒有這條分支回 None。"""
+    def push_branch_ff(self, sha: str, branch: str, expect: str) -> None:
+        """把遠端 branch 從 expect 快轉到 sha。不是快轉、遠端已經不是 expect 都丟 GitError。絕不 force。"""
     def delete_branch(self, name: str, expect_sha: str) -> None:
         """刪已合入的分支；sha 對不上就不刪。"""
 
@@ -782,6 +786,26 @@ class GitRepo:
         """推 main 重試前的等待；正式環境是 time.sleep，測試可注入假函式不用真等。"""
         fn = getattr(self, "push_retry_sleep", None) or time.sleep
         fn(seconds)
+
+    def branch_sha(self, branch: str) -> Optional[str]:
+        return self._remote_sha(branch)
+
+    def push_branch_ff(self, sha: str, branch: str, expect: str) -> None:
+        if branch == self.main:
+            raise GitError("push_branch_ff 不准用在主線（主線走 fast_forward_main）")
+        if not self._has(sha):
+            raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
+        cur = self._remote_sha(branch)
+        if cur != expect:
+            raise GitError(f"遠端 {branch} 已經是 {str(cur)[:12]}，不是預期的 {expect[:12]}")
+        if not self._has(expect):
+            self._git("fetch", "-q", "origin", f"refs/heads/{branch}", check=False)
+        if self._git("merge-base", "--is-ancestor", expect, sha, check=False).returncode != 0:
+            raise GitError(f"{sha[:12]} 不是 {branch} 現頭 {expect[:12]} 的後代，不是快轉")
+        # 不帶任何 force：就算中間被別人動過，非快轉會被遠端拒絕
+        r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{branch}", check=False)
+        if r.returncode != 0:
+            raise GitError(f"推 {branch} 失敗：{r.stderr.strip()[:300]}")
 
     def fast_forward_main(self, sha: str, expect_main: str) -> None:
         if not self._has(sha):

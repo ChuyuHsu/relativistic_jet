@@ -295,6 +295,18 @@
 - **擋的開關**（看板環境變數 `GUARD_GATE=block`，預設不設＝只標示）：`/api/queue/desired` 只在「排隊器回報過這個放行版本沒碰護欄檔」或「這個版本有人簽過」時才帶 `approved_sha`；沒回報、判不出來、碰了沒簽都不帶（排隊器當成還沒放行）。已知限制：放行後乾淨併 main 沿用放行（9.6）的新頭在這個模式下要等排隊器回報新頭才放。
 - **免放行**（看板環境變數 `AUTO_APPROVE_UNGUARDED=1`，預設不設；接 TOOL-JET-NO-APPROVE）：送審的完整 hash＝排隊器回報的版本、`guard === false`、種類在 `AUTO_APPROVE_KINDS`（預設 `general`）→ 看板自己放行，`approved_by` 記 `auto:unguarded`。其餘（護欄卡、工具卡、聯機卡、判不出來）照舊等人放行。排隊器端不用改：它照舊只認清單上的 `approved_sha`。
 
+## 9.8 穩定線自動前進（STABLE-ADVANCE；`policy.stable_advance`，預設 off）
+
+每輪背景測試（對 main 的整輪）結束，排隊器問被測專案的閘門指令（`commands.stable_gate`，8+9：`tools/dev/stable_gate.py check --stable {stable} --round {sha} --results {results} --json`），三個條件都成立（這一輪跑完、紅都在起跑名單內、區間的卡都驗收過）才把 `stable` 快轉到這一輪的提交。
+
+- **排隊器**（`jet/sched_stable.py`）：`_loop_result` 之後呼叫。把這一輪的逐項結果寫成摘要檔 `{commit, finished, round, items:[{item,status,line}]}`（逾時、機器問題的輪次 `finished=false`）交給閘門；閘門回的 JSON 只有 `ok === true` 才算過（沒回、回錯、指令壞掉一律不推）。
+  - `policy.stable_advance`：`off`（預設，什麼都不做）｜`dry`（照問照發事件，該推時只印 `STABLE_ADVANCE would_push=<sha>`）｜`push`（真的推）。`policy.stable_branch` 預設 `stable`，不准等於主線。
+  - 只快轉：遠端 stable 不是這一輪提交的祖先 → 印 `STABLE_ADVANCE refused=nonff`、不推；推用 `GitRepo.push_branch_ff`（先比遠端現頭、再比祖先、push 不帶任何 force；不准用在主線）。遠端沒有 stable 分支 → `refused=nostable`（第一次要人開）。
+  - 這一段出任何錯只記一筆 `queue_error`，不影響背景循環。
+  - 事件 `stable_advance`：`{state: pushed|would_push|hold|refused, target, stable_before, refused, new_red, unaccepted, lag_cards, oldest_min, blockers, round, auto_accepted, ledger_line, error}`；同一個結論不重發。觀測值 `obs_stable`；推的時候寫一筆 audit `stable-advance`。
+- **看板**：`stable_advance` 整份記在 meta `stable`，`GET /api/stable` 回現況與最近 20 筆前進帳。`pushed`、`refused` 通知管理者；`hold`、`would_push` 不通知。`pushed` 時把 `auto_accepted` 的卡記成驗收過（`accepted_by=round`），已有人工驗收的不蓋。
+- **驗收欄位**（取代手寫驗收帳）：`GET /api/cards`、`GET /api/cards/<id>` 每張卡多 `accepted_merge_sha`、`accepted_job`、`accepted_by`（`round`｜`review`｜null）、`accepted_at`。`POST /api/cards/<id>/accept {actor, job?, note?, merge_sha?}`：只收已合併的卡、記的人不能是領卡的人、`note` 與 `job` 至少一個，`accepted_by` 一律 `review`；`DELETE` 同路徑帶 `reason` 撤回。存在 meta `accepted:<卡>`，沒加資料表欄位。
+
 ## 10. 純文件的卡
 
 走同一條線。審查通過後，排隊器判定是純文件就不測，直接合併：看板上會從審查通過自測中直接變成已合併。有父卡的純文件卡，要等父卡合併了才合。

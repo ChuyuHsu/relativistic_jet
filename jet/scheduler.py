@@ -38,6 +38,7 @@ from .sched_relative import RelativeMixin
 from .sched_idle import IdleMixin
 from .sched_early import EarlyConflictMixin
 from .sched_guard import GuardMixin
+from .sched_stable import StableMixin
 
 
 def make_pool(cfg):
@@ -67,7 +68,7 @@ def default_resources_ok(cfg, disk=None) -> bool:
     return True
 
 
-class Scheduler(SourceMixin, GuardMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
+class Scheduler(SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
                 EarlyConflictMixin):
     def __init__(self, cfg, con, repo, executor, clock: Callable[[], float] = time.time,
                  resources_ok: Optional[Callable[[], bool]] = None,
@@ -1233,6 +1234,7 @@ class Scheduler(SourceMixin, GuardMixin, DropMixin, SelftestMixin, LoopMixin, Do
             except Exception:
                 summ = {}
             self._loop_result(j.head_sha, res, summ)
+            self._stable_step(j.head_sha, res, summ, getattr(j, "run_id", None))
         self._set_baseline_all(j.head_sha, set(res.failed_items))
 
     def _ancestor_unproven(self, name) -> bool:

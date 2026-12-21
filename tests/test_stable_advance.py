@@ -1,0 +1,197 @@
+"""穩定線自動前進（jet/sched_stable.py，TOOL-STABLE-ADVANCE）：每輪結束問閘門，ok 才快轉 stable；預設關、只快轉、絕不 force。"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from jet import config, notify, store
+from jet.executor import JobResult
+from jet.gitops import GitError, GitRepo
+from tests.test_cardflow import CF
+
+OK = {"ok": True, "new_red": 0, "unaccepted": 0, "behind": {"cards": 2, "oldest_min": 30}, "round": "baseline#7",
+      "auto_accepted": ["FIX-A"], "ledger_line": "12-21 12:00 abc baseline#7 FIX-A、FIX-B", "c2": {"outside": []}, "c3": {"blocked": []}}
+HOLD = {"ok": False, "new_red": 1, "unaccepted": 1, "behind": {"cards": 3, "oldest_min": 200},
+        "c2": {"outside": ["exp_flow:perf"]}, "c3": {"blocked": ["GB-EYES"]}}
+
+
+class StableAdvance(CF):
+    def mk_stable(self, mode="push", gate=OK, stable="s0", ancestor=True):
+        s = self.mk(policy={"stable_advance": mode}, commands={"test": ["t"], "stable_gate": ["gate", "{sha}", "{stable}", "{results}"]})
+        self.asked, self.pushed = [], []
+        self.remote_stable = [stable]
+
+        def runner(sha, cur, summary):
+            self.asked.append((sha, cur, summary))
+            return gate(sha, cur, summary) if callable(gate) else gate
+        s.stable_runner = runner
+        self.repo.branch_sha = lambda b: self.remote_stable[0]
+        self.repo.is_ancestor = lambda a, b: ancestor
+
+        def push(sha, branch, expect):
+            if self.remote_stable[0] != expect:
+                raise GitError("遠端已動")
+            self.pushed.append((sha, branch, expect))
+            self.remote_stable[0] = sha
+        self.repo.push_branch_ff = push
+        return s
+
+    def round(self, sha="m1", status="fail", failed=("ob_bot",), run_id=7):
+        res = JobResult(status=status, exit_code=0, failed_items=list(failed),
+                        item_results=[{"item": "j1", "result_name": "exp_flow:clear", "status": "pass"},
+                                      {"item": "j2", "result_name": "ob_bot", "status": "fail"}])
+        self.s._stable_step(sha, res, {"ob_bot": "RESULT FAIL ob_bot 測的店已下架"}, run_id)
+
+    def ev(self):
+        return [json.loads(e["detail"]) for e in self.events("stable_advance")]
+
+    def test_off_by_default_does_nothing(self):
+        self.mk_stable(mode="off")
+        self.round()
+        self.assertEqual((self.asked, self.pushed, self.ev()), ([], [], []))
+        self.assertEqual(config.parse({"git": {"remote": "x"}, "paths": {"state_dir": "s"}, "cores": {"pool": "0-3"},
+                                       "commands": {"test": ["t"]}}).stable_advance, "off")
+
+    def test_ok_fast_forwards_and_reports(self):
+        """目的：閘門說 ok 就把 stable 快轉到這一輪的提交，事件帶前進帳那一行與自動驗收的卡。"""
+        self.mk_stable()
+        self.round("m1")
+        self.assertEqual(self.pushed, [("m1", "stable", "s0")])
+        e = self.ev()
+        self.assertEqual(len(e), 1)
+        self.assertEqual((e[0]["state"], e[0]["target"], e[0]["stable_before"]), ("pushed", "m1", "s0"))
+        self.assertIn("FIX-A", e[0]["ledger_line"])
+        self.assertEqual(e[0]["auto_accepted"], ["FIX-A"])
+        self.assertTrue(self.con.execute("SELECT 1 FROM audit WHERE action='stable-advance'").fetchone())
+
+    def test_summary_given_to_gate_has_items_and_failed_lines(self):
+        self.mk_stable()
+        self.round("m1")
+        sha, cur, summ = self.asked[0]
+        self.assertEqual((sha, cur, summ["commit"], summ["finished"], summ["round"]), ("m1", "s0", "m1", True, "baseline#7"))
+        by = {i["item"]: i for i in summ["items"]}
+        self.assertEqual(by["exp_flow:clear"]["status"], "pass")
+        self.assertEqual(by["ob_bot"]["status"], "fail")
+        self.assertIn("已下架", by["ob_bot"]["line"])
+
+    def test_hold_does_not_push_and_names_blockers(self):
+        self.mk_stable(gate=HOLD)
+        self.round("m1")
+        self.assertEqual(self.pushed, [])
+        e = self.ev()[0]
+        self.assertEqual((e["state"], e["new_red"], e["unaccepted"], e["lag_cards"]), ("hold", 1, 1, 3))
+        self.assertEqual(e["blockers"], ["GB-EYES", "exp_flow:perf"])
+
+    def test_nonff_refused(self):
+        self.mk_stable(ancestor=False)
+        with self.assertLogs("jet", level="WARNING") as cm:
+            self.round("m1")
+        self.assertEqual(self.pushed, [])
+        self.assertTrue(any("STABLE_ADVANCE refused=nonff" in ln for ln in cm.output))
+        self.assertEqual((self.ev()[0]["state"], self.ev()[0]["refused"]), ("refused", "nonff"))
+
+    def test_dry_mode_only_says_what_it_would_push(self):
+        self.mk_stable(mode="dry")
+        self.round("m1")
+        self.assertEqual(self.pushed, [])
+        self.assertEqual(self.ev()[0]["state"], "would_push")
+
+    def test_unfinished_round_is_passed_as_not_finished(self):
+        self.mk_stable(gate=lambda sha, cur, summ: dict(OK, ok=summ["finished"]))
+        self.round("m1", status="timeout")
+        self.assertEqual(self.pushed, [])
+        self.assertFalse(self.asked[0][2]["finished"])
+
+    def test_gate_error_or_missing_ok_never_pushes(self):
+        """沒量到不算過：閘門沒回 ok、回的不是 True、整個壞掉，都不推。"""
+        for gate in ({}, {"ok": "yes"}, {"ok": 1}, {"error": "壞了"}):
+            self.mk_stable(gate=gate)
+            self.round("m1")
+            self.assertEqual(self.pushed, [], gate)
+            self.assertEqual(self.ev()[0]["state"], "hold")
+
+        def boom(sha, cur, summ):
+            raise RuntimeError("閘門炸了")
+        self.mk_stable(gate=boom)
+        self.round("m1")                                        # 不丟例外、不推
+        self.assertEqual(self.pushed, [])
+
+    def test_no_stable_branch_refused(self):
+        self.mk_stable(stable=None)
+        self.round("m1")
+        self.assertEqual((self.pushed, self.ev()[0]["refused"]), ([], "nostable"))
+
+    def test_same_verdict_not_emitted_twice_and_already_there_is_noop(self):
+        self.mk_stable(gate=HOLD)
+        self.round("m1"); self.round("m1")
+        self.assertEqual(len(self.ev()), 1)
+        self.mk_stable(stable="m1")
+        self.round("m1")
+        self.assertEqual((self.asked, self.pushed), ([], []))
+
+    def test_payload_fields(self):
+        self.mk_stable()
+        self.round("m1")
+        p = notify._enrich(self.con, self.events("stable_advance")[0])
+        self.assertEqual((p["state"], p["target"], p["lag_cards"]), ("pushed", "m1", 2))
+
+    def test_config_validation(self):
+        base = {"git": {"remote": "x"}, "paths": {"state_dir": "s"}, "cores": {"pool": "0-3"}, "commands": {"test": ["t"]}}
+        with self.assertRaises(config.ConfigError):
+            config.parse(dict(base, policy={"stable_advance": "push"}))             # 沒設閘門指令
+        with self.assertRaises(config.ConfigError):
+            config.parse(dict(base, policy={"stable_advance": "force"}))
+        with self.assertRaises(config.ConfigError):
+            config.parse(dict(base, policy={"stable_branch": "main"}))
+
+
+class RealGit(unittest.TestCase):
+    """真的 git：只快轉。印 SG_PUSH 給驗收表讀。"""
+
+    def git(self, cwd, *a):
+        return subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t"] + list(a),
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_ff_pushes_and_nonff_is_refused(self):
+        d = tempfile.mkdtemp()
+        origin, work = os.path.join(d, "origin.git"), os.path.join(d, "w")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, work], check=True, capture_output=True)
+        self.git(work, "checkout", "-q", "-b", "main")
+        open(os.path.join(work, "a"), "w").write("1")
+        self.git(work, "add", "-A"); self.git(work, "commit", "-q", "-m", "c1")
+        c1 = self.git(work, "rev-parse", "HEAD")
+        open(os.path.join(work, "a"), "w").write("2")
+        self.git(work, "commit", "-q", "-am", "c2")
+        c2 = self.git(work, "rev-parse", "HEAD")
+        self.git(work, "push", "-q", "origin", "main", f"{c1}:refs/heads/stable")
+        self.git(work, "checkout", "-q", "-b", "side", c1)
+        open(os.path.join(work, "b"), "w").write("x")
+        self.git(work, "add", "-A"); self.git(work, "commit", "-q", "-m", "side")
+        side = self.git(work, "rev-parse", "HEAD")
+        self.git(work, "push", "-q", "origin", "side")
+        repo = GitRepo(origin, os.path.join(d, "jetwork"), main="main", branch_patterns=["side"])
+        repo.sync() if hasattr(repo, "sync") else None
+        if hasattr(repo, "fetch"):
+            repo.fetch()
+        self.assertEqual(repo.branch_sha("stable"), c1)
+        repo.push_branch_ff(c2, "stable", c1)                       # 快轉：推得上
+        ff = repo.branch_sha("stable") == c2
+        refused = 0
+        try:
+            repo.push_branch_ff(side, "stable", c2)                 # side 不是 c2 的後代：不推
+        except GitError:
+            refused = 1
+        with self.assertRaises(GitError):
+            repo.push_branch_ff(c2, "stable", c1)                   # 遠端已經不是預期的頭
+        with self.assertRaises(GitError):
+            repo.push_branch_ff(c2, "main", c2)                     # 不准拿來推主線
+        self.assertEqual(repo.branch_sha("stable"), c2)
+        print(f"\nSG_PUSH ff={1 if ff else 0} nonff_refused={refused}")
+        self.assertTrue(ff and refused == 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
