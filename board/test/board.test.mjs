@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { handle } from '../src/worker.js';
 
 import { fakeD1 } from './faked1.mjs';
@@ -83,4 +84,186 @@ test('通用匯入：略過重複與不合法', async () => {
   const e = env();
   const r = await (await call(e, 'POST', '/api/import', { cards: [{ id: 'a', title: 'A', status: 'claimed' }, { id: 'a', title: 'A2' }, { title: 'x' }, { id: 'b', title: 'B', status: 'zzz' }] })).json();
   assert.deepEqual(r, { added: 1, skipped: 3 });
+});
+
+// TOOL-BOARD-DOC-MERGED-CLAIM：純文件卡收 merged＋審查認領欄
+const SHA40 = '0123456789abcdef0123456789abcdef01234567';
+const SHA40B = 'fedcba9876543210fedcba9876543210fedcba98';
+const getCardBdm = async (e, id) => (await call(e, 'GET', `/api/cards/${id}`)).json();
+async function reviewingCard(e, id, owner = 'dev-a') {
+  await mk(e, id);
+  await call(e, 'POST', '/api/claim', { id, owner });
+  const sub = await call(e, 'POST', `/api/cards/${id}/submit`, { commit: SHA40, actor: owner });
+  assert.equal(sub.status, 200);
+  const c = await getCardBdm(e, id);
+  assert.equal(c.stage, 'reviewing');
+  return c;
+}
+
+test('BDM 純文件卡：無分支 open／claimed 加 40 碼 hash 收 merged；有分支 409、壞 hash 400、審查中 409', async () => {
+  const e = env();
+  await mk(e, 'docopen');
+  assert.equal((await call(e, 'PATCH', '/api/cards/docopen', { status: 'merged', merged_commit: 'xyz', actor: 'OpusHigh' })).status, 400);
+  assert.equal((await call(e, 'PATCH', '/api/cards/docopen', { status: 'merged', merged_commit: 'abc1234', actor: 'OpusHigh' })).status, 400);
+  const ok = await call(e, 'PATCH', '/api/cards/docopen', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' });
+  assert.equal(ok.status, 200);
+  const okBody = await ok.json();
+  assert.deepEqual([okBody.status, okBody.phase, okBody.stage], ['merged', 'merged', 'merged']);
+  const evNotes = (await getCardBdm(e, 'docopen')).events.map(x => x.note).join('\n');
+  assert.match(evNotes, new RegExp(`純文件直推 main ${SHA40.slice(0, 9)}`));
+  const mergedList = await (await call(e, 'GET', '/api/cards?stage=merged')).json();
+  assert.ok(mergedList.some(c => c.id === 'docopen'));
+  assert.equal((await call(e, 'PATCH', '/api/cards/docopen', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' })).status, 409);   // 已 merged 再收也 409
+  await call(e, 'POST', '/api/import', { cards: [{ id: 'docclaimed', title: '純文件卡', status: 'claimed' }] });
+  const ok2 = await call(e, 'PATCH', '/api/cards/docclaimed', { status: 'merged', merged_commit: SHA40B, actor: 'coordinator' });
+  assert.equal(ok2.status, 200);
+  assert.equal((await ok2.json()).stage, 'merged');
+  console.log('BDM doc_merged=ok');
+  await mk(e, 'branched');
+  await call(e, 'POST', '/api/claim', { id: 'branched', owner: 'A' });
+  const br = await call(e, 'PATCH', '/api/cards/branched', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' });
+  assert.equal(br.status, 409);
+  assert.match((await br.json()).error, /有分支的卡由排隊器收 merged/);
+  console.log(`BDM branch_merged=${br.status}`);
+  await call(e, 'POST', '/api/import', { cards: [{ id: 'docrev', title: '審查中卡', status: 'claimed' }] });
+  assert.equal((await call(e, 'POST', '/api/cards/docrev/submit', { commit: SHA40, actor: 'dev-a' })).status, 200);
+  assert.equal((await getCardBdm(e, 'docrev')).stage, 'reviewing');
+  assert.equal((await call(e, 'PATCH', '/api/cards/docrev', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' })).status, 409);
+});
+
+test('BDM 審查認領：空欄認領、同人再認領、別人搶 409 帶認領人與分鐘、別人放手 409、本人放手、放行清空', async () => {
+  const e = env();
+  const c = await reviewingCard(e, 'rev1');
+  assert.deepEqual([c.reviewer, c.reviewer_at, c.reviewer_unclaimed], [null, null, true]);
+  const list = await (await call(e, 'GET', '/api/cards?stage=reviewing')).json();
+  const inList = list.find(x => x.id === 'rev1');
+  assert.deepEqual([inList.reviewer, inList.reviewer_unclaimed], [null, true]);
+  const claim1 = await call(e, 'PATCH', '/api/cards/rev1', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' });
+  assert.equal(claim1.status, 200);
+  const c1 = await claim1.json();
+  assert.equal(c1.reviewer, 'OpenCode-Session4');
+  assert.ok(c1.reviewer_at > 0);
+  assert.equal(c1.reviewer_unclaimed, false);
+  assert.match((await getCardBdm(e, 'rev1')).events.map(x => x.note).join('\n'), /認領審查 OpenCode-Session4/);
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev1', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);   // 同一個人再認領也行
+  const steal = await call(e, 'PATCH', '/api/cards/rev1', { reviewer: '審查串X', actor: '審查串X' });
+  assert.equal(steal.status, 409);
+  const stealBody = await steal.json();
+  assert.match(stealBody.error, /OpenCode-Session4/);
+  assert.match(stealBody.error, /認領 \d+ 分鐘/);
+  // 裁定1：別人（非本人、非 OpusHigh／協調者）放手回 409 且欄位未被清；本人放手成功（BDM claim=ok 多這一步才印）
+  const relOther = await call(e, 'PATCH', '/api/cards/rev1', { reviewer: null, actor: '路人' });
+  assert.equal(relOther.status, 409);
+  const relOtherBody = await relOther.json();
+  assert.match(relOtherBody.error, /OpenCode-Session4/);
+  assert.match(relOtherBody.error, /認領 \d+ 分鐘/);
+  assert.equal((await getCardBdm(e, 'rev1')).reviewer, 'OpenCode-Session4');
+  const relSelf = await call(e, 'PATCH', '/api/cards/rev1', { reviewer: null, actor: 'OpenCode-Session4' });
+  assert.equal(relSelf.status, 200);
+  assert.deepEqual([(await relSelf.json()).reviewer, (await getCardBdm(e, 'rev1')).reviewer_unclaimed], [null, true]);
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev1', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);   // 再認領回去，給下面的放行清空驗
+  const ap = await call(e, 'POST', '/api/cards/rev1/approve', { commit: SHA40, actor: 'rev-b' });
+  assert.equal(ap.status, 200);
+  const after = await ap.json();
+  assert.deepEqual([after.stage, after.reviewer, after.reviewer_at], ['selftesting', null, null]);
+  console.log('BDM claim=ok');
+});
+
+test('BDM 審查認領：OpusHigh／協調者設定／名冊總指揮可覆蓋；放手、退回與重送清空、非審查中 409、progress 頁標示', async () => {
+  const e = { ...env(), GRANT_ACTORS: 'boss-coord' };
+  await reviewingCard(e, 'rev2');
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const ov1 = await call(e, 'PATCH', '/api/cards/rev2', { reviewer: 'OpenCode-Session9', actor: 'OpusHigh' });
+  assert.equal(ov1.status, 200);
+  assert.equal((await ov1.json()).reviewer, 'OpenCode-Session9');
+  assert.match((await getCardBdm(e, 'rev2')).events.map(x => x.note).join('\n'), /覆蓋 OpenCode-Session4，由 OpusHigh 覆蓋/);
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: '審查串Y', actor: 'boss-coord' })).status, 200);   // GRANT_ACTORS 名單上的協調者可覆蓋
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: '別人', actor: '別人' })).status, 409);
+  const relOther = await call(e, 'PATCH', '/api/cards/rev2', { reviewer: null, actor: '路人' });   // 裁定1：非本人非協調者不能放手
+  assert.equal(relOther.status, 409);
+  assert.match((await relOther.json()).error, /審查串Y/);
+  assert.equal((await getCardBdm(e, 'rev2')).reviewer, '審查串Y');
+  const rel = await call(e, 'PATCH', '/api/cards/rev2', { reviewer: null, actor: 'boss-coord' });   // GRANT_ACTORS 名單上的協調者可放手
+  assert.equal(rel.status, 200);
+  assert.deepEqual([(await rel.json()).reviewer, (await getCardBdm(e, 'rev2')).reviewer_unclaimed], [null, true]);
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const rj = await call(e, 'POST', '/api/cards/rev2/reject', { reason: '要補測試', actor: 'rev-b' });
+  assert.equal(rj.status, 200);
+  const rjBody = await rj.json();
+  assert.deepEqual([rjBody.stage, rjBody.reviewer, rjBody.reviewer_at], ['rejected', null, null]);
+  assert.equal((await call(e, 'POST', '/api/cards/rev2/submit', { commit: SHA40B, actor: 'dev-a' })).status, 200);
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const resub = await call(e, 'POST', '/api/cards/rev2/submit', { commit: SHA40, actor: 'dev-a' });
+  assert.equal(resub.status, 200);
+  assert.equal((await resub.json()).reviewer, null);   // 重送新版本清空認領
+  assert.equal((await call(e, 'PATCH', '/api/cards/rev2', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const sameResub = await call(e, 'POST', '/api/cards/rev2/submit', { commit: SHA40, actor: 'dev-a' });
+  assert.equal(sameResub.status, 200);
+  assert.equal((await sameResub.json()).reviewer, null);   // 同一版本重送也清空認領
+  await mk(e, 'devonly');
+  await call(e, 'POST', '/api/claim', { id: 'devonly', owner: 'dev-a' });
+  assert.equal((await call(e, 'PATCH', '/api/cards/devonly', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 409);   // 非 reviewing 不能認領
+  const e2 = env();
+  assert.equal((await call(e2, 'POST', '/api/roster', { actor: 'cmd-thread', roster: { commander: 'cmd-thread', reviewers: [{ name: 'r', thread: 'rev-thread', letters: '*' }], devs: [], others: [], messengers: [] } })).status, 200);
+  await reviewingCard(e2, 'rev3');
+  assert.equal((await call(e2, 'PATCH', '/api/cards/rev3', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  assert.equal((await call(e2, 'PATCH', '/api/cards/rev3', { reviewer: '總指揮接手', actor: 'cmd-thread' })).status, 200);   // 名冊總指揮串可覆蓋
+  const html = readFileSync(new URL('../public/progress.html', import.meta.url), 'utf8');
+  assert.match(html, /c\.reviewer/);
+  assert.match(html, /未認領/);
+});
+
+// 認領／放手原子性（預審修）：條件式 UPDATE 併發下只有一筆寫得進去，輸家重讀判定
+test('BDM 認領併發：兩人同時搶同一張 reviewing 只有一個 200，另一個 409 帶現認領人', async () => {
+  const e = env();
+  await reviewingCard(e, 'revrace');
+  const rs = await Promise.all([
+    call(e, 'PATCH', '/api/cards/revrace', { reviewer: '競速者甲', actor: '競速者甲' }),
+    call(e, 'PATCH', '/api/cards/revrace', { reviewer: '競速者乙', actor: '競速者乙' }),
+  ]);
+  assert.deepEqual(rs.map(r => r.status).sort((a, b) => a - b), [200, 409]);
+  const winner = rs[0].status === 200 ? '競速者甲' : '競速者乙';
+  const loserBody = await (rs[0].status === 200 ? rs[1] : rs[0]).json();
+  assert.match(loserBody.error, new RegExp(winner));
+  assert.match(loserBody.error, /認領 \d+ 分鐘/);
+  assert.equal((await getCardBdm(e, 'revrace')).reviewer, winner);
+});
+
+test('BDM 認領 stale 路徑：寫入前被別人搶先（條件式 UPDATE 0 列）重讀回 409，不覆蓋', async () => {
+  const e = env();
+  await reviewingCard(e, 'revstale');
+  const real = e.DB.prepare.bind(e.DB);
+  let done = false;
+  e.DB.prepare = sql => {   // 在 worker 的條件式認領 UPDATE 真正執行前，先由「競速者丙」寫入，模擬讀到之後被搶先
+    if (!done && /^UPDATE cards SET reviewer=\?/.test(sql)) { done = true; real('UPDATE cards SET reviewer=?,reviewer_at=? WHERE id=?').bind('競速者丙', Math.floor(Date.now() / 1000), 'revstale')._run(); }
+    return real(sql);
+  };
+  const r = await call(e, 'PATCH', '/api/cards/revstale', { reviewer: '競速者丁', actor: '競速者丁' });
+  assert.equal(done, true);
+  assert.equal(r.status, 409);
+  const body = await r.json();
+  assert.match(body.error, /競速者丙/);
+  assert.match(body.error, /認領 \d+ 分鐘/);
+  assert.equal((await getCardBdm(e, 'revstale')).reviewer, '競速者丙');
+});
+
+test('BDM 放手 stale 路徑：讀到後認領被覆蓋（條件式 UPDATE 0 列）回 409，不清掉新認領；重讀後放手仍可', async () => {
+  const e = env();
+  await reviewingCard(e, 'revrel');
+  assert.equal((await call(e, 'PATCH', '/api/cards/revrel', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const real = e.DB.prepare.bind(e.DB);
+  let done = false;
+  e.DB.prepare = sql => {   // 在 worker 的條件式放手 UPDATE 真正執行前，先把認領覆蓋成別人，模擬「剛讀到的值已不是現在的值」
+    if (!done && /^UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=\? WHERE id=\? AND status=\?/.test(sql)) { done = true; real('UPDATE cards SET reviewer=?,reviewer_at=? WHERE id=?').bind('覆蓋後的新人', Math.floor(Date.now() / 1000), 'revrel')._run(); }
+    return real(sql);
+  };
+  const r = await call(e, 'PATCH', '/api/cards/revrel', { reviewer: null, actor: 'OpenCode-Session4' });
+  assert.equal(done, true);
+  assert.equal(r.status, 409);
+  const body = await r.json();
+  assert.match(body.error, /覆蓋後的新人/);
+  assert.equal((await getCardBdm(e, 'revrel')).reviewer, '覆蓋後的新人');   // 新認領沒有被清掉
+  const rel2 = await call(e, 'PATCH', '/api/cards/revrel', { reviewer: null, actor: '覆蓋後的新人' });   // 包裝只攔第一次；重讀後本人照新值放手成功（裁定1：路人已不能放手）
+  assert.equal(rel2.status, 200);
+  assert.equal((await rel2.json()).reviewer, null);
 });

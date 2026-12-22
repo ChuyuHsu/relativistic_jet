@@ -33,15 +33,24 @@ const view = c => {
       : { source: 'queue', halted: c.phase === 'halted', reason: result ? result.detail : null, failed_items: result ? result.failed_items : null };
   }
   const dropped = ['dropping', 'dropped', 'waiting_parent'].includes(stage) ? { superseded_by: c.superseded_by ?? null, discard_reason: c.discard_reason ?? null, unmerged: c.drop_unmerged == null ? null : !!c.drop_unmerged, checked_at: c.drop_checked_at ?? null } : null;
-  return { ...c, last_result: undefined, result, stage, rejected, dropped };
+  const reviewer = c.reviewer ?? null, reviewer_at = c.reviewer_at ?? null;
+  return { ...c, last_result: undefined, result, stage, rejected, dropped, reviewer, reviewer_at, reviewer_unclaimed: stage === 'reviewing' && !reviewer };
 };
-const CLEAR_REVIEW = 'submitted_commit=NULL,submitted_at=NULL,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,approved_commit=NULL,approved_by=NULL,approved_at=NULL';
+const CLEAR_REVIEW = 'submitted_commit=NULL,submitted_at=NULL,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,approved_commit=NULL,approved_by=NULL,approved_at=NULL,reviewer=NULL,reviewer_at=NULL';
 const HEX = /^[0-9a-f]{7,64}$/i;
 // 通知名單（用逗號分隔的負責串 id 設定）攢批叫醒
 async function notify(db, owners, c, kind, detail) {
   for (const o of owners) await db.prepare('INSERT INTO outbox(owner_thread,card_id,branch,kind,detail,at) VALUES(?,?,?,?,?,?)').bind(o, c.id, c.branch, kind, detail, now()).run();
 }
 const list = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+// 審查認領覆蓋權（TOOL-BOARD-DOC-MERGED-CLAIM）：規格點名的 OpusHigh／coordinator，加上既有設定 GRANT_ACTORS（wrangler.toml 預設 coordinator,OpusHigh）與名冊的總指揮串（roster.commander，串號）
+async function isClaimOverride(env, db, actor) {
+  if (!actor) return false;
+  if (actor === 'OpusHigh' || actor === 'coordinator') return true;
+  if (list(env.GRANT_ACTORS).includes(actor)) return true;
+  const ros = await loadRoster(db);
+  return !!(ros && ros.commander && actor === ros.commander);
+}
 
 // 附上父卡資訊：parent_stage（父卡現在的階段，不存在回 missing）、waiting_parent（父卡還沒合併，子卡就算放行也要等）
 async function withParent(db, cards, pool) {
@@ -515,7 +524,10 @@ async function handleInner(req, env, ctx, gated = false) {
       if (!HEX.test(String(body.commit || ''))) return json({ error: '送審要帶提交 hash（commit，7 到 64 碼十六進位）' }, 400);
       if (!['developing', 'reviewing', 'selftesting', 'batching', 'rejected'].includes(stage)) return no();
       if (c.submitted_commit && sameCommit(String(body.commit), c.submitted_commit)) {
-        if (stage !== 'rejected') return json(view(c));   // 同一版本重送：結果一樣
+        if (stage !== 'rejected') {   // 同一版本重送：結果一樣；但重送算審查重新開始，審查認領一併清空
+          if (c.reviewer || c.reviewer_at != null) await db.prepare('UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=?').bind(now(), c.id).run();
+          return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(c.id).first()));
+        }
         return no('版本沒變。被排隊器退回要重測請用 retest；被審查退回請改好再送審新版本');
       }
       // 提早撞檔守門：排隊器已經回報「這個版本合不進去」就不收送審（省掉審完才被退回的那一輪）。換了版本就放行——新版本由排隊器重新試合。
@@ -525,7 +537,7 @@ async function handleInner(req, env, ctx, gated = false) {
         if (ec && ec.commit && sameCommit(String(body.commit), String(ec.commit)))
           return no(`這個版本現在合進 ${ec.base || 'main'} 會撞檔（${(ec.files || []).join('、')}），先併進來解掉衝突再送審新版本`);
       }
-      if (!await upd(`submitted_commit=?,submitted_at=?,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,${APPROVAL_CLEAR},${QUEUE_CLEAR}`, String(body.commit), now())) return lost();
+      if (!await upd(`submitted_commit=?,submitted_at=?,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,reviewer=NULL,reviewer_at=NULL,${APPROVAL_CLEAR},${QUEUE_CLEAR}`, String(body.commit), now())) return lost();
       // 把上次被退回的原因帶進審查通知：審查要先確認它真的改掉再放行（送審會清掉 rejected_reason，所以從紀錄找最近一筆審查退回）
       const lastRej = c.rejected_reason ? { note: `審查退回：${c.rejected_reason}` } : await db.prepare("SELECT note FROM events WHERE card_id=? AND note LIKE '審查退回：%' ORDER BY n DESC LIMIT 1").bind(c.id).first();
       const prev = lastRej ? `｜上次退回原因（請確認已改掉才放行）：${String(lastRej.note).replace(/^審查退回：/, '').slice(0, 300)}` : '';
@@ -546,7 +558,7 @@ async function handleInner(req, env, ctx, gated = false) {
       const reason = String(body.reason).slice(0, 1000);
       if (stage === 'rejected' && c.rejected_reason === reason) return json(view(c));
       if (!['reviewing', 'selftesting', 'batching'].includes(stage)) return no();
-      if (!await upd(`rejected_reason=?,rejected_by=?,rejected_at=?,${APPROVAL_CLEAR},${QUEUE_CLEAR}`, reason, actor, now())) return lost();
+      if (!await upd(`rejected_reason=?,rejected_by=?,rejected_at=?,reviewer=NULL,reviewer_at=NULL,${APPROVAL_CLEAR},${QUEUE_CLEAR}`, reason, actor, now())) return lost();
       if (c.owner_thread) await notify(db, [c.owner_thread], c, 'review_rejected', reason);
       return done(`審查退回：${reason}`);
     }
@@ -559,13 +571,13 @@ async function handleInner(req, env, ctx, gated = false) {
       // 排隊器要完整 hash 才認：放行帶短 hash 時，若送審的是完整 hash 且前綴對得上，就存送審的完整版；兩邊都是短的就拒收
       const fullHash = String(body.commit).length >= 40 ? String(body.commit) : (c.submitted_commit && c.submitted_commit.length >= 40 ? c.submitted_commit : null);
       if (!fullHash) return json({ error: '放行要帶完整的提交 hash（40 碼）：排隊器不認短 hash，短的會讓卡默默卡住', stage }, 400);
-      if (!await upd(`approved_commit=?,approved_by=?,approved_at=?,${QUEUE_CLEAR}`, fullHash, actor, now())) return lost();
+      if (!await upd(`approved_commit=?,approved_by=?,approved_at=?,reviewer=NULL,reviewer_at=NULL,${QUEUE_CLEAR}`, fullHash, actor, now())) return lost();
       return done(`放行 ${fullHash.slice(0, 12)}`);
     }
     if (act === 'revoke') {
       if (stage === 'reviewing') return json(view(c));
       if (!['selftesting', 'batching'].includes(stage)) return no();
-      if (!await upd(`${APPROVAL_CLEAR},${QUEUE_CLEAR}`)) return lost();
+      if (!await upd(`reviewer=NULL,reviewer_at=NULL,${APPROVAL_CLEAR},${QUEUE_CLEAR}`)) return lost();
       return done('撤回放行');
     }
     // retest：只有被排隊器退回（含暫停）的卡；放行保留、重測計數加一、清排隊器結果，回到審查通過自測中
@@ -686,6 +698,117 @@ async function handleInner(req, env, ctx, gated = false) {
       await db.prepare("UPDATE cards SET discard_reason=?,updated_at=? WHERE id=? AND status='dropped'").bind(why, now(), id).run();
       await log(db, id, actor, '補寫放棄理由' + (body.note ? `：${body.note}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
+    }
+    // 純文件卡直推 main 收 merged（TOOL-BOARD-DOC-MERGED-CLAIM）：只有從沒走排隊器（branch 空）、open／claimed（stage new／developing）、merged_commit 40 碼十六進位三者都成立才准；看板不查 git，hash 由呼叫者負責，事件照記供查帳
+    if (body.status === 'merged') {
+      const stage = stageOf(c);
+      if (c.branch) return json({ error: '有分支的卡由排隊器收 merged', stage }, 409);
+      const mergedCommit = String(body.merged_commit ?? '').trim();
+      if (!/^[0-9a-f]{40}$/i.test(mergedCommit)) return json({ error: 'merged_commit 要是 40 碼十六進位', stage }, 400);
+      if (!['new', 'developing'].includes(stage)) return json({ error: `現在是「${stage}」，只有 open 或 claimed 的純文件卡能收 merged`, stage }, 409);
+      const r = await db.prepare("UPDATE cards SET status='merged',phase='merged',phase_at=?,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status IN ('open','claimed') AND (branch IS NULL OR branch='') RETURNING id").bind(now(), now(), id).all();
+      if (r.results.length !== 1) return json({ error: '同時有別人改了這張卡，請重讀後再試', stage }, 409);
+      await log(db, id, actor, `純文件直推 main ${mergedCommit.slice(0, 9)}` + (body.note ? `：${String(body.note).slice(0, 300)}` : ''));
+      return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
+    }
+    // 審查認領／放手（TOOL-BOARD-DOC-MERGED-CLAIM）：只在 reviewing；欄位空或同一個人就寫入，已是別人回 409（帶認領人與分鐘），OpusHigh／協調者可覆蓋；{reviewer:null} 放手限認領人本人或 OpusHigh／協調者，別人回 409（裁定1）。放行／退回／重送在卡片動作那段一併清空。
+    // 認領與放手都是條件式原子更新（比照卡片動作的 upd 與 /api/claim）：把讀到的狀態／送審版／放行版／退回原因（＋認領人與認領時間）寫進 WHERE 用 RETURNING 數列，併發下只有一筆寫得進去；0 列時重讀判定（同一個人已寫入視為成功、stage 已離開回 409、被別人搶先回 409 帶現認領人與分鐘），覆蓋者在新快照下可再試一次，不會雙雙 200 互相覆蓋
+    if ('reviewer' in body) {
+      const stage = stageOf(c);
+      if (stage !== 'reviewing') return json({ error: `現在是「${stage}」，只有審查中（reviewing）的卡能認領或放手審查`, stage }, 409);
+      const reread = () => db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
+      const condOf = x => [x.status, x.submitted_commit ?? '', x.approved_commit ?? '', x.rejected_reason ?? ''];
+      const STAGE_COND = "status=? AND IFNULL(submitted_commit,'')=? AND IFNULL(approved_commit,'')=? AND IFNULL(rejected_reason,'')=?";
+      const taken409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `這張卡已由 ${f.reviewer} 認領（認領 ${mins} 分鐘），不能搶`, stage: stageOf(f), reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      const stageGone409 = f => json({ error: `同時有別人改了這張卡（現在是「${stageOf(f)}」），請重讀後再試`, stage: stageOf(f) }, 409);
+      const releaseDenied409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `現在由 ${f.reviewer} 認領（認領 ${mins} 分鐘），只有認領人本人或 OpusHigh／協調者能放手，別人不能放手`, stage: stageOf(f), reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      const releaseChanged409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `認領人已變更（現在是 ${f.reviewer}，認領 ${mins} 分鐘），沒有放手，請重讀後再試`, stage: 'reviewing', reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      if (body.reviewer === null) {   // 放手（裁定1）：只有認領人本人或 OpusHigh／協調者准；且只清自己讀到的那一筆認領（reviewer＋reviewer_at 都要對得上），讀到後被覆蓋的新認領不會被清掉
+        if (c.reviewer && actor !== c.reviewer && !await isClaimOverride(env, db, actor)) return releaseDenied409(c);
+        const had = !!(c.reviewer || c.reviewer_at != null);
+        const updRelease = async base => (await db.prepare(`UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? AND IFNULL(reviewer_at,0)=? RETURNING id`)
+          .bind(now(), id, ...condOf(base), base.reviewer ?? '', base.reviewer_at ?? 0).all()).results.length === 1;
+        if (await updRelease(c)) {
+          if (had) await log(db, id, actor, `放手審查（原本 ${c.reviewer || '未認領'}）`);
+          return json(view(await reread()));
+        }
+        let f = await reread();
+        if (!f) return json({ error: 'not found' }, 404);
+        if (!f.reviewer && f.reviewer_at == null) return json(view(f));   // 別人已先放手：結果一樣
+        if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        if (await isClaimOverride(env, db, actor)) {   // 覆蓋者身分放手不受現任者變更影響：用新快照條件式再試一次
+          if (await updRelease(f)) {
+            await log(db, id, actor, `放手審查（原本 ${f.reviewer || '未認領'}）`);
+            return json(view(await reread()));
+          }
+          f = await reread();
+          if (!f) return json({ error: 'not found' }, 404);
+          if (!f.reviewer && f.reviewer_at == null) return json(view(f));
+          if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        }
+        return releaseChanged409(f);
+      }
+      const reviewer = String(body.reviewer ?? '').trim();
+      if (!reviewer) return json({ error: 'reviewer 要填串名，或 null 放手', stage }, 400);
+      let overrideBase = null;   // 要覆蓋的現任者（讀到的那一位），null＝一般認領（空欄或同一個人）
+      if (c.reviewer && c.reviewer !== reviewer) {
+        if (!await isClaimOverride(env, db, actor)) return taken409(c);
+        overrideBase = c.reviewer;
+      }
+      const updClaimNormal = async base => (await db.prepare(`UPDATE cards SET reviewer=?,reviewer_at=?,updated_at=? WHERE id=? AND ${STAGE_COND} AND (reviewer IS NULL OR reviewer=?) RETURNING id`)
+        .bind(reviewer, now(), now(), id, ...condOf(base), reviewer).all()).results.length === 1;
+      const updClaimOverride = async (base, expected) => (await db.prepare(`UPDATE cards SET reviewer=?,reviewer_at=?,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? RETURNING id`)
+        .bind(reviewer, now(), now(), id, ...condOf(base), expected).all()).results.length === 1;
+      let overridden = overrideBase;
+      let okClaim = overrideBase == null ? await updClaimNormal(c) : await updClaimOverride(c, overrideBase);
+      if (!okClaim) {   // 併發下輸了：重讀後判定，不覆蓋別人剛寫入的值
+        let f = await reread();
+        if (!f) return json({ error: 'not found' }, 404);
+        if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        if (f.reviewer === reviewer) return json(view(f));   // 同一個人已搶先寫入：視為成功（不重複記事件）
+        if (!f.reviewer) {   // 被搶先放手後欄位空著：用新讀到的狀態再試一次一般認領
+          okClaim = await updClaimNormal(f);
+          if (!okClaim) {
+            f = await reread();
+            if (!f) return json({ error: 'not found' }, 404);
+            if (stageOf(f) !== 'reviewing') return stageGone409(f);
+            if (f.reviewer === reviewer) return json(view(f));
+            if (f.reviewer && await isClaimOverride(env, db, actor)) {
+              overridden = f.reviewer;
+              okClaim = await updClaimOverride(f, f.reviewer);
+            }
+            if (!okClaim) {
+              const f2 = await reread();
+              if (!f2) return json({ error: 'not found' }, 404);
+              if (f2.reviewer === reviewer && stageOf(f2) === 'reviewing') return json(view(f2));
+              if (stageOf(f2) !== 'reviewing') return stageGone409(f2);
+              return taken409(f2);
+            }
+          }
+        } else {   // 被別人搶先：一般人回 409；覆蓋者在新快照下用條件式覆蓋那一位現任者
+          if (!await isClaimOverride(env, db, actor)) return taken409(f);
+          overridden = f.reviewer;
+          okClaim = await updClaimOverride(f, f.reviewer);
+          if (!okClaim) {
+            const f2 = await reread();
+            if (!f2) return json({ error: 'not found' }, 404);
+            if (f2.reviewer === reviewer && stageOf(f2) === 'reviewing') return json(view(f2));
+            if (stageOf(f2) !== 'reviewing') return stageGone409(f2);
+            return taken409(f2);
+          }
+        }
+      }
+      await log(db, id, actor, `認領審查 ${reviewer}` + (overridden ? `（覆蓋 ${overridden}，由 ${actor} 覆蓋）` : ''));
+      return json(view(await reread()));
     }
     if ((c.status === 'dropped' && body.status !== 'dropped') || c.phase === 'merged' || c.status === 'merged') return json({ error: `現在是「${stageOf(c)}」，已結束的卡不能再改`, stage: stageOf(c) }, 409);
     const resend = body.status === 'dropped' && Object.keys(body).every(k => ['status', 'actor', 'superseded_by', 'discard_reason', 'note'].includes(k));
