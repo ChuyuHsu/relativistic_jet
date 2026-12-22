@@ -94,11 +94,13 @@ def _norm_entry(e: Any) -> Optional[Dict[str, str]]:
 
 def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
                main_branch: str = "main", clock: Callable[[], float] = time.time,
-               source: Optional[str] = None) -> List[Dict[str, Any]]:
+               source: Optional[str] = None, job_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """把一次工作結果（JobResult）整理成要送看板的逐項列。只收 baseline/selftest；狀態不是 pass/fail（整輪沒跑完）回空。
     每項狀態以 res.failed_items 的最終判定為準（相對判定改判後的紅項不在清單裡就記 pass）。
-    報告沒有逐項清單時退回只送紅項（failed_items）。"""
+    報告沒有逐項清單時退回只送紅項（failed_items）。
+    job_id＝jet 這一跑的編號（state/runs/<編號>/ 的夾名，由呼叫端帶進來；沒帶就 None），讓看板列對得回原始 log。"""
     source = source or SOURCE_BY_KIND.get(kind)   # 背景加項由呼叫端給 bg_extra:<kind>
+    job_id = str(job_id) if job_id else None
     if source is None or getattr(res, "status", None) not in ("pass", "fail"):
         return []
     failed = set(str(x) for x in (getattr(res, "failed_items", None) or []))
@@ -119,12 +121,12 @@ def build_rows(kind: str, branch: Optional[str], commit_sha: Optional[str], res,
             row["status"] = "pass"      # 最終判定已把這項拿掉（例如相對門檻）
         rows.append({"item": row["item"], "result_name": row["result_name"], "dep_key": row["dep_key"][:300],
                      "branch": branch or main_branch, "commit_sha": commit_sha or None,
-                     "status": row["status"], "source": source, "job_id": None, "created_at": at_ms})
+                     "status": row["status"], "source": source, "job_id": job_id, "created_at": at_ms})
     if not rows:
         for name in sorted(failed):   # 沒有逐項清單時只送紅項：工作名不明（item 留空），下游 presubmit 會當缺工作名不沿用
             rows.append({"item": "", "result_name": name, "dep_key": "", "branch": branch or main_branch,
                          "commit_sha": commit_sha or None, "status": "fail", "source": source,
-                         "job_id": None, "created_at": at_ms})
+                         "job_id": job_id, "created_at": at_ms})
     return rows
 
 
@@ -147,7 +149,7 @@ def incomplete_marker(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     r0 = rows[0] if rows else {}
     return {"item": "", "result_name": INCOMPLETE_MARKER, "dep_key": "", "branch": r0.get("branch"),
             "commit_sha": r0.get("commit_sha"), "status": "fail", "source": r0.get("source"),
-            "job_id": None, "created_at": r0.get("created_at")}
+            "job_id": r0.get("job_id"), "created_at": r0.get("created_at")}
 
 
 def post_item_results(rows: List[Dict[str, Any]], base_url: Optional[str], token_file: str = "",

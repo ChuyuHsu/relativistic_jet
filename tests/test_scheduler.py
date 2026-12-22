@@ -932,7 +932,7 @@ class DirectMerge(Base):
         self.assertEqual(ev["branch"], "bad")
         from jet import notify
         e = notify._enrich(self.con, self.con.execute("SELECT * FROM events WHERE kind='loop_culprit'").fetchone())
-        self.assertEqual((e["culprit_branch"], e["culprit_commit"], e["hotfix_id"]), ("bad", "c2", "HOTFIX-c2"))
+        self.assertEqual((e["culprit_branch"], e["culprit_commit"], e["hotfix_id"]), ("bad", "c2", "FIX-LOOP-c2"))
         self.assertEqual(e["failed_items"], ["t1"])
         st = self.con.execute("SELECT detail FROM events WHERE kind='workflow_status' ORDER BY id DESC LIMIT 1").fetchone()
         self.assertIn('"mode": "direct_merge"', st[0])

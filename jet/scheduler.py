@@ -1126,9 +1126,13 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         看板網址／權杖沿用既有設定（jobs＞source＞notify 目的地）；推不出來或送失敗都不影響判定（post_item_results 只印一行）。
         送出交背景執行緒（ItemResultsSender），主迴圈只丟佇列就返回。"""
         try:
+            # job_id＝這一跑的 runs 編號：_launch 把 rid（runs 列 id）同時寫成 state/runs/<rid>/ 夾名與 Running.run_id，
+            # 字串化後跟夾名一致，看板列直接對回 ~/jet/state/runs/<job_id>/ 原始 log。沒有 run_id（測試假件）就 None。
+            run_id = getattr(j, "run_id", None)
             rows = _item_results.build_rows(
                 j.kind, j.branch, j.head_sha, res,
-                main_branch=getattr(self.cfg, "main_branch", "main") or "main", clock=self.clock, source=source)
+                main_branch=getattr(self.cfg, "main_branch", "main") or "main", clock=self.clock, source=source,
+                job_id=str(run_id) if run_id is not None else None)
             if not rows:
                 return
             base, token_file = _item_results.board_destination(self.cfg)

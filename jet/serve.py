@@ -5,13 +5,16 @@
          → 通知 → 每小時備份。
 調度核心（scheduler）由 `scheduler_factory(cfg, con, wq)` 提供；沒提供時只跑介面與維運
 （讀得到、寫得進、會備份、會通知，但不會自己排隊測試）。
+一輪超過 SLOW_STEP_S 時，除了原警告再印一行 JET_SLOW_STEP（各段耗時），供事後讀 log 定位慢在哪段；
+那輪耗時也經 LeaseBook.note_prev_loop_s 餵給租約，讓主迴圈自己慢的時間不誤判成持有者沒心跳。
 """
 import json
 import logging
 import os
 import threading
 import time
-from typing import Any, Callable, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from . import api, config, db, guard, maintenance, notify, ops, store
 
@@ -64,6 +67,7 @@ class Server:
             self.lock.release()
             raise
         self._stop = threading.Event()
+        self._last_step_segs: List[Tuple[str, float]] = []   # 上一輪 _step 分段耗時（[(段名, 秒)]），慢輪印 JET_SLOW_STEP 用
         self.exit_code = 0
         self.con.execute("DELETE FROM meta WHERE key IN ('shutdown_request','obs_drain')")   # 上一輪留下的停機要求不算
 
@@ -80,6 +84,15 @@ class Server:
                          ("1" if n.wants_machine_events else "0",))
         return n
 
+    @contextmanager
+    def _segment(self, segs: List[Tuple[str, float]], name: str) -> Iterator[None]:
+        """量一個段的耗時並記進 segs（段內出錯也記，例外照樣往外傳）。"""
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            segs.append((name, time.monotonic() - t0))
+
     def step(self) -> None:
         t0 = time.monotonic()
         try:
@@ -90,25 +103,40 @@ class Server:
                 jj = getattr(self.scheduler, "jetjobs", None)
                 log.warning("主迴圈這一輪花了 %.1f 秒（超過 %.0f 秒）：這輪開了 %s 張測試單，寫入佇列還有 %s 筆",
                             dt, SLOW_STEP_S, getattr(jj, "started_last_step", "-"), self.wq.pending())
+                segs = getattr(self, "_last_step_segs", None) or [("step", dt)]
+                log.warning("JET_SLOW_STEP total=%.1f segs=%s", dt,
+                            ",".join(f"{n}:{v:.1f}" for n, v in segs))
+            # 每次都記：下一輪判租約心跳逾時時扣掉這一輪耗時（慢的那輪不算持有者沒回報），見 leases.py 檔頭
+            note = getattr(getattr(getattr(self, "scheduler", None), "leases", None), "note_prev_loop_s", None)
+            if callable(note):
+                note(dt)
 
     def _step(self) -> None:
+        segs: List[Tuple[str, float]] = []
+        self._last_step_segs = segs
         now = self.now()
-        self.wq.drain(self.con, now, pre_commit=self._pre_commit)
-        cfg, err = self.watcher.poll()
-        if err:
-            log.warning("%s", err)
-            maintenance.record_queue_error(self.con, err, now)
-        elif cfg is not self.cfg:
-            self.cfg = cfg
-            self.notifier = self._make_notifier(cfg)
-            if hasattr(self.scheduler, "update_config"):
-                self.scheduler.update_config(cfg)
-        if self.scheduler is not None:
-            self.scheduler.tick()
-        self.notifier.tick(self.con, now)
-        self._check_shutdown()
-        if self.backups.tick(self.con, now) is None and self.backups.last_error:
-            log.warning("備份失敗：%s", self.backups.last_error)
+        with self._segment(segs, "drain"):
+            self.wq.drain(self.con, now, pre_commit=self._pre_commit)
+        with self._segment(segs, "poll"):
+            cfg, err = self.watcher.poll()
+            if err:
+                log.warning("%s", err)
+                maintenance.record_queue_error(self.con, err, now)
+            elif cfg is not self.cfg:
+                self.cfg = cfg
+                self.notifier = self._make_notifier(cfg)
+                if hasattr(self.scheduler, "update_config"):
+                    self.scheduler.update_config(cfg)
+        with self._segment(segs, "sched"):
+            if self.scheduler is not None:
+                self.scheduler.tick()
+        with self._segment(segs, "notify"):
+            self.notifier.tick(self.con, now)
+        with self._segment(segs, "shutdown"):
+            self._check_shutdown()
+        with self._segment(segs, "backup"):
+            if self.backups.tick(self.con, now) is None and self.backups.last_error:
+                log.warning("備份失敗：%s", self.backups.last_error)
 
     def _check_shutdown(self) -> None:
         """人下了 jet stop／restart：排隊器自己收尾後退出（restart 的退出碼 75，守護會重新拉起）。"""

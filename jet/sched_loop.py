@@ -633,7 +633,7 @@ class LoopMixin:
         row = c.execute("SELECT name FROM branches WHERE merged_sha=? LIMIT 1", (sha,)).fetchone()
         who = row["name"] if row else None
         store.emit(c, "loop_culprit", who, {"culprit_branch": who, "culprit_commit": sha, "failed_items": st["items"],
-                                            "main_sha": self.main, "hotfix_id": "HOTFIX-" + sha[:8],
+                                            "main_sha": self.main, "hotfix_id": "FIX-LOOP-" + sha[:8],   # 欄位名照舊（看板以此開卡）；重測試紅開一般修卡，不當 HOTFIX 插隊
                                             "detail": f"背景測試找到兇手：提交 {sha[:9]}（{who or '不明分支'}）讓 {','.join(st['items'])[:300]} 變紅"}, force=True)
         self._wf_status("red", main_sha=self.main, last_result="red", failed_items=st["items"])
         store.set_meta(c, "loop_bisect", "")

@@ -90,7 +90,9 @@ class SelftestMixin:
             base = 1000.0                                  # 清單沒帶優先序：排最後，但一樣會隨等待時間往前
         waited = max(0, int((now - (r["seen_at"] or now)) // self.AGING_STEP_S))
         eff = base - waited
-        hot = 0 if "hotfix" in r["name"].lower() else 1
+        bname = r["name"].lower()
+        bname = bname[4:] if bname.startswith("dev/") else bname
+        hot = 0 if bname.startswith("hotfix-") else 1   # 只認 HOTFIX- 前綴；dev/fix-loop-*（背景輪次自動修卡）走一般優先序，不插隊
         return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
 
     def _selftest_reserve_units(self) -> int:
