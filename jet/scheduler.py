@@ -49,24 +49,29 @@ def make_pool(cfg):
     return CorePool(cfg.pool, spread=cfg.spread, background=cfg.background)
 
 
-def default_resources_ok(cfg, disk=None) -> bool:
+def default_resource_block_reason(cfg, disk=None) -> Optional[str]:
+    """會擋派工的資源原因：記憶體不足回 "mem"、碟不足回 "disk"、都夠回 None。"""
     try:
         if cfg.min_free_mem_mb:
             with open("/proc/meminfo") as f:
                 for line in f:
                     if line.startswith("MemAvailable:"):
                         if int(line.split()[1]) // 1024 < cfg.min_free_mem_mb:
-                            return False
+                            return "mem"
         if disk is not None and disk.enabled:
             if disk.why_low(cfg.state_dir):
-                return False
+                return "disk"
         elif cfg.min_free_disk_mb:
             os.makedirs(cfg.state_dir, exist_ok=True)
             if shutil.disk_usage(cfg.state_dir).free // (1 << 20) < cfg.min_free_disk_mb:
-                return False
+                return "disk"
     except OSError:
-        return True
-    return True
+        return None
+    return None
+
+
+def default_resources_ok(cfg, disk=None) -> bool:
+    return default_resource_block_reason(cfg, disk) is None
 
 
 class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
@@ -96,6 +101,9 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         self._bad: Optional[Set[int]] = None
         self._start_fail = 0
         self._infra_streak = 0
+        self._hold_since: Dict[str, float] = {}      # elevated 種類第一次等到的時刻（逾時放掉用）
+        self._hold_released: Set[str] = set()        # 已逾時放掉的種類：鎖存到該種類離開 elevated（派過工或段落結束）才可再升
+        self._hold_skip_last: Optional[str] = None   # 上一次印 JET_HOLD_SKIP 的原因（同一原因連續只印第一次）
         self._overload: Dict[str, int] = {}
         if source is None and cfg.source:
             from .source import SourcePoller
@@ -461,6 +469,94 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             self._put("scan", {"at": self.clock(), "waiting": "第一次 fetch 還沒完成，鏡像是空的"})
             return False
 
+    def _resource_block_reason(self) -> Optional[str]:
+        """這一格會擋派工的資源原因：暫停回 "pause"、記憶體回 "mem"、碟回 "disk"、都沒擋回 None。"""
+        try:
+            if store.is_paused(self.con):
+                return "pause"
+        except Exception:
+            pass
+        why = default_resource_block_reason(self.cfg, getattr(self, "disk", None))
+        if why:
+            return why
+        try:
+            if not self.resources_ok():
+                return "disk"      # 注入的 resources_ok 說不行、上面分不出原因：仍是資源擋派工，歸 disk
+        except Exception:
+            return None
+        return None
+
+    def _hold_stage(self, kind: str) -> str:
+        """JET_HOLD_RELEASE 要印的 stage：loopprobe 用二分目前階段，其餘用種類名。"""
+        if kind == "loopprobe":
+            try:
+                st = json.loads(store.get_meta(self.con, "loop_bisect") or "{}")
+                if st.get("phase"):
+                    return str(st["phase"])
+            except Exception:
+                pass
+        return kind
+
+    def _hold_elevated_kinds(self) -> Set[str]:
+        """實際生效的 elevated（TOOL-JET-HOLD-RESOURCE）：tick 設 hold 與 _launch 擋自測共用同一判斷。
+
+        原始 elevated 只看「種類沒在跑」。資源擋派工（碟／記憶體／暫停）時探測根本派不出去，
+        這時不升 hold（印 JET_HOLD_SKIP，同原因連續只印第一次）；elevated 持續超過 lease_aging_s
+        都沒派工時放掉 hold（印 JET_HOLD_RELEASE）並鎖存，該種類要等到派過工／離開 elevated 才可再升。
+        """
+        if not hasattr(self, "_loop_elevated_kinds"):
+            return set()
+        raw = self._loop_elevated_kinds()
+        since = getattr(self, "_hold_since", None)
+        if since is None:
+            since = self._hold_since = {}
+        released = getattr(self, "_hold_released", None)
+        if released is None:
+            released = self._hold_released = set()
+        for kind in list(since):                 # 種類離開 elevated（已派工在跑、或這段落結束）：計時與鎖存一起清
+            if kind not in raw:
+                del since[kind]
+        for kind in list(released):
+            if kind not in raw:
+                released.discard(kind)
+        if not raw:
+            self._hold_skip_last = None
+            return set()
+        why = self._resource_block_reason()
+        if why:
+            if getattr(self, "_hold_skip_last", None) != why:
+                log.info("JET_HOLD_SKIP why=%s", why)
+                self._hold_skip_last = why
+            return set()
+        self._hold_skip_last = None
+        now = float(self.clock())
+        aging_s = getattr(self.cfg, "lease_aging_s", 0) or 0
+        effective: Set[str] = set()
+        for kind in sorted(raw):
+            if kind in released:
+                continue
+            if kind not in since:
+                since[kind] = now
+            waited = now - since[kind]
+            if waited < 0:                       # 假時鐘倒退（測試）時重新起算，不誤判逾時
+                since[kind] = now
+                waited = 0.0
+            if aging_s and waited > aging_s:
+                released.add(kind)
+                del since[kind]
+                log.info("JET_HOLD_RELEASE kind=%s stage=%s waited=%d", kind, self._hold_stage(kind), int(waited))
+                continue
+            effective.add(kind)
+        return effective
+
+    def _hold_note_dispatched(self, kind: str) -> None:
+        """種類真的派出工作後清掉逾時計時與放掉鎖存：之後再等核時可重新升 hold。"""
+        if kind in ("loopprobe", "baseline"):
+            if hasattr(self, "_hold_since"):
+                self._hold_since.pop(kind, None)
+            if hasattr(self, "_hold_released"):
+                self._hold_released.discard(kind)
+
     def tick(self) -> None:
         self._bad = None
         phys = hasattr(self.pool, "units")
@@ -483,7 +579,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             self._early_conflict_step()
         self._guard_step()
         self._collect()
-        self.leases.hold_prio = PRIOS["normal"] if self._loop_elevated_kinds() else None
+        self.leases.hold_prio = PRIOS["normal"] if self._hold_elevated_kinds() else None
         self.leases.step()
         self._put("leases", self.leases.info())
         self._disk_step()
@@ -861,7 +957,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
     # ---------- 派工與收工 ----------
     def _launch(self, kind, layer, sha, ncores, timeout, branch=None, size=None, batch_id=None,
                 base_sha=None, head_sha=None, only=None, env=None) -> bool:
-        elevated = self._loop_elevated_kinds() if hasattr(self, "_loop_elevated_kinds") else set()
+        elevated = self._hold_elevated_kinds() if hasattr(self, "_hold_elevated_kinds") else set()
         if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly", "bgextra"):
             return False               # 背景整輪升 normal 等核期間：先不派新的自測／批測／每晚完整層，讓核空出來
         kind_prio = PRIOS["normal"] if kind in elevated and kind != "bgextra" else KIND_PRIO.get(kind, 1)   # 背景加項永遠 background
@@ -922,6 +1018,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             self.con.execute("UPDATE runs SET approved_sha=?, retest=? WHERE id=?", (row["approved_sha"], row["retest"], rid))
         self.jobs[rid] = Running(handle, ctx, cores, rid, kind, branch, head_sha or sha, size, batch_id, ncores,
                                  row["approved_sha"] if row else None, row["retest"] if row else None, wd)
+        self._hold_note_dispatched(kind)       # 真的派出去了：逾時鎖存解除，之後再等核可重新升 hold
         return True
 
     def _release_job(self, rid, status):

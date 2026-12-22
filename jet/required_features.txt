@@ -28,3 +28,4 @@ STABLE-AFTER-ROUND _stable_after_round tests/test_stable_advance.py
 LOOP-FIX-NOT-HOTFIX _loop_conclude tests/test_loop_fix.py
 ITEMRES-RUNID build_rows tests/test_item_results.py
 LOOP-SLOW-HB _heartbeat_lost tests/test_loop_slow.py
+HOLD-RESOURCE _hold_elevated_kinds tests/test_hold_resource.py
