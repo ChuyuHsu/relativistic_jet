@@ -56,7 +56,8 @@ function render(d, nowS) {
   const tail = unclaimed ? `<div class="m">待認領 ${unclaimed} 張</div>` : '';
   $('cards').innerHTML = (cards.length ? cards.slice(0, MAX_ROWS).map(c => {
     const min = Math.max(0, Math.round((nowS - (since(c) || nowS)) / 60));
-    return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span class="s">${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span></div>`;
+    const rev = c.stage === 'reviewing' ? `<span class="s${c.reviewer ? '' : ' bad'}">${c.reviewer ? '審查 ' + esc(c.reviewer) : '未認領'}</span>` : '';
+    return `<div class="row card-row${min > LATE_MIN ? ' late' : ''}"><b>${esc(c.id)}</b><span class="t">${esc([...String(c.title || '')].slice(0, 20).join(''))}</span><span class="s">${esc(STAGE_ZH[c.stage] || c.stage)} ${min} 分</span>${rev}</div>`;
   }).join('') + (cards.length > MAX_ROWS ? `<div class="m">還有 ${cards.length - MAX_ROWS} 張</div>` : '') : (unclaimed ? '' : '<div class="m">沒有進行中的卡</div>')) + tail;
   const lp = (d.workflow && d.workflow.loop) || {};
   const sha = lp.main_sha || lp.running_sha || '';

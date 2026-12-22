@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS cards (
   rejected_reason TEXT,                     -- 審查退回的原因（重新送審清掉）
   rejected_by TEXT,
   rejected_at INTEGER,
+  reviewer TEXT,                             -- 審查認領人（串名）；放行／退回／重送自動清空（migrate_024）
+  reviewer_at INTEGER,
   retest INTEGER NOT NULL DEFAULT 0,        -- 重測計數（被排隊器退回的卡，審查者或管理者按重測 +1）
   stuck_notified_at INTEGER,                -- 卡住提醒最後發的時間（有新動靜才會再提醒）
   last_result TEXT,                         -- 排隊器最新結果（事件整理成 JSON：kind、commit、detail、failed_items、to…）
@@ -77,7 +79,7 @@ CREATE TABLE IF NOT EXISTS thread_redirect (from_thread TEXT PRIMARY KEY, to_thr
 CREATE TABLE IF NOT EXISTS nightly (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, main_sha TEXT, started_at INTEGER, finished_at INTEGER, total INTEGER, red TEXT, timeouts TEXT);
 CREATE TRIGGER IF NOT EXISTS rev_nightly_i AFTER INSERT ON nightly BEGIN UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='rev'; END;
 -- schema 版本（BD-08）：全新資料庫跑 schema.sql 後直接是最新；舊資料庫靠 deploy.sh 逐支補 migration。數字要等於最大的 migrate_NNN（有測試守著）
-INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','23',0);
+INSERT OR IGNORE INTO meta(key,value,updated_at) VALUES('schema_version','24',0);
 -- JET-JOBS 測試單（migrate_021）
 CREATE TABLE IF NOT EXISTS test_jobs (
   id TEXT PRIMARY KEY, branch TEXT, commit_sha TEXT, spec TEXT NOT NULL, actor TEXT, notify_thread TEXT,
