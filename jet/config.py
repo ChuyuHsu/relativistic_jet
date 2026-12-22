@@ -83,6 +83,7 @@ class Config:
     jobs_max_artifact_kb: int = 512
     jobs_url: str = ""                # 看板網址（有給就從看板領測試單，不看 jetjob/* 分支）
     jobs_token_file: str = ""
+    wt_gc_board_token_file: str = ""   # wt_gc.board_token_file：wt-gc 專用看板 token 檔（_board_token_files 先讀它，不改 jobs.token_file）
     jobs_poll_s: int = 30
     lease_max_s: int = 7200           # 租約最長秒數上限
     lease_heartbeat_s: int = 180      # 拿到核後這麼久沒心跳就收回；0＝不看心跳
@@ -299,6 +300,7 @@ def parse(d: dict) -> Config:
         jobs_max_artifact_kb=int((d.get("jobs") or {}).get("max_artifact_kb", 512)),
         jobs_url=str((d.get("jobs") or {}).get("url", "")).rstrip("/"),
         jobs_token_file=os.path.expanduser(str((d.get("jobs") or {}).get("token_file", ""))),
+        wt_gc_board_token_file=os.path.expanduser(str((d.get("wt_gc") or {}).get("board_token_file", ""))),
         jobs_poll_s=int((d.get("jobs") or {}).get("poll_seconds", 30)),
         lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
         lease_grace_s=int(lim.get("lease_grace_s", 30)),

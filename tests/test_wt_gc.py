@@ -1,7 +1,8 @@
 """工作樹自動清理（TOOL-JET-WT-GC）：①卡變 merged 它的樹被刪；②卡被退樹留著；
 ③樹有租約（在用）不刪、放掉後下輪再刪；④碟超過水位從最舊的刪到 <70%、保護清單不碰；
 ⑤--dry-run 只列出不刪；⑥卡號比對改邊界 token（R3-2 不撞 R3-2c／R3-20／R3-2-extra，自身與 cw slug 精確路徑照刪）；
-⑦名字只對到已結束卡、又對到開卡時不刪。全用暫存假 repo 與注入的假卡資料，不碰真 repo、不讀真看板。
+⑦名字只對到已結束卡、又對到開卡時不刪；⑧.claude/worktrees/ 前綴保護（遙控會話樹不刪、一般孤兒照刪）；
+⑨wt_gc.board_token_file 先讀（jobs 保留原樣、401 只印鍵名不印權杖）。全用暫存假 repo 與注入的假卡資料，不碰真 repo、不讀真看板。
 """
 import json
 import logging
@@ -13,7 +14,7 @@ import unittest
 from contextlib import contextmanager
 
 from jet import cli
-from jet.wt_gc import WtGc, _name_matches_card, run_wt_gc_once, slug
+from jet.wt_gc import BoardCardsFetcher, WtGc, _board_token_files, _name_matches_card, run_wt_gc_once, slug
 
 BRANCH = "dev/tool-jet-wt-gc"
 CARD = "TOOL-JET-WT-GC"
@@ -521,6 +522,121 @@ class WtGcTest(unittest.TestCase):
             print("DAC_TEST case=cleared_hook ok=0", flush=True)
             raise
         self._report_dac("cleared_hook", ok, detail)
+
+
+    def test_wt_gc_case8_bridge_protected_orphan_still_deleted(self):
+        # TOOL-JET-WT-GC-PROTECT-BRIDGE：.claude/worktrees/bridge-x 是已登記的 git worktree 且
+        # 3 小時沒動，無卡可對，本該算孤兒；但它在相對 repo 根的前綴保護清單裡，dry-run 不列刪、
+        # 印 JET_WT_GC_SKIP why=protected（同一棵連續兩輪只印第一次）；tmp/wt_x 同樣孤兒照列刪。
+        bridge = os.path.join(self.repo, ".claude", "worktrees", "bridge-x")
+        os.makedirs(os.path.dirname(bridge), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "-b", "bridge-x", bridge, "HEAD")
+        with open(os.path.join(bridge, "data.txt"), "w", encoding="utf-8") as f:
+            f.write("data\n")
+        _set_mtime(bridge, self.now - 3 * 3600)
+        orphan = self._plain_tree(os.path.join("tmp", "wt_x"), age_h=3)
+        gc = WtGc([self.repo], cards_provider=lambda: [],
+                  procs_provider=lambda: [], protected_paths_provider=lambda: [])
+        try:
+            with _capture_logs() as msgs:
+                summ = gc.run_once(now=self.now, dry_run=True)
+            with _capture_logs() as msgs2:
+                summ2 = gc.run_once(now=self.now, dry_run=True)
+        except Exception:
+            print("WPB_TEST case=bridge_protected ok=0", flush=True)
+            print("WPB_TEST case=orphan_still_deleted ok=0", flush=True)
+            raise
+        bridge_rel = os.path.join(".claude", "worktrees", "bridge-x")
+        orphan_rel = os.path.join("tmp", "wt_x")
+        skip_lines = [m for m in (msgs + msgs2)
+                      if "JET_WT_GC_SKIP why=protected" in m and f"path={bridge_rel}" in m]
+        bridge_ok = (
+            os.path.exists(bridge)
+            and bridge_rel in summ.get("skipped_protected", [])
+            and bridge_rel in summ2.get("skipped_protected", [])
+            and bridge_rel not in summ.get("dry", [])
+            and bridge_rel not in summ.get("deleted", [])
+            and len(skip_lines) == 1
+        )
+        orphan_ok = (
+            os.path.exists(orphan)
+            and orphan_rel in summ.get("dry", [])
+            and orphan_rel in summ2.get("dry", [])
+            and orphan_rel not in summ.get("deleted", [])
+            and any("JET_WT_GC why=orphan" in m and f"path={orphan_rel}" in m and "dry=1" in m
+                    for m in msgs)
+        )
+        detail = (f"bridge_exists={os.path.exists(bridge)} orphan_exists={os.path.exists(orphan)} "
+                  f"summ={summ} summ2={summ2} msgs={msgs} msgs2={msgs2}")
+        print(f"WPB_TEST case=bridge_protected ok={1 if bridge_ok else 0}", flush=True)
+        print(f"WPB_TEST case=orphan_still_deleted ok={1 if orphan_ok else 0}", flush=True)
+        self.assertTrue(bridge_ok, detail)
+        self.assertTrue(orphan_ok, detail)
+
+    def test_wt_gc_case9_board_token_key_first(self):
+        # TOOL-JET-WT-GC-PROTECT-BRIDGE 補：wt_gc.board_token_file 先讀，原 jobs／source／notify
+        # 排後面、同檔去重；config.parse 真的載得到該鍵且 jobs.token_file 原樣；401 全滅只印
+        # JET_WT_GC_BOARD_FAIL why=unauthorized token=wt_gc.board_token_file（鍵名，不印權杖內容），
+        # 連呼兩次只印第一次（既有 _fail 去重）。看板呼叫用假 urlopen 回 401，不碰真看板。
+        import urllib.error
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from jet import config as jet_config
+
+        def _tok(name, secret):
+            p = os.path.join(self._tmp.name, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(secret + "\n")
+            return p
+
+        wt_tok = _tok("wt_token.txt", "secret-wt-token")
+        jobs_tok = _tok("jobs_token.txt", "secret-jobs-token")
+        src_tok = _tok("src_token.txt", "secret-src-token")
+        notify_tok = _tok("notify_token.txt", "secret-notify-token")
+        cfg = SimpleNamespace(
+            jobs_url="https://board.example", wt_gc_board_token_file=wt_tok,
+            jobs_token_file=jobs_tok, source={"url": "https://board.example", "token_file": src_tok},
+            notify_destinations=[{"token_file": notify_tok}])
+        order_ok = _board_token_files(cfg) == [wt_tok, jobs_tok, src_tok, notify_tok]
+        dedup_cfg = SimpleNamespace(
+            jobs_url="https://board.example", wt_gc_board_token_file=jobs_tok,
+            jobs_token_file=jobs_tok, source=None, notify_destinations=[])
+        dedup_ok = _board_token_files(dedup_cfg) == [jobs_tok]
+        parsed = jet_config.parse(
+            {"git": {"remote": "x"}, "cores": {"pool": "2-9"}, "commands": {"test": ["t"]},
+             "jobs": {"token_file": jobs_tok}, "wt_gc": {"board_token_file": wt_tok}})
+        parse_ok = (parsed.wt_gc_board_token_file == wt_tok
+                    and parsed.jobs_token_file == jobs_tok
+                    and _board_token_files(parsed) == [wt_tok, jobs_tok])
+
+        def _raise401(*args, **kwargs):
+            raise urllib.error.HTTPError("https://board.example/api/cards", 401,
+                                          "unauthorized", hdrs=None, fp=None)
+
+        fetcher = BoardCardsFetcher(cfg)
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=_raise401):
+                with _capture_logs() as msgs:
+                    result = fetcher()
+                with _capture_logs() as msgs2:
+                    result2 = fetcher()
+        except Exception:
+            print("WPB_TEST case=board_token_key_first ok=0", flush=True)
+            raise
+        fail_lines = [m for m in (msgs + msgs2) if "JET_WT_GC_BOARD_FAIL why=unauthorized" in m]
+        unauthorized_ok = (
+            result is None and result2 is None
+            and len(fail_lines) == 1
+            and "token=wt_gc.board_token_file" in fail_lines[0]
+            and not any("secret-" in m for m in (msgs + msgs2))
+        )
+        ok = bool(order_ok and dedup_ok and parse_ok and unauthorized_ok)
+        detail = (f"order_ok={order_ok} dedup_ok={dedup_ok} parse_ok={parse_ok} "
+                  f"unauthorized_ok={unauthorized_ok} order={_board_token_files(cfg)} "
+                  f"fail_lines={fail_lines} msgs={msgs} msgs2={msgs2}")
+        print(f"WPB_TEST case=board_token_key_first ok={1 if ok else 0}", flush=True)
+        self.assertTrue(ok, detail)
 
 
 if __name__ == "__main__":
