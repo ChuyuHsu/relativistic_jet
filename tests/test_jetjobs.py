@@ -10,7 +10,7 @@ import urllib.parse
 
 from jet import config, db, leases
 from jet.gitops import GitRepo
-from jet.jetjobs import JobRunner
+from jet.jetjobs import JobRunner, _leased_seconds
 from jet.scheduler import Scheduler
 from tests.fakes import FakeExecutor
 from tests.test_gitops import sh
@@ -229,6 +229,32 @@ class BoardJobTest(JobBase):
         self.assertEqual(json.loads(fin["result"]["artifacts"]["out.json"]["text"]), {"v": 1})
         self.assertTrue(self.remote_has("dev/x"))                   # 開發分支絕不刪
         self.assertFalse(self.remote_has("ci/results"))              # 看板模式不寫 git
+
+    def test_leased_seconds_pass_and_no_lease_infra(self):
+        """TOOL-QUOTA-NO-LEASE-FREE：跑完回報實際拿到核的秒數（>0）；等核逾時一次都沒拿到核判 infra 時帶 0。"""
+        self.assertEqual(_leased_seconds(None, None, 100.0), 0)
+        self.assertEqual(_leased_seconds(100.0, None, 160.0), 60.0)
+        self.assertEqual(_leased_seconds(100.0, 130.0, 999.0), 30.0)
+        self.b.jobs.append({"id": "QL1", "branch": "dev/x", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})
+        self.assertEqual(self.run_until_done(), "pass")
+        fin = self.b.reports[-1]
+        self.assertGreater(fin["result"]["leased_seconds"], 0)
+        self.b.jobs.append({"id": "QL0", "branch": "dev/x", "spec": {"cmd": "sleep 30", "cores": 1, "est_s": 60}})
+        self.s.jetjobs._scan_board()
+        row = self.con.execute("SELECT * FROM jetjobs WHERE board_id='QL0'").fetchone()
+        self.assertIsNotNone(row)
+        leases._end(self.con, row["lease_id"], "expired", time.time(), "等核逾時")   # 從沒授予過（granted_at 是空的）
+        for _ in range(30):
+            self.step()
+            st = self.con.execute("SELECT status FROM jetjobs WHERE board_id='QL0'").fetchone()
+            if st and st[0] == "infra":
+                break
+            time.sleep(0.05)
+        self.assertEqual(st[0], "infra")
+        fin0 = [r for r in self.b.reports if r.get("id") == "QL0" and r.get("status") == "infra"][-1]
+        print(f"\nQUOTA_LEASE_TEST pass_leased={fin['result']['leased_seconds']} no_lease={fin0['result']['leased_seconds']}", flush=True)
+        self.assertEqual(fin0["result"]["leased_seconds"], 0)
+        self.assertIsNone(fin0["result"]["seconds"])
 
     def test_unknown_branch_invalid(self):
         self.b.jobs.append({"id": "J2", "branch": "dev/nope", "spec": {"cmd": "true", "cores": 1, "est_s": 5}})

@@ -19,7 +19,7 @@ curl -H "authorization: Bearer $READ_TOKEN" $BOARD/api/jobs/J…        # status
 curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{"actor":"worker-1"}'   # 開跑前取消（queued／accepted／running 都可）
 ```
 
-`result`：`exit_code`、`reason`、`seconds`、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
+`result`：`exit_code`、`reason`、`seconds`、`leased_seconds`（實際拿到核的秒數：租約授予到放掉；一次都沒拿到核是 0）、`cores`、`captured`（含指定字的行）、`tail`（log 尾巴）、`artifacts`（`{路徑: {"text"|"base64": …}}`）、`log_on_host`。`ran_sha` 是實際測的提交。欄位意思同下表（`branch`／`commit` 取代 `job.json` 的 `commit`）。排隊器換版中斷的單會自己重跑。
 
 **D1 讀寫估算（accepted）**：每個請求的查詢次數不變（領單仍是一次 GET、回報仍是一次 UPDATE 起跳，Workers Free 每請求 50 次查詢的上限不受影響）；讀取列數只在啟動重收期間多一批 accepted（與 queued 各上限 50 列，收齊後不再帶 `include_accepted`）。寫入量每單多 1 列：`accepted` 回報是一筆影響 1 列的 UPDATE（送不出時照既有 report 重送，重送次數另計，順利時每單只多這 1 次）。以每日送單數 N 估：每天多約 N 列寫入，與原來的 `running`＋結束回報同量級（每單原本至少 2 次寫入，多這 1 次）；例如每天 200 張單，多約 200 列寫入。
 
@@ -67,7 +67,7 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 
 ## 測試額度（TEST-QUOTA；看板加總，預設只記不擋）
 
-每張卡合入前用了多少開發機時間（核心 × 秒）由看板加總。單屬於哪張卡：`group`（8+9 的 `submit_job.py --group`，預設就是卡號）對得到看板上的卡，或分支就是某張卡的分支；對不到卡的單（輪次、預熱、主線紅燈）不計入任何卡。跑完的單用排隊器回報的 `result.seconds`，在跑的算到現在，還在排的用預估（pending）；跑完卻沒有秒數也沒有起訖時間＝沒量到，用預估頂著算並在 `unmeasured_jobs` 標出來，不當 0。排隊器自測的用量不在這裡（之後要加由排隊器回報）。
+每張卡合入前用了多少開發機時間（核心 × 秒）由看板加總。單屬於哪張卡：`group`（8+9 的 `submit_job.py --group`，預設就是卡號）對得到看板上的卡，或分支就是某張卡的分支；對不到卡的單（輪次、預熱、主線紅燈）不計入任何卡。跑完的單優先用排隊器回報的 `result.leased_seconds`（實際拿到核的秒數；`infra` 而且一次都沒拿到核就是 0、不算沒量到），沒有這個欄位的舊單照舊用 `result.seconds` / 起訖時間，在跑的算到現在，還在排的用預估（pending）；跑完卻沒有秒數也沒有起訖時間＝沒量到，用預估頂著算並在 `unmeasured_jobs` 標出來，不當 0。排隊器自測的用量不在這裡（之後要加由排隊器回報）。
 
 - `POST /api/jobs` 回應多帶 `usage:{card, kind, used_core_min, pending_core_min, this_job_core_min, quota_core_min, over, mode}`；超過額度時記一筆在卡的紀錄與 `quota_notes`。
 - `GET /api/usage?card=<卡號>`：一張卡的用量、額度、加額紀錄。`GET /api/usage[?hours=24]`：這段時間各群組用量、超過額度的卡、記下的事（每天一頁用）。
@@ -81,7 +81,7 @@ curl -X POST $BOARD/api/jobs/J…/cancel -H "authorization: Bearer $TOKEN" -d '{
 1. 把結果寫進結果分支（預設 `ci/results`）：`jetjob/<分支名>/<sha 前 12 碼>/result.json`、`log_tail.txt`、`artifacts/...`，另覆寫 `jetjob/<分支名>/latest.json`。
 2. 刪掉那條 `jetjob/<名>` 分支（推了新提交就不刪，會接著跑新的）。
 
-`result.json` 欄位：`status`（pass／fail／timeout／invalid／infra／interrupted）、`exit_code`、`reason`、`seconds`、`cores`、`captured`、`tail`、`artifacts`、`log_on_host`（完整 log 在跑測試的機器上的路徑）。
+`result.json` 欄位：`status`（pass／fail／timeout／invalid／infra／interrupted）、`exit_code`、`reason`、`seconds`、`leased_seconds`、`cores`、`captured`、`tail`、`artifacts`、`log_on_host`（完整 log 在跑測試的機器上的路徑）。
 
 讀結果：
 
