@@ -7,13 +7,13 @@ import os
 from typing import List
 
 
-def test_pool(n: int) -> str:
+def pool_cores(n: int) -> str:
     """本行程可用核的最後 n 顆，config 解析器吃的字串格式（連續給區間、否則逗號列表）。
 
     可用核不到 n 顆就 raise，訊息寫清要幾核——不准 skip 假裝過。
     """
     if n < 1:
-        raise ValueError(f"test_pool 核數要至少 1 顆，收到 {n}")
+        raise ValueError(f"pool_cores 核數要至少 1 顆，收到 {n}")
     allowed: List[int] = sorted(os.sched_getaffinity(0))
     if len(allowed) < n:
         raise RuntimeError(f"測試核池要 {n} 顆核，本行程只有 {len(allowed)} 顆可用：{allowed}")

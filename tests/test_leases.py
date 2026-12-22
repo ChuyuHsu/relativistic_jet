@@ -5,7 +5,7 @@ import unittest
 
 from jet import config, db, leases, ops, store
 from jet.scheduler import Scheduler
-from tests._pool import test_pool
+from tests._pool import pool_cores
 from tests.fakes import FakeRepo, FakeExecutor
 
 
@@ -359,7 +359,7 @@ class CliRunTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = make_env(tmp.name)
         cfgd = env["cfg"]
-        cfgd["cores"] = {"pool": test_pool(4)}              # 測試只用自己的核段（本機可用的核）
+        cfgd["cores"] = {"pool": pool_cores(4)}             # 測試只用自己的核段（本機可用的核）
         with open(env["config"], "w", encoding="utf-8") as f:
             _json.dump(cfgd, f)
         os.makedirs(env["state"], exist_ok=True)
