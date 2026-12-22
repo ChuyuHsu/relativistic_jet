@@ -1,6 +1,7 @@
 """工作樹自動清理（TOOL-JET-WT-GC）：①卡變 merged 它的樹被刪；②卡被退樹留著；
 ③樹有租約（在用）不刪、放掉後下輪再刪；④碟超過水位從最舊的刪到 <70%、保護清單不碰；
-⑤--dry-run 只列出不刪。全用暫存假 repo 與注入的假卡資料，不碰真 repo、不讀真看板。
+⑤--dry-run 只列出不刪；⑥卡號比對改邊界 token（R3-2 不撞 R3-2c／R3-20／R3-2-extra，自身與 cw slug 精確路徑照刪）；
+⑦名字只對到已結束卡、又對到開卡時不刪。全用暫存假 repo 與注入的假卡資料，不碰真 repo、不讀真看板。
 """
 import logging
 import os
@@ -11,7 +12,7 @@ import unittest
 from contextlib import contextmanager
 
 from jet import cli
-from jet.wt_gc import WtGc, run_wt_gc_once, slug
+from jet.wt_gc import WtGc, _name_matches_card, run_wt_gc_once, slug
 
 BRANCH = "dev/tool-jet-wt-gc"
 CARD = "TOOL-JET-WT-GC"
@@ -207,6 +208,77 @@ class WtGcTest(unittest.TestCase):
             print("WTGC_TEST case=5 ok=0", flush=True)
             raise
         self._report(5, ok, detail)
+
+    def test_wt_gc_case6_card_token_boundary(self):
+        # 二審回歸：名字比對不可用裸子字串。R3-2 不撞 R3-2c／R3-20／R3-2-extra（含 _ 寫法），自身與 cw slug 精確路徑照刪。
+        unit_ok = (
+            _name_matches_card("wt_dev_r3-2", "R3-2")
+            and _name_matches_card("wt_r3-2", "R3-2")
+            and _name_matches_card("wt_r3_2", "R3-2")
+            and _name_matches_card("wt_r3-2c", "R3-2c")
+            and not _name_matches_card("wt_dev_r3-2c", "R3-2")
+            and not _name_matches_card("wt_r3-20", "R3-2")
+            and not _name_matches_card("wt_r3-2-extra", "R3-2")
+            and not _name_matches_card("wt_r3_2_extra", "R3-2")
+            and _name_matches_card("wt_dev_r3-2-extra", "R3-2-EXTRA")
+            and not _name_matches_card("wt_dev_tool-jet-main-audit-time", "TOOL-JET-MAIN-AUDIT")
+            and _name_matches_card("wt_dev_tool-jet-main-audit", "TOOL-JET-MAIN-AUDIT")
+            and not _name_matches_card("wt_pr-net-smoke-counters", "smoke")
+            and _name_matches_card("wt_pr-net-smoke-counters", "PR-NET-SMOKE-COUNTERS")
+            and not _name_matches_card("wt_fh-bot-01", "BOT-01")
+            and not _name_matches_card("wt_netev-01", "EV-01")
+        )
+        own_dash = self._plain_tree(os.path.join("tmp", "wt_dev_r3-2"))
+        own_under = self._plain_tree(os.path.join("tmp", "wt_r3_2"))
+        own_cw = self._plain_tree(os.path.join("tmp", "cw", "wt", "dev_r3-2"))
+        long_c = self._plain_tree(os.path.join("tmp", "wt_dev_r3-2c"))
+        long_20 = self._plain_tree(os.path.join("tmp", "wt_r3-20"))
+        long_extra = self._plain_tree(os.path.join("tmp", "wt_r3-2-extra"))
+        long_under_extra = self._plain_tree(os.path.join("tmp", "wt_r3_2_extra"))
+        long_cw = self._plain_tree(os.path.join("tmp", "cw", "wt", "dev_r3-2c"))
+        cards = [{"id": "R3-2", "branch": "dev/r3-2", "stage": "merged", "status": "merged"},
+                 {"id": "R3-2c", "branch": "dev/r3-2c", "stage": "reviewing", "status": "claimed"},
+                 {"id": "R3-20", "branch": "dev/r3-20", "stage": "developing", "status": "claimed"},
+                 {"id": "R3-2-EXTRA", "branch": "dev/r3-2-extra", "stage": "developing", "status": "claimed"}]
+        gc = WtGc([self.repo], cards_provider=lambda: cards,
+                  procs_provider=lambda: [], protected_paths_provider=lambda: [])
+        try:
+            with _capture_logs() as msgs:
+                summ = gc.run_once(now=self.now)
+            ok = (unit_ok
+                  and not os.path.exists(own_dash) and not os.path.exists(own_under)
+                  and not os.path.exists(own_cw)
+                  and os.path.exists(long_c) and os.path.exists(long_20)
+                  and os.path.exists(long_extra) and os.path.exists(long_under_extra)
+                  and os.path.exists(long_cw))
+            detail = (f"unit_ok={unit_ok} own_dash={os.path.exists(own_dash)} own_under={os.path.exists(own_under)} "
+                      f"own_cw={os.path.exists(own_cw)} long_c={os.path.exists(long_c)} long_20={os.path.exists(long_20)} "
+                      f"long_extra={os.path.exists(long_extra)} long_under_extra={os.path.exists(long_under_extra)} "
+                      f"long_cw={os.path.exists(long_cw)} summ={summ} msgs={msgs}")
+        except Exception:
+            print("WTGC_TEST case=6 ok=0", flush=True)
+            raise
+        self._report(6, ok, detail)
+
+    def test_wt_gc_case7_name_match_open_card_keeps_tree(self):
+        # 名字路徑歧義時不刪：wt_fh_bot_01 的 bot_01 尾段只靠名字同時對到已結束 BOT-01 與開著 FH-BOT-01。
+        own = self._plain_tree(os.path.join("tmp", "wt_bot_01"))
+        ambiguous = self._plain_tree(os.path.join("tmp", "wt_fh_bot_01"))
+        cards = [{"id": "BOT-01", "branch": "dev/bot-01", "stage": "merged", "status": "merged"},
+                 {"id": "FH-BOT-01", "branch": "dev/fh-bot-01", "stage": "developing", "status": "claimed"}]
+        gc = WtGc([self.repo], cards_provider=lambda: cards,
+                  procs_provider=lambda: [], protected_paths_provider=lambda: [])
+        try:
+            with _capture_logs() as msgs:
+                summ = gc.run_once(now=self.now)
+            ok = (not os.path.exists(own) and os.path.exists(ambiguous)
+                  and any("JET_WT_GC_SKIP why=open_card_match" in m and "card=BOT-01" in m
+                          and "open_card=FH-BOT-01" in m for m in msgs))
+            detail = f"own={os.path.exists(own)} ambiguous={os.path.exists(ambiguous)} summ={summ} msgs={msgs}"
+        except Exception:
+            print("WTGC_TEST case=7 ok=0", flush=True)
+            raise
+        self._report(7, ok, detail)
 
 
 if __name__ == "__main__":

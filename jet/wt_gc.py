@@ -2,7 +2,8 @@
 
 三段清理（每輪最多刪 MAX_PER_ROUND 棵，不卡主迴圈）：
   1. 看板事件：卡變成 merged／dropped 時刪掉它所有工作樹
-     （git worktree list 分支對到卡的分支、tmp/cw/wt/<slug(分支)>、名字含卡號小寫的 tmp/wt_*），
+     （git worktree list 分支對到卡的分支、tmp/cw/wt/<slug(分支)> 整名對到、
+     tmp/wt_* 名字以卡號獨立 token 結尾對到，不可用裸子字串），
      每刪一棵印 ``JET_WT_GC why=card_done card=<id> path=<相對路徑> gb=<大小>``。
      卡被退（rejected 等還在開著的狀態）不刪。處理過且全刪完的卡記在記憶體裡，
      之後每輪不再重掃；刪不掉（使用中／保護／額滿）的下輪重試，不記。
@@ -90,12 +91,37 @@ def predicted_branch(card_id: str) -> str:
 
 
 def _name_matches_card(basename: str, card_id: str) -> bool:
-    """tmp/wt_* 的名字含不含這張卡的小寫卡號（容忍 - 與 _ 混用：wt_tool_jet_wt_gc 也算）。"""
+    """tmp/wt_* 的名字是不是以這張卡的獨立 token 結尾（容忍 - 與 _ 混用：wt_tool_jet_wt_gc 也算）。
+
+    不可用裸子字串：R3-2 不得對到 R3-2c（後接 c）、R3-20（後接 0）、R3-2-extra（後接 -），
+    也不得對到 smoke 在 pr-net-smoke-counters 裡（前接 -、後接 -）。
+    邊界定法（跟 tmp/wt_* 命名慣例配合）：
+      * 前：開頭或 ``_`` 才算邊界。``_`` 是 wt_ 前綴、slug 的 / 與前綴詞（dev_、session_）的分隔符，
+        本身不是卡號的一部分；英數字、``-``、``.`` 在前都擋下（那表示卡號是更長卡號的中段或尾段）。
+      * 後：必須到名字結尾。英數字、``-``、``_``、``.`` 在後都擋下——``_`` 在後面可能接更長卡號的
+        下一段（把 - 換成 _ 的寫法，如 _time、_extra），所以後面不准有任何字元。
+    """
     low = str(basename or "").lower()
-    cid = str(card_id or "").lower()
+    cid = str(card_id or "").strip().lower()
     if not cid:
         return False
-    return cid in low or cid.replace("-", "_") in low
+    dash = cid.replace("_", "-")
+    variants: List[str] = []
+    for v in (dash, dash.replace("-", "_")):
+        if v and v not in variants:
+            variants.append(v)
+    for v in variants:
+        pos = 0
+        while True:
+            i = low.find(v, pos)
+            if i < 0:
+                break
+            before_ok = i == 0 or low[i - 1] == "_"
+            after_ok = i + len(v) == len(low)
+            if before_ok and after_ok:
+                return True
+            pos = i + 1
+    return False
 
 
 def repo_roots_from_cfg(cfg) -> List[str]:
@@ -455,7 +481,7 @@ class WtGc:
         if cards is not None:
             done_cards = [c for c in cards if card_done_stage(c)]
             open_cards = [c for c in cards if not card_done_stage(c)]
-            # 1. 卡結束：刪它所有樹（對到分支／cw slug 路徑／wt_* 名字含卡號）
+            # 1. 卡結束：刪它所有樹（對到分支／cw slug 精確路徑／wt_* 名字 token 路徑）
             for card in done_cards:
                 cid = str(card.get("id") or derive_card_id(card.get("branch") or ""))
                 if cid in self._done_seen and not dry_run:
@@ -466,6 +492,22 @@ class WtGc:
                     rp = os.path.realpath(cand.path)
                     if cand.rel in summary["deleted"] or cand.rel in summary["dry"]:
                         continue
+                    # 名字路徑是啟發式：只靠名字對到已結束卡、又同時對到任何開著的卡時不刪（_ 寫法尾段
+                    # 歧義如 BOT-01 對到 fh_bot_01），等開卡結束再由它那段刪。精確路徑對到已結束卡不受此限。
+                    if self._matches_card_by_name(cand, card) and not self._matches_card_exact(cand, card):
+                        open_hit = ""
+                        for oc in open_cards:
+                            if self._matches_card(cand, oc):
+                                open_hit = str(oc.get("id") or derive_card_id(oc.get("branch") or ""))
+                                break
+                        if open_hit:
+                            key = f"open_match:{cid}:{rp}"
+                            if key not in self._skip_seen:
+                                self._skip_seen.add(key)
+                                log.info("JET_WT_GC_SKIP why=open_card_match card=%s open_card=%s path=%s",
+                                         cid, open_hit, cand.rel)
+                            all_ok = False
+                            continue
                     st, _sz = try_delete(cand, "card_done", cid)
                     attempted.add(rp)
                     if st not in ("deleted", "dry"):
@@ -567,8 +609,10 @@ class WtGc:
                 by_path[rp] = Candidate(rp, br, root)
         return [by_path[k] for k in sorted(by_path)]
 
-    def _matches_card(self, cand: Candidate, card: dict) -> bool:
-        """這棵樹是不是這張卡的：分支對到卡的分支、路徑是 tmp/cw/wt/<slug(分支)>、或在 tmp/wt_* 裡名字含卡號小寫。"""
+    def _matches_card_exact(self, cand: Candidate, card: dict) -> bool:
+        """精確對到卡的路徑（保留原判法，不准放寬）：
+        git 登記分支 == 卡分支，或路徑是 tmp/cw/wt/<slug(分支)>——slug 是整名相等（含 predicted_branch
+        推導出的名字），不是子字串，長卡號如 R3-2c 的 slug 不會對到 R3-2。"""
         branch = str(card.get("branch") or "")
         cid = str(card.get("id") or derive_card_id(branch))
         if branch and cand.branch and cand.branch == branch:
@@ -579,10 +623,19 @@ class WtGc:
         if os.path.basename(os.path.dirname(cand.path)) == "wt" and os.path.basename(cand.path) in cw_names \
                 and os.path.basename(os.path.dirname(os.path.dirname(cand.path))) == "cw":
             return True
-        parent = os.path.basename(os.path.dirname(cand.path))
-        if parent == "tmp" and os.path.basename(cand.path).startswith("wt_") and _name_matches_card(os.path.basename(cand.path), cid):
-            return True
         return False
+
+    def _matches_card_by_name(self, cand: Candidate, card: dict) -> bool:
+        """tmp/wt_* 名字路徑：名字以卡號獨立 token 結尾才算（見 _name_matches_card，不可用裸子字串）。"""
+        branch = str(card.get("branch") or "")
+        cid = str(card.get("id") or derive_card_id(branch))
+        parent = os.path.basename(os.path.dirname(cand.path))
+        return parent == "tmp" and os.path.basename(cand.path).startswith("wt_") \
+            and _name_matches_card(os.path.basename(cand.path), cid)
+
+    def _matches_card(self, cand: Candidate, card: dict) -> bool:
+        """這棵樹是不是這張卡的：精確路徑（分支／cw slug 整名）或 tmp/wt_* 名字 token 路徑。"""
+        return self._matches_card_exact(cand, card) or self._matches_card_by_name(cand, card)
 
     # ---------- 保護與使用中 ----------
     def _is_protected(self, cand: Candidate) -> bool:
