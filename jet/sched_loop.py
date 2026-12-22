@@ -66,8 +66,12 @@ class LoopMixin:
             except MainMoved:
                 store.apply_event(c, r["name"], Event.BATCH_DEFERRED)
                 return
-            except Exception:
-                store.apply_event(c, r["name"], Event.BATCH_DEFERRED)   # 推失敗（含遠端頭已動）：下一輪重試，不硬推
+            except Exception as e:
+                if not is_stg:
+                    raise                                  # 主線照舊：只有 MainMoved 延後，其他錯照原本往外丟（一審 1）
+                store.apply_event(c, r["name"], Event.BATCH_DEFERRED)   # 推 staging 失敗（含遠端頭已動）：下一輪重試，不硬推
+                store.add_event(c, "queue_error", r["name"], f"推 staging 失敗：{e!r}"[:300])
+                log.warning("STAGING_MERGE push_fail card=%s why=%r", r["name"], e)
                 return
             store.apply_event(c, r["name"], Event.BATCH_MERGED, merged_sha=new)
             if is_stg:

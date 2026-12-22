@@ -356,3 +356,19 @@ class CycleGit(GBase):
         sh(self.dev, "push", "-q", "origin", "HEAD:main")
         r.fetch()
         self.assertEqual(r.back_merge(stg, r.main_sha()), (None, ["b.txt"]))
+
+
+class CycleRestart(CycleBase):
+    def test_subset_relaunched_after_restart(self):
+        """子集跑到一半排隊器重啟（工作清空）：穩定化看到沒在跑、pending 還在，就重排同一個子集（一審 2）。"""
+        self.mk_cyc(delay=3)
+        self.repo.main_red = {"x"}
+        self.go(until=lambda: self.cyc()["state"] == "STABILIZE")
+        self.repo.add("dev/stg/a"); self.appr("dev/stg/a")
+        self.go(until=lambda: any(j.kind == "cycle_subset" for j in self.s.jobs.values()))
+        for rid in list(self.s.jobs):
+            if self.s.jobs[rid].kind == "cycle_subset":
+                self.s.jobs.pop(rid)                     # 模擬重啟：工作不見了
+        self.assertEqual(self.cyc()["pending"], "subset")
+        self.tick(2)
+        self.assertTrue(any(j.kind == "cycle_subset" for j in self.s.jobs.values()))

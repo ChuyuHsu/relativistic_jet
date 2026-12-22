@@ -225,7 +225,7 @@ class CycleMixin:
             self._cycle_urgent_wait = kind                        # 等核：軟搶佔開始生效
             return False
         self._cycle_urgent_wait = None
-        st["pending"] = None
+        st["pending"] = "subset" if kind == "cycle_subset" else "full"   # 收到結果才清（重啟後沒在跑會重排；一審 2）
         if kind == "cycle_subset":
             log.info("CYCLE subset items=%d sha=%s", len(only.split(",")), _s9(sha))
             self._cycle_save(st)
@@ -304,6 +304,7 @@ class CycleMixin:
             return
         if j.head_sha != st.get("staging_sha") or st["state"] not in ("FULL_TEST", "STABILIZE"):
             return                                                # staging 已換頭（或週期已往前）：舊結果丟掉
+        st["pending"] = None
         failed = set(res.failed_items or ())
         if res.status == "timeout" and not failed:
             failed = set(j.only.split(",")) if getattr(j, "only", None) else {"timeout"}
@@ -411,8 +412,9 @@ class CycleMixin:
                 if j.kind in CYCLE_KINDS and j.head_sha != cur:
                     try:
                         self.executor.cancel(j.handle)
-                    finally:
-                        self._release_job(rid, "cancelled")
+                    except Exception as e:
+                        log.warning("CYCLE cancel_fail run=%s why=%r", rid, e)
+                    self._release_job(rid, "cancelled")
         if st.get("pending") and not self._cycle_running():
             self._cycle_launch(st, "cycle_subset" if st["pending"] == "subset" else "cycle")
         mid = getattr(self.cfg, "cycle_midsync_s", 14400)
@@ -449,6 +451,7 @@ class CycleMixin:
             st["virtual_stable"] = sha
         st["promoted_at"] = self.clock()
         st["refused"] = None
+        st["bm_tried"] = None                                     # 中途回流試過的不算：進回流重試一次、撞了照發事件（一審 4）
         self._cycle_go(st, "BACK_MERGE", "promoted" if self._cycle_mode() == "push" else "promoted_dry")
         self._cycle_back_merge(st)
 

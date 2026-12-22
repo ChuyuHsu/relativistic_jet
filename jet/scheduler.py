@@ -827,11 +827,17 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         if not self._is_staging_card(name):
             return False
         if self._cycle_mode() == "dry":
-            log.info("STAGING_MERGE refused=cycle_dry card=%s", name)    # dry 不推 staging：修卡也不合
-            return True
-        if staging.is_stabilizing(store.get_meta(self.con, "cycle_state")):
+            why = "cycle_dry"                                   # dry 不推 staging：修卡也不合
+        elif staging.is_stabilizing(store.get_meta(self.con, "cycle_state")):
             return False
-        log.info(staging.refusal_line(name))
+        else:
+            why = "not_stabilizing"
+        seen = getattr(self, "_stg_refused", None)
+        if seen is None:
+            seen = self._stg_refused = {}
+        if seen.get(name) != why:                               # 同一張卡同一理由只印一次（一審 3）
+            seen[name] = why
+            log.info(staging.refusal_line(name) if why == "not_stabilizing" else "STAGING_MERGE refused=cycle_dry card=%s" % name)
         return True
 
     def _base_for(self, row) -> str:
