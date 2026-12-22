@@ -415,3 +415,26 @@ class BoardJobTest(JobBase):
         print(f"\nJOB_WINDOW_CANCEL_AFTER ok={ok} accepted={int(accepted_ok)} local={row[0] if row else None} "
               f"started={row[1] if row else None} ran={int(ran)} lease={lease[0] if lease else None}", flush=True)
         self.assertEqual(ok, 1)
+
+    def test_job_envinvalid_three_cases(self):
+        """TOOL-JET-JOB-ENVINVALID：rc 3 且 log 有行首 VERDICT ENV_INVALID 才 invalid；
+        rc 3 沒那行、或有那行 rc 不是 3，照舊 fail。"""
+        cases = [
+            ("EI1", "printf 'VERDICT ENV_INVALID no_env\\n'; exit 3", "invalid", 3),
+            ("EI2", "printf 'hello\\n'; exit 3", "fail", 3),
+            ("EI3", "printf 'VERDICT ENV_INVALID no_env\\n'; exit 1", "fail", 1),
+        ]
+        ok = 0
+        for bid, cmd, expect, expect_rc in cases:
+            self.b.jobs.append({"id": bid, "branch": "dev/x",
+                                "spec": {"cmd": cmd, "cores": 1, "est_s": 10}})
+            got = self.run_until_done()
+            fin = self.b.reports[-1] if self.b.reports else {}
+            result = fin.get("result") or {}
+            case_ok = (got == expect and fin.get("status") == expect
+                       and result.get("exit_code") == expect_rc)
+            if expect == "invalid":
+                case_ok = case_ok and "VERDICT ENV_INVALID" in (result.get("reason") or "")
+            ok += 1 if case_ok else 0
+        print(f"\nJOB_ENVINVALID_TEST n=3 ok={ok}", flush=True)
+        self.assertEqual(ok, 3)

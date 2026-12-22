@@ -673,8 +673,25 @@ class JobRunner:
         lease = con.execute("SELECT status, deadline FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
         timed_out = lease is not None and (lease["status"] == "expired" or
                                            (lease["deadline"] is not None and self.s.clock() >= lease["deadline"]))
-        self._finish(r, "timeout" if timed_out else ("pass" if rc == 0 else "fail"), rc,
-                     "超過最長時間被收回" if timed_out else None)
+        if timed_out:
+            self._finish(r, "timeout", rc, "超過最長時間被收回")
+            return
+        if rc == 0:
+            self._finish(r, "pass", rc, None)
+            return
+        # 環境無效：結束碼 3 且 log 有行首 VERDICT ENV_INVALID 才判 invalid（缺任一條件照舊 fail）；不自動重跑
+        if rc == 3:
+            lf = self.logs.get(r["id"])
+            if lf:
+                try:
+                    lf.flush()
+                except Exception:
+                    pass
+            env_line = _env_invalid_line(r["log_path"])
+            if env_line:
+                self._finish(r, "invalid", rc, f"環境無效（ENV_INVALID）：{env_line}")
+                return
+        self._finish(r, "fail", rc, None)
 
     # ---------- 收尾 ----------
     def _finish(self, r, status: str, rc: Optional[int], why: Optional[str]) -> None:
@@ -738,6 +755,21 @@ class JobRunner:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _env_invalid_line(path: Optional[str]) -> Optional[str]:
+    """log 裡行首 `VERDICT ENV_INVALID` 的那一行（沒有回 None）。只認行首，避免內文提到字面就誤判。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line.startswith("VERDICT ENV_INVALID"):
+                    return line
+    except OSError:
+        return None
+    return None
 
 
 def _quiet_exit(ctx) -> None:
