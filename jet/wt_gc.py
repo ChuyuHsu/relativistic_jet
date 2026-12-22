@@ -14,8 +14,9 @@
      刪到 70% 以下為止，印 ``why=disk ... used=<GB> quota=<GB>``；卡還開著也可刪。
 
 不准刪的（明寫保護清單，命中印 ``JET_WT_GC_SKIP why=protected``，同一棵只印第一次防洗版）：
-  jet 自己的版本樹（~/jet/releases、~/jet/current）、主 repo 根目錄本身、tmp/cw/tool，
-  以及 evidence／results 分支的工作樹（分支任一段是 evidence 或 results）。
+  jet 自己的版本樹（~/jet/releases、~/jet/current）、主 repo 根目錄本身、tmp/cw/tool、
+  evidence／results 分支的工作樹（分支任一段是 evidence 或 results），
+  以及相對 repo 根目錄在 .claude/worktrees/ 前綴底下的工作樹（Claude 遙控會話樹）。
 
 ``~/jet/sweep_old_worktrees.py``（每日 cron，repo 外）的邏輯收進這一支：掃的範圍
 （tmp/wt_*、tmp/cw/wt/*）、活行程比對（cwd／cmdline／environ）、最新修改時間、
@@ -56,7 +57,8 @@ MAX_PER_ROUND = 20           #一輪最多刪幾棵，別卡主迴圈太久
 BOARD_TIMEOUT_S = 5.0
 DONE_STAGES = ("merged", "dropped")
 PROTECTED_BRANCH_SEGMENTS = ("evidence", "results")   #分支任一段是這兩個就不刪（含 ci/results）
-PROTECTED_REL_PATHS = ("tmp/cw/tool",)                #相對 repo 根目錄
+PROTECTED_REL_PATHS = ("tmp/cw/tool",)                #相對 repo 根目錄（整路徑比對）
+PROTECTED_REL_PREFIXES = (".claude/worktrees/",)      #相對 repo 根目錄的前綴（該目錄底下整棵都不刪）
 PROTECTED_ABS_ROOTS = ("~/jet/releases", "~/jet/current")   #jet 自己的版本樹
 
 
@@ -190,34 +192,66 @@ def _run_git(argv: List[str]) -> Tuple[int, str]:
         return -1, ""
 
 
-def _board_token_files(cfg) -> List[str]:
-    """既有設定裡可能帶看板權杖的檔案（jobs／source／notify 目的地），照順序去重。"""
-    out: List[str] = []
+def _wt_gc_board_token_file(cfg) -> str:
+    """wt-gc 專用看板權杖設定（wt_gc.board_token_file）的值。cfg 形狀容忍：
+    Config 欄位 wt_gc_board_token_file、wt_gc 屬性（dict 或物件的 board_token_file）、
+    或 cfg 本身是 dict（{"wt_gc": {"board_token_file": ...}}）。"""
+    if isinstance(cfg, dict):
+        v = cfg.get("wt_gc_board_token_file") or ""
+        if v:
+            return str(v)
+        sec = cfg.get("wt_gc")
+        if isinstance(sec, dict):
+            return str(sec.get("board_token_file") or "")
+        return ""
+    v = getattr(cfg, "wt_gc_board_token_file", "") or ""
+    if v:
+        return str(v)
+    sec = getattr(cfg, "wt_gc", None)
+    if isinstance(sec, dict):
+        return str(sec.get("board_token_file") or "")
+    if sec is not None:
+        return str(getattr(sec, "board_token_file", "") or "")
+    return ""
 
-    def add(p) -> None:
+
+def _board_token_sources(cfg) -> List[Tuple[str, str]]:
+    """[(設定鍵名, 權杖檔), ...]：wt_gc.board_token_file 先讀，原 jobs／source／notify 三個照舊排後面，
+    同一支檔去重（只留第一次出現的鍵名）。鍵名只給 401 時印出診斷用，不印權杖內容。"""
+    out: List[Tuple[str, str]] = []
+
+    def add(key: str, p) -> None:
         p = str(p or "")
-        if p and p not in out:
-            out.append(p)
+        if p and p not in [q for _k, q in out]:
+            out.append((key, p))
 
-    add(getattr(cfg, "jobs_token_file", "") or "")
+    add("wt_gc.board_token_file", _wt_gc_board_token_file(cfg))
+    add("jobs.token_file", getattr(cfg, "jobs_token_file", "") or "")
     src = getattr(cfg, "source", None) or {}
     if isinstance(src, dict):
-        add(src.get("token_file") or "")
+        add("source.token_file", src.get("token_file") or "")
     for d in getattr(cfg, "notify_destinations", None) or []:
         if isinstance(d, dict):
-            add(d.get("token_file") or "")
+            add("notify.token_file", d.get("token_file") or "")
     return out
 
 
+def _board_token_files(cfg) -> List[str]:
+    """可能帶看板權杖的檔案（wt_gc 專用鍵先讀，jobs／source／notify 照舊排後面），照順序去重。"""
+    return [p for _k, p in _board_token_sources(cfg)]
+
+
 class BoardCardsFetcher:
-    """讀看板全部卡（GET /api/cards?all=1，權杖用既有設定）。帶 ETag：304 就沿用上一次成功的清單。
-    讀不到回 None（呼叫端退回本機依據或整段跳過）；同樣的失敗原因只印第一次，防洗版。"""
+    """讀看板全部卡（GET /api/cards?all=1，權杖先讀 wt_gc.board_token_file 專用鍵、其餘照既有設定）。
+    帶 ETag：304 就沿用上一次成功的清單。讀不到回 None（呼叫端退回本機依據或整段跳過）；
+    同樣的失敗原因只印第一次，防洗版；401 全滅時印 token=<設定鍵名>（只印鍵名，不印權杖內容）。"""
 
     def __init__(self, cfg, timeout: float = BOARD_TIMEOUT_S):
         self.cfg = cfg
         self.timeout = timeout
         self.base, _tf = board_destination(cfg)
-        self._tokens = _board_token_files(cfg)
+        self._token_sources = _board_token_sources(cfg)
+        self._tokens = [p for _k, p in self._token_sources]
         self._etag: Optional[str] = None
         self._cache: Optional[List[dict]] = None
         self._tok_ok: Optional[str] = None    # 上次成功的權杖檔（換權杖時 ETag 不沿用）
@@ -232,8 +266,9 @@ class BoardCardsFetcher:
         if not self.base:
             self._fail("no_board_url")
             return None
-        tokens: List[Optional[str]] = self._tokens or [None]
-        for tf in tokens:
+        sources: List[Tuple[Optional[str], Optional[str]]] = list(self._token_sources) or [(None, None)]
+        unauthorized_key: Optional[str] = None      # 第一個吃到 401／403 的設定鍵名（最後印 token=<鍵名>）
+        for key_name, tf in sources:
             tok = ""
             if tf:
                 try:
@@ -258,6 +293,8 @@ class BoardCardsFetcher:
                 if e.code == 304 and self._cache is not None:
                     return self._cache
                 if e.code in (401, 403):
+                    if unauthorized_key is None:
+                        unauthorized_key = key_name
                     continue                      # 這支權杖讀不到卡，換下一支設定裡的
                 self._fail(f"http_{e.code}")
                 return None
@@ -280,7 +317,10 @@ class BoardCardsFetcher:
             self._tok_ok = tf
             self._warned.clear()
             return data
-        self._fail("unauthorized")
+        if unauthorized_key:
+            self._fail(f"unauthorized token={unauthorized_key}")   # 只印設定鍵名，不印權杖內容
+        else:
+            self._fail("unauthorized")
         return None
 
 
@@ -649,6 +689,10 @@ class WtGc:
             rel = ""
         for pre in PROTECTED_REL_PATHS:
             if rel == pre or rel.startswith(pre + os.sep):
+                return True
+        for pre in PROTECTED_REL_PREFIXES:
+            pfx = str(pre).strip("/").replace("/", os.sep)
+            if rel == pfx or rel.startswith(pfx + os.sep):
                 return True
         for pre in list(PROTECTED_ABS_ROOTS) + self._extra_protected:
             ap = os.path.realpath(os.path.expanduser(str(pre)))
