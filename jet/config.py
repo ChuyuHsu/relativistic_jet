@@ -83,6 +83,7 @@ class Config:
     jobs_max_artifact_kb: int = 512
     jobs_url: str = ""                # 看板網址（有給就從看板領測試單，不看 jetjob/* 分支）
     jobs_token_file: str = ""
+    wt_gc_mode: str = "on"             # wt_gc.mode：off 不清／dry 只印不刪（同 --dry-run）／on 照刪；主迴圈每輪讀（熱重載）
     wt_gc_board_token_file: str = ""   # wt_gc.board_token_file：wt-gc 專用看板 token 檔（_board_token_files 先讀它，不改 jobs.token_file）
     jobs_poll_s: int = 30
     lease_max_s: int = 7200           # 租約最長秒數上限
@@ -300,6 +301,7 @@ def parse(d: dict) -> Config:
         jobs_max_artifact_kb=int((d.get("jobs") or {}).get("max_artifact_kb", 512)),
         jobs_url=str((d.get("jobs") or {}).get("url", "")).rstrip("/"),
         jobs_token_file=os.path.expanduser(str((d.get("jobs") or {}).get("token_file", ""))),
+        wt_gc_mode=_wt_gc_mode((d.get("wt_gc") or {}).get("mode", "on")),
         wt_gc_board_token_file=os.path.expanduser(str((d.get("wt_gc") or {}).get("board_token_file", ""))),
         jobs_poll_s=int((d.get("jobs") or {}).get("poll_seconds", 30)),
         lease_heartbeat_s=int(lim.get("lease_heartbeat_s", 180)),
@@ -676,6 +678,16 @@ def load(path: str, base_path: Optional[str] = None) -> Config:
     cfg = parse(deep_merge(base, override))
     cfg.base_config_path = os.path.abspath(resolved)
     return cfg
+
+
+WT_GC_MODES = ("off", "dry", "on")
+
+
+def _wt_gc_mode(v) -> str:
+    m = str(v if v is not None else "on").strip().lower()
+    if m not in WT_GC_MODES:
+        raise ConfigError(f"wt_gc.mode 只能是 {'／'.join(WT_GC_MODES)}，收到 {v!r}")
+    return m
 
 
 def safe_reload(path: str, old: Optional[Config], base_path: Optional[str] = None) -> Config:
