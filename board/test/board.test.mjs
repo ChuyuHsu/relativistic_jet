@@ -100,7 +100,7 @@ async function reviewingCard(e, id, owner = 'dev-a') {
   return c;
 }
 
-test('BDM 純文件卡：無分支 open／claimed 加 40 碼 hash 收 merged；有分支 409、壞 hash 400、審查中 409', async () => {
+test('BDM 純文件卡：無分支 open／claimed 與領卡有分支沒送審加 40 碼 hash 收 merged；送審過 409、壞 hash 400、審查中 409', async () => {
   const e = env();
   await mk(e, 'docopen');
   assert.equal((await call(e, 'PATCH', '/api/cards/docopen', { status: 'merged', merged_commit: 'xyz', actor: 'OpusHigh' })).status, 400);
@@ -119,16 +119,23 @@ test('BDM 純文件卡：無分支 open／claimed 加 40 碼 hash 收 merged；�
   assert.equal(ok2.status, 200);
   assert.equal((await ok2.json()).stage, 'merged');
   console.log('BDM doc_merged=ok');
-  await mk(e, 'branched');
-  await call(e, 'POST', '/api/claim', { id: 'branched', owner: 'A' });
-  const br = await call(e, 'PATCH', '/api/cards/branched', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' });
-  assert.equal(br.status, 409);
-  assert.match((await br.json()).error, /有分支的卡由排隊器收 merged/);
-  console.log(`BDM branch_merged=${br.status}`);
+  await mk(e, 'claimeddoc');
+  await call(e, 'POST', '/api/claim', { id: 'claimeddoc', owner: 'A' });   // 領卡就配了分支 dev/claimeddoc，但從沒送審過
+  const br = await call(e, 'PATCH', '/api/cards/claimeddoc', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' });
+  assert.equal(br.status, 200);
+  assert.equal((await br.json()).stage, 'merged');
+  console.log('BDM claimed_doc_merged=ok');
+  const desired = await (await call(e, 'GET', '/api/queue/desired')).json();   // 收成 merged 後排隊器拉分支清單不該再列出它
+  const notListed = !desired.some(x => x.branch === 'dev/claimeddoc') ? 1 : 0;
+  assert.equal(notListed, 1);
+  console.log(`BDM claimed_doc_not_listed=${notListed}`);
   await call(e, 'POST', '/api/import', { cards: [{ id: 'docrev', title: '審查中卡', status: 'claimed' }] });
   assert.equal((await call(e, 'POST', '/api/cards/docrev/submit', { commit: SHA40, actor: 'dev-a' })).status, 200);
   assert.equal((await getCardBdm(e, 'docrev')).stage, 'reviewing');
-  assert.equal((await call(e, 'PATCH', '/api/cards/docrev', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' })).status, 409);
+  const subMerged = await call(e, 'PATCH', '/api/cards/docrev', { status: 'merged', merged_commit: SHA40, actor: 'OpusHigh' });
+  assert.equal(subMerged.status, 409);
+  assert.match((await subMerged.json()).error, /由排隊器收 merged/);
+  console.log(`BDM submitted_merged=${subMerged.status}`);
 });
 
 test('BDM 審查認領：空欄認領、同人再認領、別人搶 409 帶認領人與分鐘、別人放手 409、本人放手、放行清空', async () => {

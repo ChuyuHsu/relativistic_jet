@@ -699,14 +699,14 @@ async function handleInner(req, env, ctx, gated = false) {
       await log(db, id, actor, '補寫放棄理由' + (body.note ? `：${body.note}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
     }
-    // 純文件卡直推 main 收 merged（TOOL-BOARD-DOC-MERGED-CLAIM）：只有從沒走排隊器（branch 空）、open／claimed（stage new／developing）、merged_commit 40 碼十六進位三者都成立才准；看板不查 git，hash 由呼叫者負責，事件照記供查帳
+    // 純文件卡直推 main 收 merged（TOOL-BOARD-DOC-MERGED-CLAIM／TOOL-BOARD-DOC-CLAIMED-MERGED）：只有從沒送審過（submitted_commit 與 approved_commit 都空；有沒有分支名不管，領卡時配的分支不算）、open／claimed（stage new／developing）、merged_commit 40 碼十六進位都成立才准，送審過（含被退回）照舊由排隊器收；看板不查 git，hash 由呼叫者負責，事件照記供查帳
     if (body.status === 'merged') {
       const stage = stageOf(c);
-      if (c.branch) return json({ error: '有分支的卡由排隊器收 merged', stage }, 409);
+      if (c.submitted_commit || c.approved_commit) return json({ error: '送審過的卡由排隊器收 merged', stage }, 409);
       const mergedCommit = String(body.merged_commit ?? '').trim();
       if (!/^[0-9a-f]{40}$/i.test(mergedCommit)) return json({ error: 'merged_commit 要是 40 碼十六進位', stage }, 400);
       if (!['new', 'developing'].includes(stage)) return json({ error: `現在是「${stage}」，只有 open 或 claimed 的純文件卡能收 merged`, stage }, 409);
-      const r = await db.prepare("UPDATE cards SET status='merged',phase='merged',phase_at=?,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status IN ('open','claimed') AND (branch IS NULL OR branch='') RETURNING id").bind(now(), now(), id).all();
+      const r = await db.prepare("UPDATE cards SET status='merged',phase='merged',phase_at=?,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status IN ('open','claimed') AND IFNULL(submitted_commit,'')='' AND IFNULL(approved_commit,'')='' RETURNING id").bind(now(), now(), id).all();
       if (r.results.length !== 1) return json({ error: '同時有別人改了這張卡，請重讀後再試', stage }, 409);
       await log(db, id, actor, `純文件直推 main ${mergedCommit.slice(0, 9)}` + (body.note ? `：${String(body.note).slice(0, 300)}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
