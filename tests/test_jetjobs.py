@@ -12,6 +12,7 @@ from jet import config, db, leases
 from jet.gitops import GitRepo
 from jet.jetjobs import JobRunner
 from jet.scheduler import Scheduler
+from tests._pool import test_pool
 from tests.fakes import FakeExecutor
 from tests.test_gitops import sh
 
@@ -31,7 +32,7 @@ class JobBase(unittest.TestCase):
         sh(self.dev, "push", "-q", "origin", "main")
         d = {"git": {"remote": self.remote}, "paths": {"state_dir": os.path.join(self.tmp, "st"),
                                                          "work_dir": os.path.join(self.tmp, "work")},
-             "cores": {"pool": "92-95", "selftest_cores": 1, "batch_cores": 1},
+             "cores": {"pool": test_pool(4), "selftest_cores": 1, "batch_cores": 1},
              "commands": {"test": ["t"]}, "limits": {"batch_max": 2, "lease_grace_s": 1},
              "workflow": {"mode": "direct_merge", "loop": {"enabled": False}}, "jobs": {"enabled": True}}
         self.cfg = config.parse(d)

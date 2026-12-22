@@ -8,6 +8,7 @@ from unittest import mock
 
 from jet import api, config, db, jetjobs, leases, ops, serve
 from jet.scheduler import Scheduler
+from tests._pool import test_pool
 from tests.fakes import FakeExecutor, FakeRepo
 from tests import test_jetjobs as tj
 
@@ -52,7 +53,7 @@ class CliBusyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = make_env(tmp.name)
         cfgd = env["cfg"]
-        cfgd["cores"] = {"pool": "92-95"}
+        cfgd["cores"] = {"pool": test_pool(4)}
         with open(env["config"], "w", encoding="utf-8") as f:
             json.dump(cfgd, f)
         os.makedirs(env["state"], exist_ok=True)
