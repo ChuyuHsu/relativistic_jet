@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -147,6 +148,7 @@ class Config:
     cycle_hook_cmd: Optional[List[str]] = None    # commands.cycle_hook：事件 JSON 從 stdin 餵進去
     wip_cap_mode: str = "off"         # policy.wip_cap：off｜dry｜on
     stable_gate_cmd: Optional[List[str]] = None   # commands.stable_gate：閘門指令，{sha} {stable} {results} 會被換掉；要印 JSON（ok、new_red、unaccepted…）
+    disk_hook: Optional[str] = None   # commands.disk_hook：blocked: disk 通知鉤子（字串或字串陣列，正規成字串；wt_gc 從 stdin 餵 JSON）
     guard_gate: str = "off"           # 護欄檔閘門：off｜mark（每張卡問分類指令有沒有碰護欄檔，發 card_class 給看板；只標示，不改狀態）
     early_conflict: bool = False      # 提早撞檔檢查：還沒放行的卡一推上來就試合，撞了發 conflict_early（只通知，不退回）
     compose_regen: Optional[dict] = None   # compose.regen（選配）：{cmd: [...], paths: [...], timeout_s, message}；沒設＝不重產
@@ -182,6 +184,17 @@ def _job_env(v) -> tuple:
     if not isinstance(v, dict) or not all(isinstance(k, str) and k and isinstance(x, str) for k, x in v.items()):
         raise ConfigError("env 必須是 {名: 字串值} 的物件")
     return tuple(sorted(v.items()))
+
+
+def _disk_hook(v):
+    """commands.disk_hook：非空字串原樣用；字串陣列用 shlex.join 正規成一個字串；其他型別／空值報錯。"""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.strip() or None
+    if isinstance(v, list) and v and all(isinstance(x, str) and x for x in v):
+        return shlex.join(v)
+    raise ConfigError("commands.disk_hook 必須是非空字串或非空字串陣列")
 
 
 def leftover_roots(cfg) -> tuple:
@@ -317,6 +330,7 @@ def parse(d: dict) -> Config:
         cycle_midsync_s=(d.get("cycle") or {}).get("midsync_s", 14400),
         cycle_hook_cmd=cmds.get("cycle_hook"),
         wip_cap_mode=pol.get("wip_cap", "off"),
+        disk_hook=_disk_hook(cmds.get("disk_hook")),
         recheck_red=pol.get("recheck_red", True),
         flaky_retry=pol.get("flaky_retry", True),
         main_red_ignore=tuple(pol.get("main_red_ignore", ())),
@@ -504,6 +518,8 @@ def _validate(c: Config) -> None:
         raise ConfigError("commands.stable_gate 必須是字串陣列")
     if c.staging_branch and c.staging_branch == c.stable_branch:
         raise ConfigError("git.staging 不能跟 policy.stable_branch 同一條")
+    if c.disk_hook is not None and (not isinstance(c.disk_hook, str) or not c.disk_hook.strip()):
+        raise ConfigError("commands.disk_hook 必須是非空字串")
     if c.stable_advance != "off" and not c.stable_gate_cmd:
         raise ConfigError("policy.stable_advance 不是 off 時要設 commands.stable_gate")
     if c.guard_gate not in ("off", "mark"):
