@@ -3,6 +3,13 @@
 - 寫入（ops 呼叫，HTTP 執行緒經寫入佇列進主行程）：request／heartbeat／release 只改資料庫。
 - 主迴圈每輪呼叫 step(sched)：收回逾時與失聯的租約、照（優先序, 送出時間）配核。
 - 排頭保留：排最前面但核不夠的租約，擋住比它低優先的新工作（blocks()），不中途殺人搶核。
+- 心跳逾時（lost）怎麼判（TOOL-JET-LOOP-SLOW）：主迴圈一輪可能跑很久（實例 189～298 秒），
+  這段時間持有者沒有機會回報心跳——外部持有者的心跳要等下一輪 drain 才落庫，jetjobs
+  自己的心跳要等 leases.step 之後的 jetjobs.step 才蓋（同輪剛授予的租約就是這樣被誤判）。
+  所以有效心跳年齡＝（now－heartbeat_at）－上一輪主迴圈耗時（serve 量到後經
+  note_prev_loop_s 記下；沒接上主迴圈的呼叫端為 0），超過 lease_heartbeat_s 才判 lost。
+  真停住的持有者：下一輪起上一輪耗時回到正常值、年齡照常累積，一樣判 lost（慢只延一輪）。
+  本檔另一處 lost（_recover：換版後核已被占用）不是心跳逾時，不適用這條扣法。
 """
 import os
 import re
@@ -216,6 +223,11 @@ def sample_cpu(pgid: int) -> float:
     return group_cpu_seconds(pgid)
 
 
+def _heartbeat_lost(now: float, hb: float, limit_s, prev_loop_s: float) -> bool:
+    """心跳逾時判法見檔頭：扣掉上一輪主迴圈耗時後超過 limit_s 才算逾時（limit_s 為 0＝不看心跳）。"""
+    return bool(limit_s) and now - hb - (prev_loop_s or 0.0) > limit_s
+
+
 def _kill_group(pgid: int, sig) -> None:
     try:
         os.killpg(pgid, sig)
@@ -239,6 +251,11 @@ class LeaseBook:
         self.reserved_since: Optional[float] = None
         self.reserved_predicted: Optional[float] = None   # 照預估結束算這組全部空出來的時間（只用來挑組與取樣對照）
         self._recovered = False
+        self.prev_loop_s = 0.0      # 上一輪主迴圈耗時（秒）：判 lost 時扣掉，見檔頭；serve 每輪量了餵進來
+
+    def note_prev_loop_s(self, dt: float) -> None:
+        """serve 量到剛跑完那一輪主迴圈的耗時後記下（下一輪判心跳逾時時扣掉，見檔頭）。"""
+        self.prev_loop_s = max(0.0, float(dt))
 
     def _recover(self):
         """換版重啟：已核准的租約把核重新記成占用。
@@ -293,8 +310,11 @@ class LeaseBook:
                 self._drop(lid)
                 self.term_sent.pop(lid, None)
                 self._finalize(lid)
-            elif cfg.lease_heartbeat_s and now - hb > cfg.lease_heartbeat_s:
-                _end(con, lid, "lost", now, f"{cfg.lease_heartbeat_s} 秒沒心跳")
+            elif _heartbeat_lost(now, hb, cfg.lease_heartbeat_s, self.prev_loop_s):
+                reason = f"{cfg.lease_heartbeat_s} 秒沒心跳"
+                if self.prev_loop_s:
+                    reason += f"（已扣上一輪主迴圈 {self.prev_loop_s:.0f} 秒）"
+                _end(con, lid, "lost", now, reason)
                 self._drop(lid)
                 self._finalize(lid)
         # 2. 配核：照有效優先序、送出時間。
