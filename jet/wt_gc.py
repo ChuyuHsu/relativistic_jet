@@ -356,6 +356,7 @@ class Candidate:
     path: str        #工作樹絕對路徑
     branch: str      #目前分支（查不到回空字串）
     root: str        #所屬 repo 根目錄
+    head: str = ""   #detached HEAD 的提交（有分支時空字串；ORPHAN-BRANCH 對開著的卡用）
 
     @property
     def rel(self) -> str:
@@ -382,7 +383,8 @@ class WtGc:
                  disk_hook=None,
                  disk_hook_provider: Optional[Callable[[], object]] = None,
                  hook_runner: Optional[Callable[[object, bytes, float], Tuple[int, str]]] = None,
-                 info_event: Optional[Callable[[str, str], None]] = None):
+                 info_event: Optional[Callable[[str, str], None]] = None,
+                 mode_provider: Optional[Callable[[], str]] = None):
         self.roots = [os.path.abspath(os.path.expanduser(str(r))) for r in repo_roots if r]
         self._cards = cards_provider
         self._fallback_cards = fallback_cards_provider
@@ -404,6 +406,7 @@ class WtGc:
         self._disk_hook_provider = disk_hook_provider
         self._hook_runner = hook_runner or self._run_disk_hook_cmd
         self._info_event = info_event
+        self._mode_provider = mode_provider
         self._disk_blocked_active = False        #目前這一輪 blocked: disk 是否還在（轉態判定，tick 每次看 provider）
         self._disk_blocked_hook_tried = False    #同一次 blocked 是否已經叫過鉤子（只叫一次；出錯也算叫過，不重送）
         self._last_blocked_snapshot: Optional[dict] = None   #blocked 消失時要用來組 disk_cleared 欄位
@@ -475,7 +478,8 @@ class WtGc:
                    extra_protected_roots=extra,
                    worktree_remote=str(getattr(cfg, "disk_worktree_remote", "origin") or "origin"),
                    blocked_provider=blocked, disk_hook_provider=disk_hook_now,
-                   info_event=info_event)
+                   info_event=info_event,
+                   mode_provider=lambda: getattr(getattr(sched, "cfg", None), "wt_gc_mode", "on"))
 
     @classmethod
     def from_config(cls, cfg, repo_roots: Optional[List[str]] = None) -> "WtGc":
@@ -562,6 +566,16 @@ class WtGc:
         例外：blocked: disk 轉態在節流之前就判定——出現那一刻馬上跑一輪（60 秒上限）並叫鉤子一次，
         消失時再叫 disk_cleared 一次；同一次 blocked 不重叫。"""
         now = self.clock() if now is None else float(now)
+        mode = self._mode()
+        if mode == "off":
+            return {"deleted": [], "dry": [], "skipped": True, "mode": "off"}
+        if mode == "dry":                          #只印不刪：照 --dry-run 一樣跑（節流照舊、不叫碟鉤子）
+            if not force and self._last_run and now - self._last_run < self.poll_s:
+                return {"deleted": [], "dry": [], "skipped": True, "mode": "dry"}
+            self._last_run = now
+            out = self.run_once(now=now, dry_run=True)
+            out["mode"] = "dry"
+            return out
         snap = self._current_blocked()
         if snap is not None and not self._disk_blocked_active:
             self._disk_blocked_active = True
@@ -614,6 +628,16 @@ class WtGc:
         self._last_run = now
         return self.run_once(now=now)
 
+    def _mode(self) -> str:
+        """wt_gc.mode（off／dry／on），每輪問；provider 出錯或給怪值一律當 on 以外的安全值 dry。"""
+        if self._mode_provider is None:
+            return "on"
+        try:
+            m = str(self._mode_provider() or "on").strip().lower()
+        except Exception:
+            return "dry"
+        return m if m in ("off", "dry", "on") else "dry"
+
     # ---------- 一輪清理 ----------
     def run_once(self, now: Optional[float] = None, dry_run: bool = False,
                  time_budget_s: Optional[float] = None) -> Dict:
@@ -625,6 +649,7 @@ class WtGc:
         budget = [self.max_per_round]      #list 包著，方便內層函式扣額度
         budget_s = self.time_budget_s if time_budget_s is None else float(time_budget_s)
         deadline = time.monotonic() + budget_s   #主迴圈裡別卡太久：逾時就停手，剩下的下輪再做
+        self._head_cache = {}                #卡分支頭每輪重查
         cards = self._fetch_cards()
         summary["board_ok"] = cards is not None
         try:
@@ -728,7 +753,19 @@ class WtGc:
                     break
                 if os.path.realpath(cand.path) in attempted:
                     continue
-                if any(self._matches_card(cand, c) for c in open_cards):
+                hit = None
+                for c in open_cards:
+                    how = self._matches_open_card(cand, c)
+                    if how:
+                        hit = (c, how)
+                        break
+                if hit is not None:
+                    if hit[1] != "name":          #名字比對是原本就認得的；新認得的（分支／HEAD）才印
+                        key = "open_card_branch:" + os.path.realpath(cand.path)
+                        if key not in self._skip_seen:
+                            self._skip_seen.add(key)
+                            log.info("JET_WT_GC_SKIP why=open_card_branch card=%s path=%s",
+                                     str(hit[0].get("id") or derive_card_id(hit[0].get("branch") or "")), cand.rel)
                     continue
                 if any(self._matches_card(cand, c) for c in done_cards):
                     continue                  #已結束的卡歸第 1 段管（可能這輪被使用中擋下，下輪再試）
@@ -789,19 +826,29 @@ class WtGc:
         by_path: Dict[str, Candidate] = {}
         for root in self.roots:
             git_branch: Dict[str, str] = {}
+            git_head: Dict[str, str] = {}
             rc, out = self._git_run(["git", "-C", root, "worktree", "list", "--porcelain"])
             if rc == 0:
-                path = branch = ""
+                path = branch = head = ""
+                detached = False
                 blocks = (out or "").splitlines() + [""]
                 for ln in blocks:
                     if ln.startswith("worktree "):
                         path = ln[len("worktree "):].strip()
-                        branch = ""
+                        branch = head = ""
+                        detached = False
+                    elif ln.startswith("HEAD "):
+                        head = ln[len("HEAD "):].strip()
+                    elif ln.strip() == "detached":
+                        detached = True
                     elif ln.startswith("branch refs/heads/"):
                         branch = ln[len("branch refs/heads/"):].strip()
                     elif not ln.strip() and path:
                         git_branch[os.path.realpath(path)] = branch
-                        path = branch = ""
+                        if detached and head:
+                            git_head[os.path.realpath(path)] = head
+                        path = branch = head = ""
+                        detached = False
             dirs: Dict[str, str] = {}
             for pat in (os.path.join(root, "tmp", "wt_*"), os.path.join(root, "tmp", "cw", "wt", "*")):
                 for p in sorted(glob.glob(pat)):
@@ -814,7 +861,7 @@ class WtGc:
             for rp, br in dirs.items():
                 if rp == os.path.realpath(root):
                     continue
-                by_path[rp] = Candidate(rp, br, root)
+                by_path[rp] = Candidate(rp, br, root, git_head.get(rp, ""))
         return [by_path[k] for k in sorted(by_path)]
 
     def _matches_card_exact(self, cand: Candidate, card: dict) -> bool:
@@ -840,6 +887,40 @@ class WtGc:
         parent = os.path.basename(os.path.dirname(cand.path))
         return parent == "tmp" and os.path.basename(cand.path).startswith("wt_") \
             and _name_matches_card(os.path.basename(cand.path), cid)
+
+    def _branch_head(self, root: str, branch: str) -> str:
+        """卡分支現在的頭（遠端參照優先，沒有才看本地分支）；查不到回空字串。同一輪同一分支只查一次。"""
+        key = (root, branch)
+        cache = self.__dict__.setdefault("_head_cache", {})
+        if key not in cache:
+            sha = ""
+            for ref in (f"refs/remotes/{self._worktree_remote}/{branch}", f"refs/heads/{branch}"):
+                rc, out = self._git_run(["git", "-C", root, "rev-parse", "--verify", "-q", ref])
+                if rc == 0 and (out or "").strip():
+                    sha = (out or "").strip().splitlines()[0]
+                    break
+            cache[key] = sha
+        return cache[key]
+
+    def _matches_open_card(self, cand: Candidate, card: dict) -> Optional[str]:
+        """孤兒判斷用（ORPHAN-BRANCH）：這棵樹是不是這張開著的卡的。回對法（name／branch／detached_head），沒對到回 None。
+        分支名等於卡分支、或 detached HEAD 等於卡分支頭／submitted_commit，任一成立都算；原本的名字比對保留。"""
+        if self._matches_card_by_name(cand, card):
+            return "name"
+        if self._matches_card_exact(cand, card):
+            return "branch"
+        if cand.head:
+            h = cand.head.lower()
+            for k in ("submitted_commit", "head", "commit"):
+                v = str(card.get(k) or "").strip().lower()
+                if len(v) >= 7 and (h.startswith(v) or v.startswith(h)):
+                    return "detached_head"
+            branch = str(card.get("branch") or "")
+            if branch:
+                bh = self._branch_head(cand.root, branch).lower()
+                if bh and bh == h:
+                    return "detached_head"
+        return None
 
     def _matches_card(self, cand: Candidate, card: dict) -> bool:
         """這棵樹是不是這張卡的：精確路徑（分支／cw slug 整名）或 tmp/wt_* 名字 token 路徑。"""
