@@ -140,6 +140,12 @@ class Config:
     order: str = "parallel"           # review_first＝先審後測；parallel＝不分先後
     stable_advance: str = "off"       # 穩定線自動前進：off｜dry（照問照發事件，只印不推）｜push（條件成立就快轉 stable）
     stable_branch: str = "stable"
+    cycle_mode: str = "off"           # TOOL-STAGING-CYCLE policy.cycle：off｜dry｜push（舊名 policy.stable_advance 照讀）
+    cycle_cut_every_s: float = 14400  # cycle.cut_every_s：離上次切版多久就切
+    cycle_wip_cap: int = 20           # cycle.wip_cap：main 領先 stable 幾張卡就切版（WIP 上限共用）
+    cycle_midsync_s: float = 14400    # cycle.midsync_s：穩定化這麼久還沒推進、有修卡進 staging 就中途回流
+    cycle_hook_cmd: Optional[List[str]] = None    # commands.cycle_hook：事件 JSON 從 stdin 餵進去
+    wip_cap_mode: str = "off"         # policy.wip_cap：off｜dry｜on
     stable_gate_cmd: Optional[List[str]] = None   # commands.stable_gate：閘門指令，{sha} {stable} {results} 會被換掉；要印 JSON（ok、new_red、unaccepted…）
     guard_gate: str = "off"           # 護欄檔閘門：off｜mark（每張卡問分類指令有沒有碰護欄檔，發 card_class 給看板；只標示，不改狀態）
     early_conflict: bool = False      # 提早撞檔檢查：還沒放行的卡一推上來就試合，撞了發 conflict_early（只通知，不退回）
@@ -186,6 +192,16 @@ def leftover_roots(cfg) -> tuple:
 def leftover_extra(cfg) -> tuple:
     """範圍大的額外目錄：設定檔 env 的 TMPDIR（測試的暫存工作目錄在那）。這裡面的行程要「釘在池內核上」才算遺留。"""
     return tuple(v for k, v in cfg.job_env if k == "TMPDIR" and v)
+
+
+def _cycle_mode(pol: dict) -> str:
+    """policy.cycle。舊名 policy.stable_advance 照讀、照舊做「整輪綠就快轉 stable」（舊行為與測試不變），
+    但印一行 deprecated 提醒改用 policy.cycle；兩個都開時週期優先（sched_stable 會讓開）。"""
+    old = pol.get("stable_advance")
+    if old and old != "off":
+        import logging
+        logging.getLogger("jet").warning("CONFIG deprecated=policy.stable_advance use=policy.cycle value=%s", old)
+    return pol.get("cycle", "off") or "off"
 
 
 def parse(d: dict) -> Config:
@@ -295,6 +311,12 @@ def parse(d: dict) -> Config:
         stable_advance=pol.get("stable_advance", "off"),
         stable_branch=pol.get("stable_branch", "stable"),
         stable_gate_cmd=cmds.get("stable_gate"),
+        cycle_mode=_cycle_mode(pol),
+        cycle_cut_every_s=(d.get("cycle") or {}).get("cut_every_s", 14400),
+        cycle_wip_cap=(d.get("cycle") or {}).get("wip_cap", 20),
+        cycle_midsync_s=(d.get("cycle") or {}).get("midsync_s", 14400),
+        cycle_hook_cmd=cmds.get("cycle_hook"),
+        wip_cap_mode=pol.get("wip_cap", "off"),
         recheck_red=pol.get("recheck_red", True),
         flaky_retry=pol.get("flaky_retry", True),
         main_red_ignore=tuple(pol.get("main_red_ignore", ())),
@@ -458,12 +480,30 @@ def _validate(c: Config) -> None:
         raise ConfigError("policy.recheck_red 必須是 true 或 false")
     if c.order not in ("parallel", "review_first"):
         raise ConfigError('policy.order 必須是 "parallel" 或 "review_first"')
+    if c.cycle_mode not in ("off", "dry", "push"):
+        raise ConfigError('policy.cycle 必須是 "off"、"dry" 或 "push"')
+    if c.wip_cap_mode not in ("off", "dry", "on"):
+        raise ConfigError('policy.wip_cap 必須是 "off"、"dry" 或 "on"')
+    for _k in ("cycle_cut_every_s", "cycle_midsync_s"):
+        _v = getattr(c, _k)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or _v < 0:
+            raise ConfigError(f"cycle.{_k[6:]} 必須是 ≥0 的數字")
+    if isinstance(c.cycle_wip_cap, bool) or not isinstance(c.cycle_wip_cap, int) or c.cycle_wip_cap < 0:
+        raise ConfigError("cycle.wip_cap 必須是 ≥0 的整數")
+    if c.cycle_hook_cmd is not None and (not isinstance(c.cycle_hook_cmd, list) or not all(isinstance(x, str) for x in c.cycle_hook_cmd)):
+        raise ConfigError("commands.cycle_hook 必須是字串陣列")
+    if c.cycle_mode != "off" and not c.stable_gate_cmd:
+        raise ConfigError("policy.cycle 不是 off 時要設 commands.stable_gate")
+    if c.cycle_mode != "off" and not c.staging_branch:
+        raise ConfigError("policy.cycle 不是 off 時要設 git.staging")
     if c.stable_advance not in ("off", "dry", "push"):
         raise ConfigError('policy.stable_advance 必須是 "off"、"dry" 或 "push"')
     if not isinstance(c.stable_branch, str) or not c.stable_branch or c.stable_branch == c.main_branch:
         raise ConfigError("policy.stable_branch 必須是非空字串，而且不能是主線")
     if c.stable_gate_cmd is not None and not all(isinstance(x, str) for x in c.stable_gate_cmd):
         raise ConfigError("commands.stable_gate 必須是字串陣列")
+    if c.staging_branch and c.staging_branch == c.stable_branch:
+        raise ConfigError("git.staging 不能跟 policy.stable_branch 同一條")
     if c.stable_advance != "off" and not c.stable_gate_cmd:
         raise ConfigError("policy.stable_advance 不是 off 時要設 commands.stable_gate")
     if c.guard_gate not in ("off", "mark"):

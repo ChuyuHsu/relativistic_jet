@@ -57,15 +57,14 @@ class StagingBranch(CF):
         self.repo.add("dev/normal1"); self.appr("dev/normal1")
         self.go(until=lambda: bool(self.ex.started))
         self.tick(2)
-        stg_jobs = [j for j in self.ex.started if j.branch == "dev/stg/fix1"]
-        norm_jobs = [j for j in self.ex.started if j.branch == "dev/normal1"]
-        run_bases = {r["branch"]: r["base_sha"] for r in
-                     self.con.execute("SELECT branch, base_sha FROM runs WHERE kind='selftest'").fetchall()}
-        ok = (bool(stg_jobs) and stg_jobs[0].workdir.startswith("s0>")
-              and run_bases.get("dev/stg/fix1") == "s0"
-              and (not norm_jobs or run_bases.get("dev/normal1") == "m0"))
+        rows = self.con.execute("SELECT branch, workdir, base_sha FROM runs WHERE kind='selftest'").fetchall()
+        stg = [r for r in rows if r["branch"] == "dev/stg/fix1"]   # 執行器的 Job 沒有分支名：從 runs 表對（修測試：原本讀 Job.branch 會丟 AttributeError）
+        norm = [r for r in rows if r["branch"] == "dev/normal1"]
+        ok = (bool(stg) and stg[0]["workdir"].startswith("s0>") and stg[0]["base_sha"] == "s0"
+              and (not norm or norm[0]["base_sha"] == "m0"))
+        stg_jobs, run_bases = stg, {r["branch"]: r["base_sha"] for r in rows}
         print(f"\nSTG_TEST case=selftest_base ok={1 if ok else 0}")
-        self.assertTrue(ok, f"stg_wd={[j.workdir for j in stg_jobs]} bases={run_bases}")
+        self.assertTrue(ok, f"stg_wd={[r['workdir'] for r in stg_jobs]} bases={run_bases}")
 
     def test_no_remote_staging(self):
         """遠端還沒有 staging 分支（下一張卡切版時才建）：不抛錯、不誤合進 main、不快轉。"""

@@ -54,3 +54,12 @@
 ```
 
 欄位都可省略（缺的當沒量）。`perf.metrics`：`items`、`fps_avg`、`fps_min`、`draw_calls_avg`、`draw_calls_max`、`lowest_fps`（FPS 最低 10 項 `{item,value}`）、`most_draw_calls`（繪製數最高 10 項）。`jet perf` 也會列 FPS 最低的項目。
+
+## staging 週期（TOOL-STAGING-CYCLE，policy.cycle off／dry／push，預設 off）
+ACCUMULATE → CUT（每 `cycle.cut_every_s` 或 main 領先 stable ≥ `cycle.wip_cap` 張；`main:refs/heads/staging` 只准快轉）
+→ FULL_TEST（工作種類 `cycle`，urgent，跑 staging 頭；閘門 `commands.stable_gate … --cycle`）
+→ STABILIZE（`dev/stg/*` 修卡合進 staging；頭一變先跑紅項子集 `cycle_subset`，全過才再全量；同項修 2 次還紅發 `revert_due`）
+→ PROMOTE（stable 快轉到 staging）→ BACK_MERGE（`merge --no-ff staging` 進 main；撞檔停下、main 只收 `dev/backmerge-*`）→ ACCUMULATE。
+狀態在 meta `cycle_state`；每次換狀態印 `CYCLE state=…`、發 `cycle` 事件、叫 `commands.cycle_hook`（stdin 事件 JSON，120 秒）。
+週期工作等核時 normal／background 不發新核（`LEASE hold_low`），跑到一半的不動。dry 照算照印，不推任何分支、不擋任何合入。
+`policy.wip_cap`（off／dry／on）：main 領先 stable ≥ `cycle.wip_cap` 時只合修卡（dev/fix-*、hotfix-*、revert-*、backmerge-*、stg/*），數字寫 `/api/state` 的 `wip`。

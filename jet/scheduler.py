@@ -29,6 +29,7 @@ from .sched_common import S, log
 from .sched_common import (  # noqa: F401  （搬到共用模組；這裡保留名字，舊的 import 路徑照用）
     MAX_OVERLOAD_RETRY, UNKNOWN_GRACE_S, Running, _NoCtx, ActiveBatch)
 from .sched_source import SourceMixin
+from .sched_cycle import CycleMixin, CYCLE_KINDS
 from .sched_drop import DropMixin
 from .sched_selftest import SelftestMixin
 from .sched_loop import LoopMixin
@@ -74,7 +75,7 @@ def default_resources_ok(cfg, disk=None) -> bool:
     return default_resource_block_reason(cfg, disk) is None
 
 
-class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
+class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
                 EarlyConflictMixin):
     def __init__(self, cfg, con, repo, executor, clock: Callable[[], float] = time.time,
                  resources_ok: Optional[Callable[[], bool]] = None,
@@ -580,6 +581,9 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         self._guard_step()
         self._collect()
         self.leases.hold_prio = PRIOS["normal"] if self._hold_elevated_kinds() else None
+        _chp = self._cycle_hold_prio()      # TOOL-STAGING-CYCLE 軟搶佔：週期工作等核時，normal 以下的租約先不授予
+        if _chp is not None and (self.leases.hold_prio is None or _chp < self.leases.hold_prio):
+            self.leases.hold_prio = _chp
         self.leases.step()
         self._put("leases", self.leases.info())
         self._disk_step()
@@ -599,6 +603,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             self._wf_status("idle", main_sha=self.main)        # 批測閘門模式：沒有背景 loop，只回報目前模式
         if self.cfg.workflow_mode == "direct_merge":
             if not self.draining:
+                self._cycle_tick()            # TOOL-STAGING-CYCLE：六步週期（off 時什麼都不做）
                 self._loop_step()
                 self._extra_step()
                 self._round_step()
@@ -606,6 +611,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
                 self._dispatch_selftests()
                 self._nightly_step()          # 完整層排在自測與閘門之後：只用空出來的核
                 self._idle_step()
+                self._cycle_hold_report()
             return
         if self.draining:
             if self.batch is not None:
@@ -820,6 +826,9 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         呼叫端跳過合入（卡留queued）。一般卡恆回 False。"""
         if not self._is_staging_card(name):
             return False
+        if self._cycle_mode() == "dry":
+            log.info("STAGING_MERGE refused=cycle_dry card=%s", name)    # dry 不推 staging：修卡也不合
+            return True
         if staging.is_stabilizing(store.get_meta(self.con, "cycle_state")):
             return False
         log.info(staging.refusal_line(name))
@@ -1005,6 +1014,8 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         if elevated and kind not in elevated and kind in ("selftest", "recheck", "point", "probe", "pretry", "adhoc", "nightly", "bgextra"):
             return False               # 背景整輪升 normal 等核期間：先不派新的自測／批測／每晚完整層，讓核空出來
         kind_prio = PRIOS["normal"] if kind in elevated and kind != "bgextra" else KIND_PRIO.get(kind, 1)   # 背景加項永遠 background
+        if self._cycle_soft_hold(kind, kind_prio):   # TOOL-STAGING-CYCLE 軟搶佔：週期工作等核時 normal／background 不發新核
+            return False
         if self.leases.blocks(kind, kind_prio):    # 資源池：有更優先的租約在排頭等核，先讓它（配核也會跳過預約圈）
             return False
         seg = None
@@ -1237,6 +1248,9 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             self._release_job(rid, res.status)
             if res.status not in ("infra", "cancelled"):
                 self._infra_streak = 0
+            if j.kind in CYCLE_KINDS:
+                self._on_cycle(j, res)          # staging 週期的結果：不碰 main 的基準、mainred、二分、看板逐項
+                continue
             if j.kind in ("baseline", "selftest"):
                 self._post_item_results(j, res)
             if j.kind == "bgextra":
@@ -1536,6 +1550,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         不碰 main 的基準與 last_main（staging 的底由 TOOL-ROUND-TARGET 的整輪建立）。"""
         c = self.con
         self._sync_squashed_tips()
+        self._cycle_note_staging_merge(list(names), new_tip)
         for n in names:
             row = store.get_branch(c, n)
             c.execute("UPDATE branches SET parent=NULL WHERE parent=?", (n,))

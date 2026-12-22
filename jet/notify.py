@@ -20,7 +20,7 @@ NOTIFY_KINDS = ("rejected", "conflict", "halted", "queue_error")   # 要人處�
 MACHINE_KINDS = ("pushed", "tested_green", "tested_red", "queued", "merged", "approved", "revoked",
                  "superseded", "parent_blocked", "drop_checked", "selftest_started", "batch_started",
                  "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked",
-                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance", "bg_extra_red")  # 給機器看的狀態變化
+                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance", "cycle", "bg_extra_red")  # 給機器看的狀態變化
 ALL_KINDS = NOTIFY_KINDS + MACHINE_KINDS
 KIND_TEXT = {
     "rejected": "被退回", "conflict": "跟 main 撞檔", "halted": "暫停待人處理", "queue_error": "排隊器出狀況",

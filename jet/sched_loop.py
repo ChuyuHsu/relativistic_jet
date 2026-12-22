@@ -40,6 +40,8 @@ class LoopMixin:
             # TOOL-STAGING-BRANCH：dev/stg/* 只在 STABILIZE 才收，收了合進 staging；不在穩定化印拒收行、卡留 queued
             if self._staging_blocked(r["name"]):
                 continue
+            if self._cycle_backmerge_hold(r["name"]) or self._wip_hold(r["name"]):
+                continue                                   # TOOL-STAGING-CYCLE：回流撞檔只收 dev/backmerge-*；WIP 上限只收修卡
             main = self.repo.main_sha()
             target = self._route_target(r["name"])
             is_stg = target != getattr(self.cfg, "main_branch", "main")
@@ -283,6 +285,8 @@ class LoopMixin:
         """背景 loop：一次只跑一個；先處理二分，沒有二分就測最新 main（測過的 main 不重測）。"""
         if not self.cfg.loop_enabled:
             return
+        if self._cycle_round_on_staging():
+            return                            # TOOL-STAGING-CYCLE（ROUND-TARGET）：全量／穩定化期間整輪跑 staging，main 的整輪先讓出
         raw0 = store.get_meta(self.con, "loop_bisect")
         if raw0:
             try:

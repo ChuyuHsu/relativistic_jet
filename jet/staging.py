@@ -31,8 +31,18 @@ def route_branch(branch: Optional[str], main_branch: str = "main", staging_branc
 
 
 def is_stabilizing(cycle_state: Optional[str]) -> bool:
-    """週期是不是穩定化（store meta cycle_state；沒有 meta 回 None＝不在穩定化）。"""
-    return cycle_state == "STABILIZE"
+    """週期是不是穩定化（store meta cycle_state；沒有 meta 回 None＝不在穩定化）。
+    meta 是 TOOL-STAGING-CYCLE 的 JSON（{"state": …}）；只有狀態字串的舊寫法照讀。"""
+    if not cycle_state:
+        return False
+    if cycle_state == "STABILIZE":
+        return True
+    try:
+        import json
+        d = json.loads(cycle_state)
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get("state") == "STABILIZE"
 
 
 def refusal_line(card: str) -> str:
