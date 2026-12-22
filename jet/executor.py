@@ -247,6 +247,41 @@ def failure_excerpt(log_path: str, item_id: str, lines: int = 15, max_chars: int
     return out[:max_chars]
 
 
+PERF_NOTE_MAX_DEFAULT = 40      # TOOL-JET-PERF-NOTES：每輪 perf 摘要附帶的白名單行數上限（設定 perf.note_max 可改）
+PERF_NOTE_LINE_MAX = 200        # 每行截斷字數
+
+
+def perf_notes_from_log(log_path: str, prefixes, max_notes: int = PERF_NOTE_MAX_DEFAULT) -> List[dict]:
+    """從這輪的測試記錄（all.log，jet 本來就在讀的那份）收原行開頭符合任一前綴的行，
+    給 loop_perf 摘要附帶（TOOL-JET-PERF-NOTES）。每筆 {"item": 單項名, "line": 原行}：
+    item 是它前面最近一行 RESULT 的項目名（還沒有 RESULT 就空字串），line 截 PERF_NOTE_LINE_MAX 字。
+    前綴清單空、讀不到記錄、上限 ≤0 都回 []（呼叫端據此不帶 notes 欄，行為跟沒這功能一樣）。"""
+    prefs = [str(p) for p in (prefixes or ()) if str(p)]
+    try:
+        cap = int(max_notes)
+    except (TypeError, ValueError):
+        return []
+    if not prefs or not log_path or cap <= 0:
+        return []
+    out: List[dict] = []
+    last_item = ""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                ln = raw.rstrip("\r\n")
+                if ln.startswith("RESULT "):
+                    parts = ln.split()
+                    if len(parts) > 2 and parts[1] in ("PASS", "FAIL", "TIMEOUT", "SKIP"):
+                        last_item = parts[2]
+                if any(ln.startswith(p) for p in prefs):
+                    out.append({"item": last_item, "line": ln[:PERF_NOTE_LINE_MAX]})
+                    if len(out) >= cap:
+                        break
+    except OSError:
+        return []
+    return out
+
+
 class Executor:
     """start(job)→handle；poll(handle)→JobResult|None；cancel(handle)。
     start 在開不了時丟 CoreBusy／ResourceLow／ExecutorError，不會留下半個行程。"""

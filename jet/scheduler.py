@@ -1104,7 +1104,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
     def _record_loop_run(self, j, res):
         """背景 loop 一次測試的整體量測，並把摘要送看板（loop_perf）。"""
         c = self.con
-        r = c.execute("SELECT started_at, finished_at FROM runs WHERE id=?", (j.run_id,)).fetchone()
+        r = c.execute("SELECT started_at, finished_at, log_path FROM runs WHERE id=?", (j.run_id,)).fetchone()
         wall = (r["finished_at"] - r["started_at"]) if r and r["finished_at"] and r["started_at"] else res.duration_s
         n = c.execute("SELECT COUNT(*) FROM item_times WHERE run_id=?", (j.run_id,)).fetchone()[0]
         c.execute("INSERT OR REPLACE INTO loop_runs(run_id,kind,main_sha,started_at,finished_at,wall_s,cores_n,cpu_s,items_n,status)"
@@ -1135,9 +1135,15 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
                 result = "red" if set(res.failed_items) - self._known_red("gate", j.head_sha) else "known_red"
             elif res.status == "timeout":
                 result = "red"
-        store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "perf": {
-            "kind": j.kind, "result": result, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
-            "items": n, "top": top, "metrics": metrics}, "detail": f"背景測試耗時 {round(wall or 0)} 秒，{n} 項"}, force=True)
+        perf = {"kind": j.kind, "result": result, "wall_s": round(wall or 0, 1), "cores": len(j.cores) or j.units, "cpu_util": util,
+                "items": n, "top": top, "metrics": metrics}
+        # TOOL-JET-PERF-NOTES：baseline 那一輪才附白名單 NOTE 行（來源是這輪的測試記錄 log_path，
+        # jet 本來就讀的那份）；沒設 perf.note_prefixes 就整個不帶 notes 欄，行為跟現在一樣。
+        if j.kind == "baseline" and getattr(self.cfg, "perf_note_prefixes", ()):
+            perf["notes"] = executor.perf_notes_from_log(r["log_path"] if r else None,
+                                                         self.cfg.perf_note_prefixes, self.cfg.perf_note_max)
+        store.emit(c, "loop_perf", None, {"main_sha": j.head_sha, "perf": perf,
+                   "detail": f"背景測試耗時 {round(wall or 0)} 秒，{n} 項"}, force=True)
 
     ARTIFACT_MAX = 5 << 20           # 單檔上限；大的只留尾巴
 

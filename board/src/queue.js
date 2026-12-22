@@ -136,7 +136,9 @@ export async function handleHook(req, env, ctx) {
         const mt = p.metrics && typeof p.metrics === 'object' ? p.metrics : null;   // 畫面量測：{items, fps_avg, fps_min, draw_calls_avg, draw_calls_max, lowest_fps:[{item,value}], most_draw_calls:[{item,value}]}
         const rank = a => (Array.isArray(a) ? a : []).slice(0, 10).map(x => ({ item: String((x && (x.item ?? x.item_id ?? x.name)) ?? x).slice(0, 120), value: num(x && x.value) ?? 0 }));
         const metrics = mt ? JSON.stringify({ items: num(mt.items), fps_avg: num(mt.fps_avg), fps_min: num(mt.fps_min), draw_calls_avg: num(mt.draw_calls_avg), draw_calls_max: num(mt.draw_calls_max), lowest_fps: rank(mt.lowest_fps), most_draw_calls: rank(mt.most_draw_calls) }) : null;
-        q('INSERT INTO loop_perf(at,main_sha,kind,wall_s,cores,cpu_util,items,top,metrics,result) VALUES(?,?,?,?,?,?,?,?,?,?)', T, e.main_sha ? String(e.main_sha).slice(0, 40) : null, p.kind ? String(p.kind).slice(0, 40) : null, num(p.wall_s), num(p.cores), num(p.cpu_util ?? p.cpu_pct ?? p.cpu_percent ?? p.cpu), num(p.items), JSON.stringify(top), metrics, ['green', 'red', 'known_red'].includes(p.result) ? p.result : null);
+        // TOOL-JET-PERF-NOTES：perf.notes 是 jet 附帶的白名單 NOTE 行 [{item, line}]；沒帶存 NULL（舊列同），帶了清乾淨再存 JSON（每行 200 字、項目名 120 字，上限 40 筆防灌爆）
+        const notes = Array.isArray(p.notes) ? JSON.stringify(p.notes.slice(0, 40).map(x => ({ item: String((x && x.item) ?? '').slice(0, 120), line: String((x && x.line) ?? '').slice(0, 200) })).filter(x => x.line)) : null;
+        q('INSERT INTO loop_perf(at,main_sha,kind,wall_s,cores,cpu_util,items,top,metrics,result,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)', T, e.main_sha ? String(e.main_sha).slice(0, 40) : null, p.kind ? String(p.kind).slice(0, 40) : null, num(p.wall_s), num(p.cores), num(p.cpu_util ?? p.cpu_pct ?? p.cpu_percent ?? p.cpu), num(p.items), JSON.stringify(top), metrics, ['green', 'red', 'known_red'].includes(p.result) ? p.result : null, notes);
         q('DELETE FROM loop_perf WHERE n NOT IN (SELECT n FROM loop_perf ORDER BY n DESC LIMIT 200)');
         applied++; return;
       }

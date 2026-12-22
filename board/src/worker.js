@@ -590,7 +590,7 @@ async function handleInner(req, env, ctx, gated = false) {
   if (path === '/api/perf' && req.method === 'GET') {   // 背景測試效能：最近各輪總耗時與 CPU 使用率、最慢項目排行（最近 N 輪平均與最大）
     const n = Math.min(Math.max(Number(url.searchParams.get('n')) || 30, 1), 200);
     const rows = (await db.prepare('SELECT * FROM loop_perf ORDER BY n DESC LIMIT ?').bind(n).all()).results;
-    const runs = rows.map(r => { let top = []; try { top = JSON.parse(r.top || '[]'); } catch { /* 壞值當空 */ } return { at: r.at, main_sha: r.main_sha, kind: r.kind, result: r.result ?? null, wall_s: r.wall_s, cores: r.cores, cpu_util: r.cpu_util, items: r.items, top, metrics: (() => { try { return r.metrics ? JSON.parse(r.metrics) : null; } catch { return null; } })() }; });
+    const runs = rows.map(r => { let top = []; try { top = JSON.parse(r.top || '[]'); } catch { /* 壞值當空 */ } return { at: r.at, main_sha: r.main_sha, kind: r.kind, result: r.result ?? null, wall_s: r.wall_s, cores: r.cores, cpu_util: r.cpu_util, items: r.items, top, metrics: (() => { try { return r.metrics ? JSON.parse(r.metrics) : null; } catch { return null; } })(), notes: (() => { try { return r.notes ? JSON.parse(r.notes) : null; } catch { return null; } })() }; });
     const agg = new Map();
     for (const r of runs) for (const t of r.top) { const a = agg.get(t.item) || { item: t.item, runs: 0, sum: 0, max: 0, last: null }; a.runs++; a.sum += t.secs; a.max = Math.max(a.max, t.secs); if (a.last == null) a.last = t.secs; agg.set(t.item, a); }   // runs 由新到舊，第一個遇到的是最近一次
     const slowest = [...agg.values()].map(a => ({ item: a.item, runs: a.runs, avg_s: Math.round(a.sum / a.runs * 10) / 10, max_s: a.max, last_s: a.last })).sort((a, b) => b.avg_s - a.avg_s).slice(0, 20);

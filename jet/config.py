@@ -121,6 +121,8 @@ class Config:
     nightly_timeout_s: int = 0        # 完整層逾時；0＝同 limits 的批測逾時
     nightly_require: tuple = ()       # 完整層開跑前必須存在的檔案路徑（例：測試引擎）；缺一個就不開跑、送一筆「未測」，不算紅
     nightly_keep_days: int = 7        # 完整層的 log 與報告留在 state_dir/nightly/<日期>/ 的天數
+    perf_note_prefixes: tuple = ()    # TOOL-JET-PERF-NOTES：perf 摘要附帶的 NOTE 行前綴白名單（設定 perf.note_prefixes）；預設空＝不收，行為跟現在一樣
+    perf_note_max: int = 40           # 每輪最多附帶行數（設定 perf.note_max；預設 40）
     spread: bool = False              # 配核輪流（不再每次從最低編號開始），把測試攤到整個核池
     background: List[int] = field(default_factory=list)   # 背景效能迴圈（background_kinds）專用的獨立核段；空＝不分段。必須在 pool 裡
     background_unified: bool = True   # true＝背景整輪（baseline／loopprobe／nightly）與租約共用同一個池、不分段，one_thread_kinds 對這三種不生效；false＝舊分段行為
@@ -206,6 +208,7 @@ def parse(d: dict) -> Config:
         bg = parse_cores(str(cores.get("background") or ""))
     except ValueError as e:
         raise ConfigError(str(e))
+    perf_prefs, perf_max = _parse_perf(d)
     try:
         forb = parse_cores(str(cores.get("forbidden") or ""))
     except ValueError as e:
@@ -320,6 +323,8 @@ def parse(d: dict) -> Config:
         nightly_timeout_s=int(((d.get("workflow") or {}).get("nightly") or {}).get("timeout_s", 0)),
         nightly_require=tuple(str(x) for x in (((d.get("workflow") or {}).get("nightly") or {}).get("require") or ())),
         nightly_keep_days=int(((d.get("workflow") or {}).get("nightly") or {}).get("keep_days", 7)),
+        perf_note_prefixes=perf_prefs,
+        perf_note_max=perf_max,
         gate_registry_dir=str(pol.get("gate_registry_dir", "")),
         timing_items=tuple(pol.get("timing_items", ("loadtime", "perf", "timeout", "card_touch", "godot_time_"))),
         relative_ratio=float(pol.get("relative_ratio", 0.0)),
@@ -331,6 +336,23 @@ def parse(d: dict) -> Config:
     )
     _validate(cfg)
     return cfg
+
+
+def _parse_perf(d):
+    """perf 段（TOOL-JET-PERF-NOTES）：{note_prefixes: [前綴…], note_max: 筆數}。
+    沒設回 ((), 40)：不收任何行，送 perf 摘要的行為跟現在一樣。"""
+    e = d.get("perf")
+    if e is None:
+        return (), 40
+    if not isinstance(e, dict):
+        raise ConfigError("perf 必須是物件")
+    prefs = e.get("note_prefixes", [])
+    if not isinstance(prefs, list) or not all(isinstance(x, str) and x for x in prefs):
+        raise ConfigError("perf.note_prefixes 必須是非空字串陣列")
+    mx = e.get("note_max", 40)
+    if isinstance(mx, bool) or not isinstance(mx, int) or mx < 0:
+        raise ConfigError("perf.note_max 必須是 ≥0 的整數")
+    return tuple(prefs), mx
 
 
 def _parse_destinations(d):
