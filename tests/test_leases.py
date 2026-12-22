@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from jet import config, db, leases, ops, store
+from jet.cores import parse_cores
 from jet.scheduler import Scheduler
 from tests._pool import pool_cores
 from tests.fakes import FakeRepo, FakeExecutor
@@ -359,7 +360,8 @@ class CliRunTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = make_env(tmp.name)
         cfgd = env["cfg"]
-        cfgd["cores"] = {"pool": pool_cores(4)}             # 測試只用自己的核段（本機可用的核）
+        pool = pool_cores(4)
+        cfgd["cores"] = {"pool": pool}              # 測試只用自己的核段（本機可用的核）
         with open(env["config"], "w", encoding="utf-8") as f:
             _json.dump(cfgd, f)
         os.makedirs(env["state"], exist_ok=True)
@@ -379,7 +381,7 @@ class CliRunTest(unittest.TestCase):
             self.assertEqual(jet_n, "2")
             aff = [int(x) for x in aff_s.split(",")]
             self.assertEqual(len(aff), 2)
-            self.assertTrue(set(aff) <= {92, 93, 94, 95})
+            self.assertTrue(set(aff) <= set(parse_cores(pool)))
             from jet.client import Client
             rows = Client(r.url, write_key=env["write_key"]).get("/leases?all=1")
             self.assertEqual(rows[0]["status"], "released")
