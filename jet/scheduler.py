@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import config, executor, item_results as _item_results, store
+from . import config, executor, item_results as _item_results, staging, store
 from .batch import GREEN, RED, PENDING, ladder, judge
 from .cores import CorePool, PhysicalPool, foreign_busy as _foreign_busy, own_leftovers, kill_leftovers
 from .executor import Job
@@ -781,12 +781,56 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
                     pass
             self.con.execute("UPDATE tracked SET parent_applied=1 WHERE branch=?", (t["branch"],))
 
+    # ---------- TOOL-STAGING-BRANCH：分支名決定合入目標（判準單一來源 jet/staging.py） ----------
+    def _route_target(self, name) -> str:
+        """這條分支要合進哪條分支：staging 卡（dev/stg/*）回設定的 staging 分支，其餘回主線。"""
+        return staging.route_branch(name, main_branch=getattr(self.cfg, "main_branch", "main"),
+                                    staging_branch=getattr(self.cfg, "staging_branch", "") or "",
+                                    staging_patterns=getattr(self.cfg, "staging_patterns", ()) or ())
+
+    def _is_staging_card(self, name) -> bool:
+        return self._route_target(name) != getattr(self.cfg, "main_branch", "main")
+
+    def _target_head_sha(self, name):
+        """合入目標現在的頭：主線回 self.main；staging 回遠端 staging 頭（查不到回 None，不出錯——
+        staging 分支由 TOOL-CYCLE-STATE 第一次切版時建，這張卡只要沒有它時不炸）。"""
+        target = self._route_target(name)
+        if target == getattr(self.cfg, "main_branch", "main"):
+            return self.main or None
+        fn = getattr(self.repo, "remote_branch_sha", None) or getattr(self.repo, "branch_sha", None)
+        if fn is None:
+            return None
+        try:
+            return fn(target)
+        except Exception:
+            return None
+
+    def _merge_base_sha(self, name):
+        """這條卡的底：父分支的頭（_base_for）優先，其次合入目標的頭；目標是 staging 而遠端還沒建時
+        退回主線頭（內容指紋／判紅還有一致的底，不因缺 staging 分支出錯）。"""
+        row = store.get_branch(self.con, name) if self.con is not None else None
+        if row is not None and row["parent"]:
+            p = store.get_branch(self.con, row["parent"])
+            if p is not None:
+                return p["head_sha"]
+        return self._target_head_sha(name) or self.main
+
+    def _staging_blocked(self, name) -> bool:
+        """staging 卡只有週期是 STABILIZE 才收；不是（或還沒有 cycle_state meta）印拒收行、回 True，
+        呼叫端跳過合入（卡留queued）。一般卡恆回 False。"""
+        if not self._is_staging_card(name):
+            return False
+        if staging.is_stabilizing(store.get_meta(self.con, "cycle_state")):
+            return False
+        log.info(staging.refusal_line(name))
+        return True
+
     def _base_for(self, row) -> str:
         if row is not None and row["parent"]:
             p = store.get_branch(self.con, row["parent"])
             if p is not None:
                 return p["head_sha"]
-        return self.main
+        return self._merge_base_sha(row["name"]) if row is not None else self.main
 
     def _parents_first(self, remote: Dict[str, str]):
         """父分支排在子分支前面處理：子分支的內容指紋是相對父分支算的，父分支要先更新。"""
@@ -801,7 +845,7 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
         return sorted(remote.items(), key=lambda kv: (depth(kv[0]), kv[0]))
 
     def _insert(self, name, sha, remote=None):
-        base = self.main
+        base = self._merge_base_sha(name)
         t = self.con.execute("SELECT parent FROM tracked WHERE branch=?", (name,)).fetchone()
         if t is not None and t["parent"] and remote and t["parent"] in remote:
             pr = store.get_branch(self.con, t["parent"])
@@ -1486,3 +1530,21 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
             if r["parent"] is None and self.repo.conflicts_with(r["head_sha"], new_main):
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason="跟 main 撞檔")
                 store.add_event(c, "conflict", r["name"], "合入後跟新 main 撞檔")
+
+    def _after_staging_merge(self, names, new_tip):
+        """合進 staging 後的收尾：跟 _after_merge 同樣的脫鉤／刪分支／撞檔檢查，但不動 self.main、
+        不碰 main 的基準與 last_main（staging 的底由 TOOL-ROUND-TARGET 的整輪建立）。"""
+        c = self.con
+        self._sync_squashed_tips()
+        for n in names:
+            row = store.get_branch(c, n)
+            c.execute("UPDATE branches SET parent=NULL WHERE parent=?", (n,))
+            try:
+                self.repo.delete_branch(n, row["head_sha"])
+            except Exception as e:
+                store.add_event(c, "queue_error", n, f"刪分支失敗：{e!r}")
+        for r in store.list_branches(c, S.QUEUED.value):
+            if r["parent"] is None and self._is_staging_card(r["name"]) \
+                    and self.repo.conflicts_with(r["head_sha"], new_tip):
+                store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason="跟 staging 撞檔")
+                store.add_event(c, "conflict", r["name"], "合入後跟新 staging 撞檔")

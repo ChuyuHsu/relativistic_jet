@@ -21,6 +21,8 @@ class FakeRepo:
         self.drop_calls = []
         self.broken = set()     # (父 head, 子 head)：父不是子的祖先（子沒重新接上）
         self.remote_heads = {}  # 分支 → 遠端現在的頭（蓋掉 branches 裡的 sha，模擬「掃描後又被推新頭」）
+        self.staging = None     # TOOL-STAGING-BRANCH：遠端 staging 頭（None＝還沒建）；push_log_staging 記快轉推
+        self.push_log_staging = []
 
     def add(self, name, reds=(), gate_reds=(), sha=None, files=("src/a.py",), conflict_main=False,
             conflict_with=(), fixes=()):
@@ -49,8 +51,20 @@ class FakeRepo:
     def remote_branch_sha(self, branch):
         if branch in self.remote_heads:
             return self.remote_heads[branch]
+        if branch == "staging":
+            return self.staging
         b = self.branches.get(branch)
         return b["sha"] if b else None
+
+    def push_branch_ff(self, sha, branch, expect):
+        """假 staging 快轉：遠端頭必須還是 expect，不對就丟 MainMoved（模擬真 gitops 的守門）。"""
+        if branch == "staging":
+            if self.staging != expect:
+                raise MainMoved()
+            self.staging = sha
+            self.push_log_staging.append((sha, branch, expect))
+            return
+        raise Exception(f"FakeRepo 不支援推 {branch}")
     def list_branches(self): return {n: b["sha"] for n, b in self.branches.items()}
     def main_sha(self): return self.main
 

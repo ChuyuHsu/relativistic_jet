@@ -29,6 +29,8 @@ class Config:
     remote: str
     main_branch: str = "main"
     branch_patterns: List[str] = field(default_factory=lambda: ["*"])
+    staging_branch: str = ""              # TOOL-STAGING-BRANCH：git.staging（空＝關，全部走主線）
+    staging_patterns: List[str] = field(default_factory=list)  # git.staging_patterns（例 ["dev/stg/*"]；空＝關）
     scope: str = "all"              # all＝符合樣式的都管；tracked＝只管登記過的
     fetch_interval_s: float = 15
     git_timeout_s: float = 900
@@ -214,6 +216,8 @@ def parse(d: dict) -> Config:
         remote=_need(git, "remote", str),
         main_branch=git.get("main", "main"),
         branch_patterns=git.get("branch_patterns", ["*"]),
+        staging_branch=str(git.get("staging") or ""),
+        staging_patterns=list(git.get("staging_patterns") or []),
         scope=git.get("scope", "all"),
         fetch_interval_s=git.get("fetch_interval_s", 15),
         git_timeout_s=git.get("timeout_s", 900),
@@ -410,6 +414,14 @@ def _validate(c: Config) -> None:
         raise ConfigError("git.sparse_exclude 必須是根目錄資料夾名稱的字串陣列")
     if not c.branch_patterns or not all(isinstance(x, str) for x in c.branch_patterns):
         raise ConfigError("git.branch_patterns 必須是非空字串陣列")
+    if not isinstance(c.staging_branch, str):
+        raise ConfigError("git.staging 必須是字串")
+    if c.staging_branch and (not c.staging_branch.strip() or c.staging_branch == c.main_branch):
+        raise ConfigError("git.staging 必須是非空字串，而且不能是主線")
+    if not all(isinstance(x, str) and x for x in c.staging_patterns):
+        raise ConfigError("git.staging_patterns 必須是字串陣列（元素不可空）")
+    if c.staging_patterns and not c.staging_branch:
+        raise ConfigError("git.staging_patterns 有設時，git.staging 也要設（要合去哪條分支）")
     if c.scope not in ("all", "tracked"):
         raise ConfigError('git.scope 必須是 "all" 或 "tracked"')
     if not 1 <= c.loop_probe_parallel <= 4:
