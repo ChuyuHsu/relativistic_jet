@@ -711,7 +711,7 @@ async function handleInner(req, env, ctx, gated = false) {
       await log(db, id, actor, `純文件直推 main ${mergedCommit.slice(0, 9)}` + (body.note ? `：${String(body.note).slice(0, 300)}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
     }
-    // 審查認領／放手（TOOL-BOARD-DOC-MERGED-CLAIM）：只在 reviewing；欄位空或同一個人就寫入，已是別人回 409（帶認領人與分鐘），OpusHigh／協調者可覆蓋；{reviewer:null} 放手。放行／退回／重送在卡片動作那段一併清空。
+    // 審查認領／放手（TOOL-BOARD-DOC-MERGED-CLAIM）：只在 reviewing；欄位空或同一個人就寫入，已是別人回 409（帶認領人與分鐘），OpusHigh／協調者可覆蓋；{reviewer:null} 放手限認領人本人或 OpusHigh／協調者，別人回 409（裁定1）。放行／退回／重送在卡片動作那段一併清空。
     // 認領與放手都是條件式原子更新（比照卡片動作的 upd 與 /api/claim）：把讀到的狀態／送審版／放行版／退回原因（＋認領人與認領時間）寫進 WHERE 用 RETURNING 數列，併發下只有一筆寫得進去；0 列時重讀判定（同一個人已寫入視為成功、stage 已離開回 409、被別人搶先回 409 帶現認領人與分鐘），覆蓋者在新快照下可再試一次，不會雙雙 200 互相覆蓋
     if ('reviewer' in body) {
       const stage = stageOf(c);
@@ -724,20 +724,38 @@ async function handleInner(req, env, ctx, gated = false) {
         return json({ error: `這張卡已由 ${f.reviewer} 認領（認領 ${mins} 分鐘），不能搶`, stage: stageOf(f), reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
       };
       const stageGone409 = f => json({ error: `同時有別人改了這張卡（現在是「${stageOf(f)}」），請重讀後再試`, stage: stageOf(f) }, 409);
-      if (body.reviewer === null) {   // 放手：只清自己讀到的那一筆認領（reviewer＋reviewer_at 都要對得上），讀到後被覆蓋的新認領不會被清掉
+      const releaseDenied409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `現在由 ${f.reviewer} 認領（認領 ${mins} 分鐘），只有認領人本人或 OpusHigh／協調者能放手，別人不能放手`, stage: stageOf(f), reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      const releaseChanged409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `認領人已變更（現在是 ${f.reviewer}，認領 ${mins} 分鐘），沒有放手，請重讀後再試`, stage: 'reviewing', reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      if (body.reviewer === null) {   // 放手（裁定1）：只有認領人本人或 OpusHigh／協調者准；且只清自己讀到的那一筆認領（reviewer＋reviewer_at 都要對得上），讀到後被覆蓋的新認領不會被清掉
+        if (c.reviewer && actor !== c.reviewer && !await isClaimOverride(env, db, actor)) return releaseDenied409(c);
         const had = !!(c.reviewer || c.reviewer_at != null);
-        const r = await db.prepare(`UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? AND IFNULL(reviewer_at,0)=? RETURNING id`)
-          .bind(now(), id, ...condOf(c), c.reviewer ?? '', c.reviewer_at ?? 0).all();
-        if (r.results.length === 1) {
+        const updRelease = async base => (await db.prepare(`UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? AND IFNULL(reviewer_at,0)=? RETURNING id`)
+          .bind(now(), id, ...condOf(base), base.reviewer ?? '', base.reviewer_at ?? 0).all()).results.length === 1;
+        if (await updRelease(c)) {
           if (had) await log(db, id, actor, `放手審查（原本 ${c.reviewer || '未認領'}）`);
           return json(view(await reread()));
         }
-        const f = await reread();
+        let f = await reread();
         if (!f) return json({ error: 'not found' }, 404);
         if (!f.reviewer && f.reviewer_at == null) return json(view(f));   // 別人已先放手：結果一樣
         if (stageOf(f) !== 'reviewing') return stageGone409(f);
-        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
-        return json({ error: `認領人已變更（現在是 ${f.reviewer}，認領 ${mins} 分鐘），沒有放手，請重讀後再試`, stage: 'reviewing', reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+        if (await isClaimOverride(env, db, actor)) {   // 覆蓋者身分放手不受現任者變更影響：用新快照條件式再試一次
+          if (await updRelease(f)) {
+            await log(db, id, actor, `放手審查（原本 ${f.reviewer || '未認領'}）`);
+            return json(view(await reread()));
+          }
+          f = await reread();
+          if (!f) return json({ error: 'not found' }, 404);
+          if (!f.reviewer && f.reviewer_at == null) return json(view(f));
+          if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        }
+        return releaseChanged409(f);
       }
       const reviewer = String(body.reviewer ?? '').trim();
       if (!reviewer) return json({ error: 'reviewer 要填串名，或 null 放手', stage }, 400);
