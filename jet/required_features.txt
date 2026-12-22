@@ -30,3 +30,4 @@ ITEMRES-RUNID build_rows tests/test_item_results.py
 LOOP-SLOW-HB _heartbeat_lost tests/test_loop_slow.py
 HOLD-RESOURCE _hold_elevated_kinds tests/test_hold_resource.py
 JOB-ENVINVALID _env_invalid_line tests/test_jetjobs.py
+WT-GC run_once tests/test_wt_gc.py
