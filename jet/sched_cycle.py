@@ -394,7 +394,46 @@ class CycleMixin:
         if st["state"] != "STABILIZE":
             return
         st["fix_cards"] = (list(st.get("fix_cards") or []) + list(names))[-CYCLE_LIST_MAX:]
+        nxt = set(st.get("tries_next") or [])
+        for n in names:
+            items = self._card_red_items(n)
+            if items:
+                nxt |= set(items)                                  # 只替這張修卡 red_items 列的項目加一（裁定 1 第 4 條）
+            else:
+                cur = sorted(st.get("reds") or [])
+                log.info("CYCLE fix_try_fallback card=%s items=%s", n, ",".join(cur) or "-")
+                nxt |= set(cur)                                    # 卡上沒有 red_items（人工開的修卡）：退回當下所有紅項都加一
+        st["tries_next"] = sorted(nxt)
         self._cycle_save(st)
+
+    def _card_red_items(self, branch: str) -> Optional[List[str]]:
+        """看板上這條分支那張卡登記的 red_items 項目名（GET /api/cards 找 branch 相同的卡）；讀不到或沒登記回 None。"""
+        fetch = getattr(self, "card_red_fetch", None)              # 測試用
+        if fetch is not None:
+            return fetch(branch)
+        src = getattr(self.cfg, "source", None) or {}
+        url = str(src.get("url") or "")
+        if not url:
+            return None
+        try:
+            import urllib.parse
+            import urllib.request
+            from .source import read_token
+            u = urllib.parse.urlsplit(url)
+            headers = {"Accept": "application/json", "User-Agent": "relativistic-jet"}
+            if src.get("token_file"):
+                headers["Authorization"] = "Bearer " + read_token(src["token_file"])
+            req = urllib.request.Request(f"{u.scheme}://{u.netloc}/api/cards", headers=headers)
+            with urllib.request.urlopen(req, timeout=float(src.get("timeout_s") or 30)) as r:
+                data = json.loads(r.read(8 << 20).decode("utf-8"))
+            rows = data if isinstance(data, list) else (data.get("cards") or data.get("items") or [])
+            for c in rows:
+                if isinstance(c, dict) and c.get("branch") == branch:
+                    items = [str(x.get("item")) for x in (c.get("red_items") or []) if isinstance(x, dict) and x.get("item")]
+                    return items or None
+        except Exception as e:
+            log.warning("CYCLE red_items_fetch_fail branch=%s why=%r", branch, e)
+        return None
 
     def _cycle_stabilize(self, st: dict) -> None:
         now = self.clock()
@@ -403,8 +442,14 @@ class CycleMixin:
         if cur and cur != st.get("staging_sha"):
             st["staging_sha"] = cur
             tries = st.setdefault("fix_tries", {})
-            for item in st.get("reds") or []:
+            if st.get("tries_next") is None:                       # 頭變了卻沒記到是哪張修卡（例如人手推 staging）：退回全加
+                log.info("CYCLE fix_try_fallback card=- items=%s", ",".join(sorted(st.get("reds") or [])) or "-")
+                bump = set(st.get("reds") or [])
+            else:
+                bump = set(st.get("tries_next") or []) & set(st.get("reds") or [])
+            for item in sorted(bump):
                 tries[item] = int(tries.get(item, 0) or 0) + 1
+            st["tries_next"] = None
             st["fixes_since_sync"] = int(st.get("fixes_since_sync") or 0) + 1
             st["pending"] = "subset"
             self._cycle_save(st)

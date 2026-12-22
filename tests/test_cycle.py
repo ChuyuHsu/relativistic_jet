@@ -126,6 +126,33 @@ class CycleState(CycleBase):
         emit_case("CYC", "revert_due", ok)
         self.assertTrue(ok, f"due={due} st={self.cyc()}")
 
+    def test_fix_tries_scoped(self):
+        """修卡只替它 red_items 列的項目加一：修 A 的卡合進兩次，B 的 tries 還是 0，A 走 revert（裁定 1 第 4 條）。
+        卡上沒有 red_items 才退回全加，並印 CYCLE fix_try_fallback。"""
+        self.mk_cyc()
+        self.repo.main_red = {"a", "b"}
+        self.s.card_red_fetch = lambda br: ["a"] if br.startswith("dev/stg/fix-a") else None
+        self.go(until=lambda: self.cyc()["state"] == "STABILIZE")
+        for n in ("dev/stg/fix-a1", "dev/stg/fix-a2"):
+            self.repo.add(n)
+            self.appr(n)
+            self.go(until=lambda: self.state(n) == "merged" and not self.s._cycle_running()
+                    and self.cyc()["staging_sha"] == self.repo.staging)
+            self.tick(2)
+        tries = self.cyc()["fix_tries"]
+        due = [e["item"] for e in self.hooks if e["kind"] == "revert_due"]
+        scoped = tries.get("a") == 2 and tries.get("b", 0) == 0 and due == ["a"]
+        self.repo.add("dev/stg/manual"); self.appr("dev/stg/manual")
+        with self.assertLogs("jet", level="INFO") as cm:
+            self.go(until=lambda: self.state("dev/stg/manual") == "merged" and not self.s._cycle_running()
+                    and self.cyc()["staging_sha"] == self.repo.staging)
+            self.tick(2)
+        fb = any("CYCLE fix_try_fallback card=dev/stg/manual items=a,b" in x for x in cm.output) \
+            and self.cyc()["fix_tries"].get("b") == 1
+        ok = scoped and fb
+        emit_case("CYC", "fix_tries_scoped", ok)
+        self.assertTrue(ok, f"tries={tries} due={due} after={self.cyc()['fix_tries']}")
+
     def test_backmerge_conflict(self):
         """回流撞檔：不解，印 backmerge_conflict、發事件，停在 BACK_MERGE；main 只收 dev/backmerge-*。"""
         self.mk_cyc()

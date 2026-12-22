@@ -438,7 +438,11 @@ async function handleInner(req, env, ctx, gated = false) {
     const [items, err] = cleanRedItems(body.items);
     if (err) return json({ error: err }, 400);
     const old = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(RED_KEY(c.id)).first())?.value);
-    const same = old && JSON.stringify(old.items) === JSON.stringify(items);
+    const strip = xs => (xs || []).map(({ added_at, ...x }) => x);
+    const same = old && JSON.stringify(strip(old.items)) === JSON.stringify(items);
+    // added_at（TOOL-STAGING-CYCLE 裁定 2）：伺服器在這一項第一次出現時填，之後同一項再送沿用原值；不收用戶端送來的值。隔離區照它排先後。
+    const firstAt = new Map((old?.items || []).filter(x => x && typeof x.added_at === 'number').map(x => [x.item, x.added_at]));
+    for (const x of items) x.added_at = firstAt.has(x.item) ? firstAt.get(x.item) : now();
     await db.prepare('INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(RED_KEY(c.id), JSON.stringify({ items, actor, at: now() }), now()).run();
     if (!same) await db.prepare('DELETE FROM meta WHERE key=?').bind(RED_ACK_KEY(c.id)).run();
     if (!same) await log(db, c.id, actor, `登記要修的紅：${items.map(x => `${x.item}（${x.kind === 'flaky' ? '不穩' : '回歸'}）`).join('、')}；等審查點頭才進起跑名單`);
