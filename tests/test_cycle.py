@@ -4,6 +4,7 @@ import json
 
 from jet import config, store
 from tests.test_cardflow import CF
+from tests.test_gitops import Base as GBase, sh
 
 GIT = {"staging": "staging", "staging_patterns": ["dev/stg/*"]}
 NOLOOP = {"mode": "direct_merge", "loop": {"enabled": False}}
@@ -315,3 +316,29 @@ class WipCap(CycleBase):
         ok = self.state("dev/feature1") == "merged" and any("WIP_CAP would_hold card=dev/feature1" in x for x in out)
         emit_case("WC", "dry_merges", ok)
         self.assertTrue(ok, out)
+
+
+class CycleGit(GBase):
+    """真 git：建 staging（不 force）、回流 --no-ff（兩邊都是祖先／撞檔回檔名）、數排隊器合入提交。"""
+    def test_create_backmerge_count(self):
+        r = self.repo
+        m0 = r.main_sha()
+        r.create_branch(m0, "staging")
+        with self.assertRaises(Exception):
+            r.create_branch(m0, "staging")                  # 已經有就不重建
+        self.write("b.txt", "staging fix\n"); self.commit("修\n\n壓合自 abc123")
+        sh(self.dev, "push", "-q", "origin", "HEAD:staging")
+        sh(self.dev, "reset", "-q", "--hard", m0)
+        self.write("c.txt", "main new\n"); self.commit("新功能\n\n壓合自 def456")
+        self.write("d.txt", "docs\n"); self.commit("純文件")
+        sh(self.dev, "push", "-q", "origin", "HEAD:main")
+        r.fetch()
+        stg, main = r.branch_sha("staging"), r.main_sha()
+        self.assertEqual(r.queue_merge_count(m0, main), 1)
+        new, files = r.back_merge(stg, main)
+        self.assertEqual(files, [])
+        self.assertTrue(r.is_ancestor(stg, new) and r.is_ancestor(main, new))
+        self.write("b.txt", "main conflict\n"); self.commit("撞")
+        sh(self.dev, "push", "-q", "origin", "HEAD:main")
+        r.fetch()
+        self.assertEqual(r.back_merge(stg, r.main_sha()), (None, ["b.txt"]))
