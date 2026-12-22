@@ -214,6 +214,13 @@ def _enrich(con, r) -> Dict[str, Any]:
                 for k in ("state", "target", "stable_before", "refused", "new_red", "unaccepted", "lag_cards", "oldest_min",
                           "blockers", "round", "auto_accepted", "ledger_line", "error"):
                     e[k] = d.get(k)
+            if e["kind"] == "cycle":                            # TOOL-STAGING-CYCLE：週期事件（子種類改名 cycle_kind，免得蓋掉事件種類）
+                for k in ("state", "from", "why", "sha", "staging_sha", "reds", "fix_tries", "item", "tries", "files", "main",
+                          "first_pass", "full_runs", "mode", "stable_before", "midsync", "suspects", "fix_cards"):
+                    if k in d:
+                        e[k] = d.get(k)
+                e["cycle_kind"] = d.get("kind")
+                d = {"reason": " ".join(str(x) for x in (d.get("kind"), d.get("state") or d.get("item") or "", d.get("why") or "") if x)}
             if e["kind"] == "card_class":                       # 護欄檔閘門：卡的種類與碰了哪些護欄檔
                 for k in ("guard", "files", "thresholds", "count"):
                     e[k] = d.get(k)

@@ -68,6 +68,20 @@ class CycleState(CycleBase):
         emit_case("CYC", "hook_called", hook_ok)
         self.assertTrue(hook_ok)
 
+    def test_notify_and_log(self):
+        """週期事件送看板時欄位攤平（cycle_kind、state、why）；state_dir/cycle/log.jsonl 有事件與單的 CPU 秒。"""
+        from jet import notify
+        self.mk_cyc()
+        self.go(until=lambda: self.cyc()["state"] == "ACCUMULATE" and self.cyc().get("promoted_at"))
+        rows = self.events("cycle")
+        e = notify._enrich(self.con, rows[0])
+        self.assertEqual((e["cycle_kind"], e["state"], e["from"]), ("state", "CUT", "ACCUMULATE"))
+        import os
+        with open(os.path.join(self.cfg.state_dir, "cycle", "log.jsonl"), encoding="utf-8") as f:
+            recs = [json.loads(x) for x in f]
+        self.assertTrue(any(r["rec"] == "run" and r["kind"] == "cycle" for r in recs))
+        self.assertTrue(any(r["rec"] == "event" and r["kind"] == "promote" for r in recs))
+
     def test_cut_nonff_refused(self):
         """遠端 staging 不是 main 的祖先（上一輪回流沒做完）：不切，印 refused=staging_nonff，停在原狀態。"""
         self.mk_cyc()

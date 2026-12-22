@@ -87,7 +87,18 @@ class CycleMixin:
             store.emit(self.con, "cycle", None, ev, ev.get("sha") or st.get("staging_sha"), force=True)
         except Exception as e:
             log.warning("CYCLE emit_fail why=%r", e)
+        self._cycle_log(dict(ev, rec="event"))
         self._cycle_hook(ev)
+
+    def _cycle_log(self, rec: dict) -> None:
+        """state_dir/cycle/log.jsonl 一行一筆（事件與週期單的 CPU 秒），給 8+9 tools/dev/cycle_metrics.py 算每日三個指標。"""
+        try:
+            d = os.path.join(self.cfg.state_dir, "cycle")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "log.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("CYCLE log_fail why=%r", e)
 
     def _cycle_hook(self, ev: dict) -> None:
         """commands.cycle_hook：事件 JSON 從 stdin 餵進去，逾時 120 秒；沒設跳過；出錯只記一筆。"""
@@ -272,6 +283,10 @@ class CycleMixin:
             if r is not None and r["finished_at"]:
                 wall = round(float(r["finished_at"]) - float(r["started_at"] or 0), 1)
             retry = j.kind == "cycle_subset" or int(st.get("full_runs") or 0) > 0
+            cpu = getattr(res, "cpu_s", None)
+            self._cycle_log({"rec": "run", "kind": j.kind, "at": self.clock(), "sha": j.head_sha, "status": res.status,
+                             "cpu_s": cpu, "wall_s": wall, "cores": len(j.cores) or j.units, "retry": bool(retry),
+                             "cut_at": st.get("cut_at")})
             store.emit(self.con, "loop_perf", None, {"main_sha": j.head_sha, "perf": {
                 "kind": j.kind, "target": "staging", "result": res.status, "wall_s": wall,
                 "cpu_s": getattr(res, "cpu_s", None), "cores": len(j.cores) or j.units, "retry": bool(retry),
