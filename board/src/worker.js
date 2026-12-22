@@ -711,29 +711,86 @@ async function handleInner(req, env, ctx, gated = false) {
       await log(db, id, actor, `純文件直推 main ${mergedCommit.slice(0, 9)}` + (body.note ? `：${String(body.note).slice(0, 300)}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
     }
-    // 審查認領／放手（TOOL-BOARD-DOC-MERGED-CLAIM）：只在 reviewing；欄位空或同一個人就寫入，已是別人回 409（帶認領人與分鐘），OpusHigh／協調者可覆蓋；{reviewer:null} 放手。放行／退回／重送在卡片動作那段一併清空
+    // 審查認領／放手（TOOL-BOARD-DOC-MERGED-CLAIM）：只在 reviewing；欄位空或同一個人就寫入，已是別人回 409（帶認領人與分鐘），OpusHigh／協調者可覆蓋；{reviewer:null} 放手。放行／退回／重送在卡片動作那段一併清空。
+    // 認領與放手都是條件式原子更新（比照卡片動作的 upd 與 /api/claim）：把讀到的狀態／送審版／放行版／退回原因（＋認領人與認領時間）寫進 WHERE 用 RETURNING 數列，併發下只有一筆寫得進去；0 列時重讀判定（同一個人已寫入視為成功、stage 已離開回 409、被別人搶先回 409 帶現認領人與分鐘），覆蓋者在新快照下可再試一次，不會雙雙 200 互相覆蓋
     if ('reviewer' in body) {
       const stage = stageOf(c);
       if (stage !== 'reviewing') return json({ error: `現在是「${stage}」，只有審查中（reviewing）的卡能認領或放手審查`, stage }, 409);
-      if (body.reviewer === null) {
-        if (!c.reviewer && c.reviewer_at == null) return json(view(c));
-        await db.prepare('UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status=?').bind(now(), id, c.status).run();
-        await log(db, id, actor, `放手審查（原本 ${c.reviewer || '未認領'}）`);
-        return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
+      const reread = () => db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
+      const condOf = x => [x.status, x.submitted_commit ?? '', x.approved_commit ?? '', x.rejected_reason ?? ''];
+      const STAGE_COND = "status=? AND IFNULL(submitted_commit,'')=? AND IFNULL(approved_commit,'')=? AND IFNULL(rejected_reason,'')=?";
+      const taken409 = f => {
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `這張卡已由 ${f.reviewer} 認領（認領 ${mins} 分鐘），不能搶`, stage: stageOf(f), reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
+      };
+      const stageGone409 = f => json({ error: `同時有別人改了這張卡（現在是「${stageOf(f)}」），請重讀後再試`, stage: stageOf(f) }, 409);
+      if (body.reviewer === null) {   // 放手：只清自己讀到的那一筆認領（reviewer＋reviewer_at 都要對得上），讀到後被覆蓋的新認領不會被清掉
+        const had = !!(c.reviewer || c.reviewer_at != null);
+        const r = await db.prepare(`UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? AND IFNULL(reviewer_at,0)=? RETURNING id`)
+          .bind(now(), id, ...condOf(c), c.reviewer ?? '', c.reviewer_at ?? 0).all();
+        if (r.results.length === 1) {
+          if (had) await log(db, id, actor, `放手審查（原本 ${c.reviewer || '未認領'}）`);
+          return json(view(await reread()));
+        }
+        const f = await reread();
+        if (!f) return json({ error: 'not found' }, 404);
+        if (!f.reviewer && f.reviewer_at == null) return json(view(f));   // 別人已先放手：結果一樣
+        if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        const mins = Math.max(0, Math.floor((now() - (Number(f.reviewer_at) || now())) / 60));
+        return json({ error: `認領人已變更（現在是 ${f.reviewer}，認領 ${mins} 分鐘），沒有放手，請重讀後再試`, stage: 'reviewing', reviewer: f.reviewer, reviewer_at: f.reviewer_at ?? null, claimed_minutes: mins }, 409);
       }
       const reviewer = String(body.reviewer ?? '').trim();
       if (!reviewer) return json({ error: 'reviewer 要填串名，或 null 放手', stage }, 400);
-      let overridden = null;
+      let overrideBase = null;   // 要覆蓋的現任者（讀到的那一位），null＝一般認領（空欄或同一個人）
       if (c.reviewer && c.reviewer !== reviewer) {
-        if (!await isClaimOverride(env, db, actor)) {
-          const mins = Math.max(0, Math.floor((now() - (Number(c.reviewer_at) || now())) / 60));
-          return json({ error: `這張卡已由 ${c.reviewer} 認領（認領 ${mins} 分鐘），不能搶`, stage, reviewer: c.reviewer, reviewer_at: c.reviewer_at ?? null, claimed_minutes: mins }, 409);
-        }
-        overridden = c.reviewer;
+        if (!await isClaimOverride(env, db, actor)) return taken409(c);
+        overrideBase = c.reviewer;
       }
-      await db.prepare('UPDATE cards SET reviewer=?,reviewer_at=?,updated_at=? WHERE id=? AND status=?').bind(reviewer, now(), now(), id, c.status).run();
+      const updClaimNormal = async base => (await db.prepare(`UPDATE cards SET reviewer=?,reviewer_at=?,updated_at=? WHERE id=? AND ${STAGE_COND} AND (reviewer IS NULL OR reviewer=?) RETURNING id`)
+        .bind(reviewer, now(), now(), id, ...condOf(base), reviewer).all()).results.length === 1;
+      const updClaimOverride = async (base, expected) => (await db.prepare(`UPDATE cards SET reviewer=?,reviewer_at=?,updated_at=? WHERE id=? AND ${STAGE_COND} AND IFNULL(reviewer,'')=? RETURNING id`)
+        .bind(reviewer, now(), now(), id, ...condOf(base), expected).all()).results.length === 1;
+      let overridden = overrideBase;
+      let okClaim = overrideBase == null ? await updClaimNormal(c) : await updClaimOverride(c, overrideBase);
+      if (!okClaim) {   // 併發下輸了：重讀後判定，不覆蓋別人剛寫入的值
+        let f = await reread();
+        if (!f) return json({ error: 'not found' }, 404);
+        if (stageOf(f) !== 'reviewing') return stageGone409(f);
+        if (f.reviewer === reviewer) return json(view(f));   // 同一個人已搶先寫入：視為成功（不重複記事件）
+        if (!f.reviewer) {   // 被搶先放手後欄位空著：用新讀到的狀態再試一次一般認領
+          okClaim = await updClaimNormal(f);
+          if (!okClaim) {
+            f = await reread();
+            if (!f) return json({ error: 'not found' }, 404);
+            if (stageOf(f) !== 'reviewing') return stageGone409(f);
+            if (f.reviewer === reviewer) return json(view(f));
+            if (f.reviewer && await isClaimOverride(env, db, actor)) {
+              overridden = f.reviewer;
+              okClaim = await updClaimOverride(f, f.reviewer);
+            }
+            if (!okClaim) {
+              const f2 = await reread();
+              if (!f2) return json({ error: 'not found' }, 404);
+              if (f2.reviewer === reviewer && stageOf(f2) === 'reviewing') return json(view(f2));
+              if (stageOf(f2) !== 'reviewing') return stageGone409(f2);
+              return taken409(f2);
+            }
+          }
+        } else {   // 被別人搶先：一般人回 409；覆蓋者在新快照下用條件式覆蓋那一位現任者
+          if (!await isClaimOverride(env, db, actor)) return taken409(f);
+          overridden = f.reviewer;
+          okClaim = await updClaimOverride(f, f.reviewer);
+          if (!okClaim) {
+            const f2 = await reread();
+            if (!f2) return json({ error: 'not found' }, 404);
+            if (f2.reviewer === reviewer && stageOf(f2) === 'reviewing') return json(view(f2));
+            if (stageOf(f2) !== 'reviewing') return stageGone409(f2);
+            return taken409(f2);
+          }
+        }
+      }
       await log(db, id, actor, `認領審查 ${reviewer}` + (overridden ? `（覆蓋 ${overridden}，由 ${actor} 覆蓋）` : ''));
-      return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
+      return json(view(await reread()));
     }
     if ((c.status === 'dropped' && body.status !== 'dropped') || c.phase === 'merged' || c.status === 'merged') return json({ error: `現在是「${stageOf(c)}」，已結束的卡不能再改`, stage: stageOf(c) }, 409);
     const resend = body.status === 'dropped' && Object.keys(body).every(k => ['status', 'actor', 'superseded_by', 'discard_reason', 'note'].includes(k));

@@ -197,3 +197,58 @@ test('BDM 審查認領：OpusHigh／協調者設定／名冊總指揮可覆蓋�
   assert.match(html, /c\.reviewer/);
   assert.match(html, /未認領/);
 });
+
+// 認領／放手原子性（預審修）：條件式 UPDATE 併發下只有一筆寫得進去，輸家重讀判定
+test('BDM 認領併發：兩人同時搶同一張 reviewing 只有一個 200，另一個 409 帶現認領人', async () => {
+  const e = env();
+  await reviewingCard(e, 'revrace');
+  const rs = await Promise.all([
+    call(e, 'PATCH', '/api/cards/revrace', { reviewer: '競速者甲', actor: '競速者甲' }),
+    call(e, 'PATCH', '/api/cards/revrace', { reviewer: '競速者乙', actor: '競速者乙' }),
+  ]);
+  assert.deepEqual(rs.map(r => r.status).sort((a, b) => a - b), [200, 409]);
+  const winner = rs[0].status === 200 ? '競速者甲' : '競速者乙';
+  const loserBody = await (rs[0].status === 200 ? rs[1] : rs[0]).json();
+  assert.match(loserBody.error, new RegExp(winner));
+  assert.match(loserBody.error, /認領 \d+ 分鐘/);
+  assert.equal((await getCardBdm(e, 'revrace')).reviewer, winner);
+});
+
+test('BDM 認領 stale 路徑：寫入前被別人搶先（條件式 UPDATE 0 列）重讀回 409，不覆蓋', async () => {
+  const e = env();
+  await reviewingCard(e, 'revstale');
+  const real = e.DB.prepare.bind(e.DB);
+  let done = false;
+  e.DB.prepare = sql => {   // 在 worker 的條件式認領 UPDATE 真正執行前，先由「競速者丙」寫入，模擬讀到之後被搶先
+    if (!done && /^UPDATE cards SET reviewer=\?/.test(sql)) { done = true; real('UPDATE cards SET reviewer=?,reviewer_at=? WHERE id=?').bind('競速者丙', Math.floor(Date.now() / 1000), 'revstale')._run(); }
+    return real(sql);
+  };
+  const r = await call(e, 'PATCH', '/api/cards/revstale', { reviewer: '競速者丁', actor: '競速者丁' });
+  assert.equal(done, true);
+  assert.equal(r.status, 409);
+  const body = await r.json();
+  assert.match(body.error, /競速者丙/);
+  assert.match(body.error, /認領 \d+ 分鐘/);
+  assert.equal((await getCardBdm(e, 'revstale')).reviewer, '競速者丙');
+});
+
+test('BDM 放手 stale 路徑：讀到後認領被覆蓋（條件式 UPDATE 0 列）回 409，不清掉新認領；重讀後放手仍可', async () => {
+  const e = env();
+  await reviewingCard(e, 'revrel');
+  assert.equal((await call(e, 'PATCH', '/api/cards/revrel', { reviewer: 'OpenCode-Session4', actor: 'OpenCode-Session4' })).status, 200);
+  const real = e.DB.prepare.bind(e.DB);
+  let done = false;
+  e.DB.prepare = sql => {   // 在 worker 的條件式放手 UPDATE 真正執行前，先把認領覆蓋成別人，模擬「剛讀到的值已不是現在的值」
+    if (!done && /^UPDATE cards SET reviewer=NULL,reviewer_at=NULL,updated_at=\? WHERE id=\? AND status=\?/.test(sql)) { done = true; real('UPDATE cards SET reviewer=?,reviewer_at=? WHERE id=?').bind('覆蓋後的新人', Math.floor(Date.now() / 1000), 'revrel')._run(); }
+    return real(sql);
+  };
+  const r = await call(e, 'PATCH', '/api/cards/revrel', { reviewer: null, actor: 'OpenCode-Session4' });
+  assert.equal(done, true);
+  assert.equal(r.status, 409);
+  const body = await r.json();
+  assert.match(body.error, /覆蓋後的新人/);
+  assert.equal((await getCardBdm(e, 'revrel')).reviewer, '覆蓋後的新人');   // 新認領沒有被清掉
+  const rel2 = await call(e, 'PATCH', '/api/cards/revrel', { reviewer: null, actor: '路人' });   // 包裝只攔第一次；重讀後照新值放手成功
+  assert.equal(rel2.status, 200);
+  assert.equal((await rel2.json()).reviewer, null);
+});
