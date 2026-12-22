@@ -534,6 +534,16 @@ class DiskGuard:
                              "undeletable": list(self.undeletable_worktrees)}
         return self.blocked_info
 
+    def blocked_snapshot(self) -> Optional[Dict]:
+        """目前 blocked: disk 的一份複本（給 wt_gc 轉態判定與鉤子欄位用）；沒有 blocked 回 None。
+        undeletable 清單複製一份，呼叫端改欄位名不會改到 blocked_info 本身。"""
+        info = self.blocked_info
+        if not isinstance(info, dict) or not info:
+            return None
+        out = dict(info)
+        out["undeletable"] = list(info.get("undeletable") or [])
+        return out
+
     def sweep(self, prot: Set[str]) -> List[str]:
         now = self.clock()
         cfg = self.cfg

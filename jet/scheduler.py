@@ -643,6 +643,20 @@ class Scheduler(RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, Sel
                 pass
         return int(n)
 
+    def _disk_blocked_info(self):
+        """目前 blocked: disk 快照（給 wt_gc.tick 轉態判定用）：DiskGuard 的複本，沒有就 None。"""
+        disk = getattr(self, "disk", None)
+        if disk is None:
+            return None
+        fn = getattr(disk, "blocked_snapshot", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        info = getattr(disk, "blocked_info", None)
+        return dict(info) if isinstance(info, dict) else None
+
     def _disk_own_shas(self):
         """排隊器自己產的提交 sha 快照（給磁碟清理第二階段第 1 類用）：狀態檔裡記著的分支頭、
         已合入 sha 與測試單跑過的 head_sha。背景清理執行緒只讀這份快照，不查資料庫。"""

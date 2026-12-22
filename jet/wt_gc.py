@@ -17,6 +17,15 @@
   jet 自己的版本樹（~/jet/releases、~/jet/current）、主 repo 根目錄本身、tmp/cw/tool，
   以及 evidence／results 分支的工作樹（分支任一段是 evidence 或 results）。
 
+刪之前的安全檢查（TOOL-DISK-AUTOCLEAN，三段都要過，任一成立不刪、印同格式 SKIP，同一原因同一棵只印一次）：
+行程在用（``_in_use_by_procs`` 比 cwd／cmdline／environ）、已追蹤檔改到一半（``status --porcelain
+--untracked-files=no`` 非空＝dirty）、有提交沒推上任何遠端（``rev-list HEAD --not --remotes=<remote>``
+非空＝unpushed，例外：卡已 merged 且 HEAD 等於看板 submitted_commit 照刪）、git 讀不到／失敗＝git_err。
+碟真的滿了寧可 blocked 著等人，也不刪沒過這道檢查的樹（why=disk 那段也一樣）。
+blocked: disk 出現在 tick 轉態那一刻：馬上跑一輪（上限 60 秒）、叫 ``commands.disk_hook`` 一次
+（stdin JSON，逾時 60 秒，出錯只記一筆），消失再叫 disk_cleared 一次，並發 info 事件
+``disk_blocked``／``disk_cleared``；沒設鉤子就跳過鉤子那段。
+
 ``~/jet/sweep_old_worktrees.py``（每日 cron，repo 外）的邏輯收進這一支：掃的範圍
 （tmp/wt_*、tmp/cw/wt/*）、活行程比對（cwd／cmdline／environ）、最新修改時間、
 git worktree remove --force 加 prune、du 算大小，都是仿它與 diskquota.py。
@@ -33,6 +42,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -54,6 +64,8 @@ DISK_HIGH_RATIO = 0.80       #用量超過 quota 這比例才啟動碟水位清�
 DISK_LOW_RATIO = 0.70        #碟水位清理刪到 quota 這比例以下就停
 MAX_PER_ROUND = 20           #一輪最多刪幾棵，別卡主迴圈太久
 BOARD_TIMEOUT_S = 5.0
+DISK_HOOK_TIMEOUT_S = 60.0   # blocked: disk 鉤子逾時（規格：60 秒）
+BLOCKED_ROUND_BUDGET_S = 60.0   # blocked 出現那輪的時間上限（規格：放寬到 CLI 那檔 60 秒）
 DONE_STAGES = ("merged", "dropped")
 PROTECTED_BRANCH_SEGMENTS = ("evidence", "results")   #分支任一段是這兩個就不刪（含 ci/results）
 PROTECTED_REL_PATHS = ("tmp/cw/tool",)                #相對 repo 根目錄
@@ -325,7 +337,12 @@ class WtGc:
                  mtime_fn: Optional[Callable[[str], float]] = None,
                  poll_s: float = WT_GC_POLL_S, max_per_round: int = MAX_PER_ROUND,
                  orphan_age_s: float = ORPHAN_AGE_S, time_budget_s: float = TIME_BUDGET_S,
-                 extra_protected_roots=()):
+                 extra_protected_roots=(), worktree_remote: str = "origin",
+                 blocked_provider: Optional[Callable[[], Optional[dict]]] = None,
+                 disk_hook=None,
+                 disk_hook_provider: Optional[Callable[[], object]] = None,
+                 hook_runner: Optional[Callable[[object, bytes, float], Tuple[int, str]]] = None,
+                 info_event: Optional[Callable[[str, str], None]] = None):
         self.roots = [os.path.abspath(os.path.expanduser(str(r))) for r in repo_roots if r]
         self._cards = cards_provider
         self._fallback_cards = fallback_cards_provider
@@ -341,8 +358,17 @@ class WtGc:
         self.max_per_round = max(1, int(max_per_round))
         self.orphan_age_s = float(orphan_age_s)
         self._extra_protected = [os.path.abspath(os.path.expanduser(str(p))) for p in extra_protected_roots if p]
+        self._worktree_remote = str(worktree_remote or "origin")
+        self._blocked_provider = blocked_provider
+        self._disk_hook = disk_hook
+        self._disk_hook_provider = disk_hook_provider
+        self._hook_runner = hook_runner or self._run_disk_hook_cmd
+        self._info_event = info_event
+        self._disk_blocked_active = False        #目前這一輪 blocked: disk 是否還在（轉態判定，tick 每次看 provider）
+        self._disk_blocked_hook_tried = False    #同一次 blocked 是否已經叫過鉤子（只叫一次；出錯也算叫過，不重送）
+        self._last_blocked_snapshot: Optional[dict] = None   #blocked 消失時要用來組 disk_cleared 欄位
         self._done_seen: Set[str] = set()       #已處理完（全刪掉或沒樹）的結束卡號
-        self._skip_seen: Set[str] = set()       #已印過 skip 的路徑（protected／in_use 各只印一次）
+        self._skip_seen: Set[str] = set()       #已印過 skip 的路徑（protected／in_use／dirty／unpushed／git_err 各只印一次）
         self._last_run = 0.0
 
     # ---------- 接線（正式跑用；測試直接建 WtGc 注入） ----------
@@ -384,11 +410,32 @@ class WtGc:
                     seen.add(name)
             return cards
 
+        def blocked():
+            fn = getattr(sched, "_disk_blocked_info", None)
+            if callable(fn):
+                return fn()
+            d = getattr(sched, "disk", None)
+            snap = getattr(d, "blocked_snapshot", None)
+            if callable(snap):
+                return snap()
+            info = getattr(d, "blocked_info", None)
+            return dict(info) if isinstance(info, dict) else None
+
+        def disk_hook_now():
+            return getattr(getattr(sched, "cfg", None), "disk_hook", None)
+
+        def info_event(kind, detail=""):
+            from . import store as _store
+            _store.add_info_event(con, kind, None, detail)
+
         extra = [getattr(cfg, "work_dir", "")]   #jet 自己的 worktree 歸 DiskGuard，wt_gc 不碰
         return cls(roots, cards_provider=BoardCardsFetcher(cfg),
                    fallback_cards_provider=fallback, protected_paths_provider=protected,
                    usage_provider=usage, clock=getattr(sched, "clock", time.time) or time.time,
-                   extra_protected_roots=extra)
+                   extra_protected_roots=extra,
+                   worktree_remote=str(getattr(cfg, "disk_worktree_remote", "origin") or "origin"),
+                   blocked_provider=blocked, disk_hook_provider=disk_hook_now,
+                   info_event=info_event)
 
     @classmethod
     def from_config(cls, cfg, repo_roots: Optional[List[str]] = None) -> "WtGc":
@@ -407,25 +454,137 @@ class WtGc:
         return cls(roots, cards_provider=BoardCardsFetcher(cfg),
                    fallback_cards_provider=fallback, protected_paths_provider=protected,
                    usage_provider=usage, time_budget_s=60.0,
+                   worktree_remote=str(getattr(cfg, "disk_worktree_remote", "origin") or "origin"),
                    extra_protected_roots=[getattr(cfg, "work_dir", "")])
 
     # ---------- 主迴圈節流 ----------
+    def _current_blocked(self) -> Optional[dict]:
+        if self._blocked_provider is None:
+            return None
+        try:
+            snap = self._blocked_provider()
+        except Exception as e:
+            log.warning("JET_WT_GC_FAIL why=blocked_provider detail=%r", e)
+            return None
+        if not isinstance(snap, dict) or not snap:
+            return None
+        return dict(snap)
+
+    def _resolve_disk_hook(self):
+        if self._disk_hook_provider is not None:
+            try:
+                return self._disk_hook_provider()
+            except Exception as e:
+                log.warning("JET_DISK_HOOK_FAIL why=hook_provider detail=%r", e)
+                return None
+        return self._disk_hook
+
+    def _run_disk_hook_cmd(self, hook, data: bytes, timeout_s: float) -> Tuple[int, str]:
+        argv = shlex.split(str(hook)) if isinstance(hook, str) else [str(x) for x in (hook or [])]
+        if not argv:
+            raise ValueError("disk_hook 是空的")
+        cwd = self.roots[0] if self.roots and os.path.isdir(self.roots[0]) else None
+        r = subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=float(timeout_s), cwd=cwd)
+        out = ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", "replace")
+        return int(r.returncode), out
+
+    def _call_disk_hook(self, payload: dict) -> bool:
+        """叫一次 disk_hook（stdin JSON，逾時 60 秒）。沒設鉤子回 False；有叫（含出錯）回 True。
+        鉤子出錯只記一筆，不影響排隊器。"""
+        hook = self._resolve_disk_hook()
+        if not hook:
+            return False
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            rc, out = self._hook_runner(hook, data, DISK_HOOK_TIMEOUT_S)
+        except Exception as e:
+            log.warning("JET_DISK_HOOK_FAIL event=%s detail=%r", payload.get("event"), e)
+            return True
+        if int(rc or 0) != 0:
+            log.warning("JET_DISK_HOOK_FAIL event=%s rc=%s detail=%s",
+                        payload.get("event"), rc, str(out or "")[:200].replace("\n", " "))
+        return True
+
+    def _emit_disk_info(self, kind: str, payload: dict) -> None:
+        if self._info_event is None:
+            return
+        detail = ("usage_mb=%s quota_mb=%s waited_min=%s freed_mb=%s undeletable=%s"
+                  % (payload.get("usage_mb"), payload.get("quota_mb"), payload.get("waited_min"),
+                     payload.get("freed_mb", 0), len(payload.get("undeletable") or [])))
+        try:
+            self._info_event(kind, detail)
+        except Exception as e:
+            log.warning("JET_WT_GC_FAIL why=disk_info_event kind=%s detail=%r", kind, e)
+
     def tick(self, now: Optional[float] = None, force: bool = False) -> Dict:
-        """主迴圈每輪叫一次；離上次實際清理不到 poll_s 就直接回（不讀看板、不掃樹）。"""
+        """主迴圈每輪叫一次；離上次實際清理不到 poll_s 就直接回（不讀看板、不掃樹）。
+        例外：blocked: disk 轉態在節流之前就判定——出現那一刻馬上跑一輪（60 秒上限）並叫鉤子一次，
+        消失時再叫 disk_cleared 一次；同一次 blocked 不重叫。"""
         now = self.clock() if now is None else float(now)
+        snap = self._current_blocked()
+        if snap is not None and not self._disk_blocked_active:
+            self._disk_blocked_active = True
+            self._disk_blocked_hook_tried = False
+            und_in: List = list(snap.get("undeletable") or [])
+            self._last_blocked_snapshot = {
+                "usage_mb": snap.get("usage_mb"), "quota_mb": snap.get("quota_mb"),
+                "waited_min": snap.get("waited_min"), "since": snap.get("since"),
+                "undeletable": und_in,
+            }
+            self._last_run = now
+            summary = self.run_once(now=now, time_budget_s=BLOCKED_ROUND_BUDGET_S)
+            und: List = list(und_in)
+            seen_p = set()
+            for ent in und:
+                seen_p.add(str(ent.get("path")) if isinstance(ent, dict) else str(ent))
+            for sk in summary.get("skipped") or []:
+                p = str(sk.get("path") or "")
+                if p and p not in seen_p:
+                    und.append({"path": p, "reason": str(sk.get("why") or "")})
+                    seen_p.add(p)
+            payload: Dict = {"event": "disk_blocked",
+                             "usage_mb": snap.get("usage_mb"), "quota_mb": snap.get("quota_mb"),
+                             "waited_min": snap.get("waited_min"),
+                             "undeletable": und, "freed_mb": int(summary.get("freed_mb") or 0)}
+            if snap.get("since") is not None:
+                payload["since"] = snap.get("since")
+            self._disk_blocked_hook_tried = self._call_disk_hook(payload)
+            self._emit_disk_info("disk_blocked", payload)
+            return summary
+        if snap is None and self._disk_blocked_active:
+            last = self._last_blocked_snapshot or {}
+            self._disk_blocked_active = False
+            tried = self._disk_blocked_hook_tried
+            self._disk_blocked_hook_tried = False
+            self._last_blocked_snapshot = None
+            payload = {"event": "disk_cleared",
+                       "usage_mb": last.get("usage_mb"), "quota_mb": last.get("quota_mb"),
+                       "waited_min": last.get("waited_min"),
+                       "undeletable": list(last.get("undeletable") or []), "freed_mb": 0}
+            if last.get("since") is not None:
+                payload["since"] = last.get("since")
+            if tried:
+                self._call_disk_hook(payload)
+            self._emit_disk_info("disk_cleared", payload)
+            if not force and self._last_run and now - self._last_run < self.poll_s:
+                return {"deleted": [], "dry": [], "skipped": True, "freed_mb": 0, "disk_cleared": True}
         if not force and self._last_run and now - self._last_run < self.poll_s:
             return {"deleted": [], "dry": [], "skipped": True}
         self._last_run = now
         return self.run_once(now=now)
 
     # ---------- 一輪清理 ----------
-    def run_once(self, now: Optional[float] = None, dry_run: bool = False) -> Dict:
+    def run_once(self, now: Optional[float] = None, dry_run: bool = False,
+                 time_budget_s: Optional[float] = None) -> Dict:
         now = self.clock() if now is None else float(now)
-        summary: Dict = {"deleted": [], "dry": [], "skipped_protected": [], "board_ok": False}
+        summary: Dict = {"deleted": [], "dry": [], "skipped_protected": [], "board_ok": False,
+                         "freed_mb": 0, "skipped": []}
         if not self.roots:
             return summary
         budget = [self.max_per_round]      #list 包著，方便內層函式扣額度
-        deadline = time.monotonic() + self.time_budget_s   #主迴圈裡別卡太久：逾時就停手，剩下的下輪再做
+        budget_s = self.time_budget_s if time_budget_s is None else float(time_budget_s)
+        deadline = time.monotonic() + budget_s   #主迴圈裡別卡太久：逾時就停手，剩下的下輪再做
         cards = self._fetch_cards()
         summary["board_ok"] = cards is not None
         try:
@@ -441,24 +600,32 @@ class WtGc:
         attempted: Set[str] = set()        #這輪試過刪的（含被保護／使用中擋下），後面段落不再重試同一棵
 
         def try_delete(cand: Candidate, why: str, card_id: str = "",
-                       used_mb: Optional[int] = None, quota_mb: Optional[int] = None) -> Tuple[str, int]:
-            """刪一棵（dry_run 只印不刪）。回 (結果, 大小MB)。保護／使用中／額滿都不刪。"""
+                       used_mb: Optional[int] = None, quota_mb: Optional[int] = None,
+                       card: Optional[dict] = None) -> Tuple[str, int]:
+            """刪一棵（dry_run 只印不刪）。回 (結果, 大小MB)。
+            保護／使用中／git 安全檢查（dirty／unpushed／git_err）／額滿都不刪；三段清理共用這道檢查。"""
             attempted.add(os.path.realpath(cand.path))
-            if self._is_protected(cand):
-                key = "protected:" + os.path.realpath(cand.path)
-                summary["skipped_protected"].append(cand.rel)
+
+            def record_skip(skip_why: str) -> None:
+                summary["skipped"].append({"path": cand.rel, "why": skip_why})
+                key = skip_why + ":" + os.path.realpath(cand.path)
                 if key not in self._skip_seen:
                     self._skip_seen.add(key)
-                    log.info("JET_WT_GC_SKIP why=protected path=%s", cand.rel)
+                    log.info("JET_WT_GC_SKIP why=%s path=%s", skip_why, cand.rel)
+
+            if self._is_protected(cand):
+                summary["skipped_protected"].append(cand.rel)
+                record_skip("protected")
                 return "protected", 0
             if self._in_use(cand.path, prot, procs_snapshot):
-                key = "in_use:" + os.path.realpath(cand.path)
-                if key not in self._skip_seen:
-                    self._skip_seen.add(key)
-                    log.info("JET_WT_GC_SKIP why=in_use path=%s", cand.rel)
+                record_skip("in_use")
                 return "in_use", 0
             if budget[0] <= 0 or time.monotonic() > deadline:
                 return "budget", 0
+            git_skip = self._git_safety_skip(cand, card)
+            if git_skip:
+                record_skip(git_skip)
+                return git_skip, 0
             sz = int(self._du(cand.path) or 0)
             gb = sz / 1024.0
             extra = f" used={used_mb / 1024.0:.2f} quota={quota_mb / 1024.0:.2f}" if used_mb is not None and quota_mb else ""
@@ -473,6 +640,7 @@ class WtGc:
                 return "failed", sz
             budget[0] -= 1
             summary["deleted"].append(cand.rel)
+            summary["freed_mb"] = int(summary.get("freed_mb") or 0) + sz
             log.info("JET_WT_GC why=%s%s path=%s gb=%.2f%s", why, who, cand.rel, gb, extra)
             return "deleted", sz
 
@@ -508,7 +676,7 @@ class WtGc:
                                          cid, open_hit, cand.rel)
                             all_ok = False
                             continue
-                    st, _sz = try_delete(cand, "card_done", cid)
+                    st, _sz = try_delete(cand, "card_done", cid, card=card)
                     attempted.add(rp)
                     if st not in ("deleted", "dry"):
                         all_ok = False        #使用中／保護／額滿：不記處理過，下輪重試
@@ -680,6 +848,38 @@ class WtGc:
             except Exception:
                 procs = []
         return _in_use_by_procs(path, procs)
+
+    def _git_safety_skip(self, cand: Candidate, card: Optional[dict] = None) -> Optional[str]:
+        """刪樹前 git 安全檢查（規格第 1 點）：回 why（dirty／unpushed／git_err）或 None＝可刪。
+        - git 讀不到（rev-parse／status／rev-list 任一失敗）→ git_err；
+        - status --porcelain --untracked-files=no 非空 → dirty（只看已追蹤檔，沒追蹤的產物不算）；
+        - rev-list HEAD --not --remotes=<disk_worktree_remote> 非空 → unpushed；
+          例外：卡已 merged 且 HEAD 等於看板該卡 submitted_commit（最後一次送審）就照刪。
+        行程在用（in_use）不在這裡，在 try_delete 用 _in_use_by_procs 先判，順序照舊：protected → in_use → git。"""
+        rc, _out = self._git_run(["git", "-C", cand.path, "rev-parse", "--git-dir"])
+        if rc != 0:
+            return "git_err"
+        rc, out = self._git_run(["git", "-C", cand.path, "status", "--porcelain", "--untracked-files=no"])
+        if rc != 0:
+            return "git_err"
+        if str(out or "").strip():
+            return "dirty"
+        rc, head_out = self._git_run(["git", "-C", cand.path, "rev-parse", "HEAD"])
+        if rc != 0:
+            return "git_err"
+        head = str(head_out or "").strip().lower()
+        remote = str(self._worktree_remote or "origin")
+        rc, out = self._git_run(["git", "-C", cand.path, "rev-list", "HEAD", "--not", f"--remotes={remote}"])
+        if rc != 0:
+            return "git_err"
+        if str(out or "").strip():
+            submitted = ""
+            if isinstance(card, dict):
+                submitted = str(card.get("submitted_commit") or "").strip().lower()
+            if submitted and head and submitted == head and card_done_stage(card) == "merged":
+                return None
+            return "unpushed"
+        return None
 
     def _remove_worktree(self, cand: Candidate) -> bool:
         """git worktree remove --force 加 prune；沒登記的目錄 remove 會失敗，再整棵刪（仿 diskquota）。"""
