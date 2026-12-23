@@ -636,6 +636,26 @@ def _lease_run(c, lid: int, cores, command) -> int:
     return rc
 
 
+def cmd_wt_gc(args):
+    """工作樹清理跑一輪（TOOL-JET-WT-GC）：卡結束刪樹、孤兒 2 小時刪、碟超過水位刪最舊的。
+    與主迴圈同一支 wt_gc.run_once；--dry-run 只列出要刪的、不真刪。"""
+    from . import wt_gc as _wtgc
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    cfg = config.load(_cfg_path(args))
+    roots = [os.path.abspath(args.repo)] if getattr(args, "repo", None) else _wtgc.repo_roots_from_cfg(cfg)
+    if not roots:
+        print("錯誤：找不到要掃的專案根（設定 disk.worktree_globs，或給 --repo）", file=sys.stderr)
+        return 1
+    gc = _wtgc.WtGc.from_config(cfg, roots)
+    summ = gc.run_once(dry_run=bool(getattr(args, "dry_run", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(summ, ensure_ascii=False, indent=2))
+    else:
+        print(f"JET_WT_GC_DONE deleted={len(summ['deleted'])} dry={len(summ['dry'])}"
+              + ("（dry-run，只列出沒有真刪）" if args.dry_run else ""))
+    return 0
+
+
 def cmd_compose(args):
     """乾跑疊卡＋重產：借主行程的 bare 鏡像（不改設定、不 fetch、不推 ref、不碰狀態庫與鎖）。"""
     import json as _json
@@ -737,6 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--note"); sp.add_argument("--group", help="群組（不透明字串）：同優先序時照群組第一次出現的時間排，先開工的群組先派")
     sp.add_argument("--wait", action="store_true", help="request：等到拿到核才回")
     sp.add_argument("--wait-s", type=float, default=0, help="最多等幾秒（0＝一直等）"); sp.add_argument("--all", action="store_true", help="list：含已結束的")
+    sp = add("wt-gc", cmd_wt_gc, "工作樹清理跑一輪：卡合入／作廢刪樹、孤兒樹超過 2 小時沒動刪、碟超過額度 80% 從最舊的刪到 70% 以下"); sp.add_argument("--once", action="store_true", help="跑一輪（這個子命令本來就是跑一輪，旗標只是明示）"); sp.add_argument("--dry-run", action="store_true", help="只列出要刪的，不真刪"); sp.add_argument("--repo", help="要掃的專案根（預設由設定 disk.worktree_globs 推出）")
     sp = add("compose", cmd_compose, "乾跑：把一個提交疊到另一個上、照 compose.regen 重產，印結果（不推任何 ref）")
     sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--onto", required=True); sp.add_argument("--branch", required=True)
     sp.add_argument("--merge-base"); sp.add_argument("--work-dir", help="主行程的 work_dir（預設設定檔的 paths.work_dir）")

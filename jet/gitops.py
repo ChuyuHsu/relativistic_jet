@@ -93,6 +93,12 @@ class Repo(Protocol):
         """把遠端 branch 從 expect 快轉到 sha。不是快轉、遠端已經不是 expect 都丟 GitError。絕不 force。"""
     def delete_branch(self, name: str, expect_sha: str) -> None:
         """刪已合入的分支；sha 對不上就不刪。"""
+    def create_branch(self, sha: str, branch: str) -> None:
+        """遠端還沒有 branch 時建一條指向 sha（TOOL-STAGING-CYCLE 第一次切版）。已經有就丟 GitError，絕不 force。"""
+    def back_merge(self, src_sha: str, main_sha: str) -> Tuple[Optional[str], List[str]]:
+        """在副本裡做 `merge --no-ff src` 進 main（不碰工作目錄、不推）：回 (合併提交, [])；撞檔回 (None, 撞的檔)。"""
+    def queue_merge_count(self, base: str, head: str) -> int:
+        """base..head 第一親代上排隊器的合入提交數（訊息有「壓合自 」）。"""
 
 
 class _Worktree:
@@ -836,6 +842,39 @@ class GitRepo:
                 break
             self._wait_push_retry(self.PUSH_RETRY_DELAYS_S[attempt])
         raise GitError(f"推 main 失敗：{last_err}")
+
+    def create_branch(self, sha: str, branch: str) -> None:
+        if branch == self.main:
+            raise GitError("create_branch 不准用在主線")
+        if not self._has(sha):
+            raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
+        if self._remote_sha(branch) is not None:
+            raise GitError(f"遠端已經有 {branch}，不重建（要走快轉）")
+        r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{branch}", check=False)   # 新分支：不帶 force
+        if r.returncode != 0:
+            raise GitError(f"建 {branch} 失敗：{r.stderr.strip()[:300]}")
+
+    def back_merge(self, src_sha: str, main_sha: str) -> Tuple[Optional[str], List[str]]:
+        r = self._git(*self._attr(main_sha), "merge-tree", "--write-tree", main_sha, src_sha, check=False)
+        if r.returncode == 1:
+            r2 = self._git(*self._attr(main_sha), "-c", "core.quotepath=off", "merge-tree", "--write-tree", "--name-only",
+                           "--no-messages", main_sha, src_sha, check=False)
+            files = sorted({x for x in r2.stdout.split("\n")[1:] if x.strip()})
+            return None, files or ["?"]
+        if r.returncode != 0:
+            raise GitError(f"merge-tree 失敗（{r.returncode}）：{r.stderr.strip()[:400]}")
+        tree = r.stdout.split()[0]
+        when = self._out("log", "-1", "--format=%cI", main_sha)
+        env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        msg = f"回流：staging {src_sha[:12]} 合回 main（--no-ff）\n"
+        return self._out("commit-tree", tree, "-p", main_sha, "-p", src_sha, "-m", msg, env=env), []
+
+    def queue_merge_count(self, base: str, head: str) -> int:
+        try:
+            out = self._git("log", "--first-parent", "--format=%B%x00", f"{base}..{head}").stdout
+        except GitError:
+            return 0
+        return sum(1 for m in out.split("\0") if "壓合自 " in m)
 
     def delete_branch(self, name: str, expect_sha: str) -> None:
         if name == self.main:

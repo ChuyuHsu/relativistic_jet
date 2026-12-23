@@ -25,6 +25,9 @@ class DocsMixin:
             return None
 
     def _direct_docs(self, r) -> bool:
+        # TOOL-STAGING-BRANCH：staging 卡不走純文件直通主線（直通只會合進 main），改走一般自測→合入目標
+        if self._is_staging_card(r["name"]):
+            return False
         return r["docs_only"] == 1 and not self._docs_paused()
 
     def _note_docs_merge(self, name, sha, main_before):

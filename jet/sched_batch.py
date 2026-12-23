@@ -91,7 +91,9 @@ class BatchMixin:
 
     def _select(self):
         """依順序挑最多 N 條；子一定在父後面、而且父也被選上。"""
-        rows = [r for r in store.list_branches(self.con, S.QUEUED.value) if not self._direct_docs(r)]
+        # TOOL-STAGING-BRANCH：批測只合主線；staging 卡不進批（避免誤合進 main），留給 direct_merge 路徑合進 staging
+        rows = [r for r in store.list_branches(self.con, S.QUEUED.value)
+                if not self._direct_docs(r) and not self._is_staging_card(r["name"])]
         rows = [r for r in rows if not self._blocked_by_main_red(r)]       # main 自己紅著：只有能修它的卡可以進批
         kept = []
         for r in rows:

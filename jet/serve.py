@@ -16,7 +16,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, List, Optional, Tuple
 
-from . import api, config, db, guard, maintenance, notify, ops, store
+from . import api, config, db, guard, maintenance, notify, ops, store, wt_gc
 
 log = logging.getLogger("jet")
 TICK_S = 0.5
@@ -68,6 +68,7 @@ class Server:
             raise
         self._stop = threading.Event()
         self._last_step_segs: List[Tuple[str, float]] = []   # 上一輪 _step 分段耗時（[(段名, 秒)]），慢輪印 JET_SLOW_STEP 用
+        self._wt_gc = None                    # 工作樹清理（TOOL-JET-WT-GC）：第一次 _wt_gc_step 時才接線
         self.exit_code = 0
         self.con.execute("DELETE FROM meta WHERE key IN ('shutdown_request','obs_drain')")   # 上一輪留下的停機要求不算
 
@@ -130,6 +131,8 @@ class Server:
         with self._segment(segs, "sched"):
             if self.scheduler is not None:
                 self.scheduler.tick()
+        with self._segment(segs, "wtgc"):
+            self._wt_gc_step()
         with self._segment(segs, "notify"):
             self.notifier.tick(self.con, now)
         with self._segment(segs, "shutdown"):
@@ -137,6 +140,22 @@ class Server:
         with self._segment(segs, "backup"):
             if self.backups.tick(self.con, now) is None and self.backups.last_error:
                 log.warning("備份失敗：%s", self.backups.last_error)
+
+    def _wt_gc_step(self) -> None:
+        """工作樹清理（TOOL-JET-WT-GC）：每輪叫一次，實際清理由 wt_gc.tick 節流（30 秒一輪，不另開執行緒）。
+        接不上（沒有排程核心或推不出 repo 根）就整段跳過；出錯只印一行，絕不拖垮主迴圈這一輪。"""
+        sched = getattr(self, "scheduler", None)
+        if sched is None:
+            return
+        try:
+            gc = getattr(self, "_wt_gc", None)
+            if gc is None:
+                gc = wt_gc.WtGc.from_scheduler(sched)
+                self._wt_gc = gc
+            if gc is not None:
+                gc.tick()
+        except Exception as e:                #清理出錯不能弄掛主迴圈（下輪再試）
+            log.warning("JET_WT_GC_FAIL why=%s detail=%r", type(e).__name__, e)
 
     def _check_shutdown(self) -> None:
         """人下了 jet stop／restart：排隊器自己收尾後退出（restart 的退出碼 75，守護會重新拉起）。"""

@@ -21,6 +21,14 @@ class FakeRepo:
         self.drop_calls = []
         self.broken = set()     # (父 head, 子 head)：父不是子的祖先（子沒重新接上）
         self.remote_heads = {}  # 分支 → 遠端現在的頭（蓋掉 branches 裡的 sha，模擬「掃描後又被推新頭」）
+        self.staging = None     # TOOL-STAGING-BRANCH：遠端 staging 頭（None＝還沒建）；push_log_staging 記快轉推
+        self.push_log_staging = []
+        self.stable = None      # TOOL-STAGING-CYCLE：遠端 stable 頭（None＝沒有）；push_log 記所有快轉推
+        self.push_log = []
+        self.created = []
+        self.wip_n = 0          # queue_merge_count 回的數
+        self.bm_conflict = []   # back_merge 要撞的檔
+        self.bm_log = []
 
     def add(self, name, reds=(), gate_reds=(), sha=None, files=("src/a.py",), conflict_main=False,
             conflict_with=(), fixes=()):
@@ -49,8 +57,50 @@ class FakeRepo:
     def remote_branch_sha(self, branch):
         if branch in self.remote_heads:
             return self.remote_heads[branch]
+        if branch == "staging":
+            return self.staging
         b = self.branches.get(branch)
         return b["sha"] if b else None
+
+    def push_branch_ff(self, sha, branch, expect):
+        """假 staging／stable 快轉：遠端頭必須還是 expect，不對就丟 MainMoved（模擬真 gitops 的守門）。"""
+        if branch == "staging":
+            if self.staging != expect:
+                raise MainMoved()
+            self.staging = sha
+            self.push_log_staging.append((sha, branch, expect))
+            self.push_log.append((sha, branch, expect))
+            return
+        if branch == "stable":
+            if self.stable != expect:
+                raise MainMoved()
+            self.stable = sha
+            self.push_log.append((sha, branch, expect))
+            return
+        raise Exception(f"FakeRepo 不支援推 {branch}")
+
+    def branch_sha(self, branch):
+        if branch == "stable":
+            return self.stable
+        return self.remote_branch_sha(branch)
+
+    def create_branch(self, sha, branch):
+        assert branch == "staging" and self.staging is None, "假 repo 只建 staging、而且只能建一次"
+        self.staging = sha
+        self.created.append((sha, branch))
+        self.push_log.append((sha, branch, None))
+
+    def back_merge(self, src, main):
+        self.bm_log.append((src, main))
+        if self.bm_conflict:
+            return None, list(self.bm_conflict)
+        return f"{main}~bm", []
+
+    def queue_merge_count(self, base, head):
+        return self.wip_n
+
+    def commits_between(self, base, head):
+        return []
     def list_branches(self): return {n: b["sha"] for n, b in self.branches.items()}
     def main_sha(self): return self.main
 

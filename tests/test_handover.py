@@ -16,8 +16,15 @@ SLOW = '''
 import glob, json, os, sys, time
 layer, ncores, report, gate = sys.argv[1:5]
 end = time.time() + 60
-hold = gate + ".hold_gate"         # 這個檔存在時，批測（gate 層）也要等 gate 檔
-while (layer == "selftest" or (layer == "gate" and os.path.exists(hold))) and not os.path.exists(gate) and time.time() < end:
+hold = gate + ".hold_gate"         # 這個檔存在時，批測（gate 層）改等 point_gate 檔（交接斷言完才開，不靠事後刪 gate 檔的時序）
+point_gate = gate + ".point_gate"
+def blocked():
+    if layer == "selftest":
+        return not os.path.exists(gate)
+    if layer == "gate" and os.path.exists(hold):
+        return not os.path.exists(point_gate)
+    return False
+while blocked() and time.time() < end:
     time.sleep(0.05)
 items = [{"id": os.path.basename(p), "status": "pass"} for p in sorted(glob.glob("tests/*.txt"))]
 json.dump({"schema": 1, "items": items}, open(report, "w"))
@@ -79,6 +86,7 @@ class Handover(E2E):
 
     def tearDown(self):
         self.open_gate()                         # 讓留下的測試自然結束
+        open(self.gate + ".point_gate", "w").close()   # 批測點若還卡著也放行
         for r in self.con.execute("SELECT pgid FROM runs WHERE status='running' AND pgid IS NOT NULL"):
             try:
                 os.killpg(r[0], signal.SIGKILL)
@@ -168,16 +176,13 @@ class Handover(E2E):
     def test_batch_and_baseline_are_adopted(self):
         for n in ("a", "b"):
             self.push_branch(n, "ok\n")
-        self.system2()
-        self.open_gate()                                           # 自測先放行；批測等 hold 再卡
-        # 先讓基準跑完，再開 hold，這樣卡住的是批測點
+        self.system2()   # gate 檔不存在：自測卡在等 gate；不開 gate 就不用刪檔，子行程啟動快慢不會先通過
+        # 先讓基準跑完（gate 層、hold 未武裝時不卡），再武裝 hold 放行自測：
+        # selftest 只能在 gate 出現後完成，point 只能在自測完成後開跑，所以 point 啟動時 hold 必已存在、point_gate 必未開。
         self.tick_until(lambda: store.get_baseline(self.con, self.s.main, "gate") is not None)
         open(self.gate + ".hold_gate", "w").close()
-        os.unlink(self.gate)
-        self.tick_until(lambda: self.state("a") == "selftesting" or self.state("b") == "selftesting")
         open(self.gate, "w").close()
         self.tick_until(lambda: any(r["kind"] in ("point", "probe") for r in self.running()), timeout=60)
-        os.unlink(self.gate)
         before = {r["id"] for r in self.running()}
         bid = self.s.batch.id
         self.s = self.restart()
@@ -186,7 +191,7 @@ class Handover(E2E):
         self.assertEqual(self.s.batch.id, bid)
         self.assertEqual({j.run_id for j in self.s.jobs.values()} & before, {j.run_id for j in self.s.jobs.values()})
         self.assertTrue(self.s.jobs)
-        open(self.gate, "w").close()
+        open(self.gate + ".point_gate", "w").close()   # 交接斷言完才放行批測點
         self.tick_until(lambda: self.state("a") == "merged" and self.state("b") == "merged", timeout=90)
         self.assertEqual(self.con.execute("SELECT status FROM batches WHERE id=?", (bid,)).fetchone()[0], "merged")
 

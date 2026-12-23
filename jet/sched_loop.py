@@ -37,24 +37,48 @@ class LoopMixin:
                 continue                                   # 要合的版本不是放行版本：留在待處理，不合入
             if self._fresh_approved_mismatch(r):           # 合入當下現場再比一次（stack 前）
                 continue
+            # TOOL-STAGING-BRANCH：dev/stg/* 只在 STABILIZE 才收，收了合進 staging；不在穩定化印拒收行、卡留 queued
+            if self._staging_blocked(r["name"]):
+                continue
+            if self._cycle_backmerge_hold(r["name"]) or self._wip_hold(r["name"]):
+                continue                                   # TOOL-STAGING-CYCLE：回流撞檔只收 dev/backmerge-*；WIP 上限只收修卡
             main = self.repo.main_sha()
-            res = self.repo.stack(main, [(r["name"], r["head_sha"])])
+            target = self._route_target(r["name"])
+            is_stg = target != getattr(self.cfg, "main_branch", "main")
+            base = self._target_head_sha(r["name"]) if is_stg else main
+            if is_stg and not base:
+                log.info("STAGING_MERGE refused=no_remote_staging card=%s", r["name"])   # 遠端還沒建 staging：不出錯、先不合
+                continue
+            res = self.repo.stack(base, [(r["name"], r["head_sha"])])
             if len(res.kept) != 1:
                 why = "壓合結果是空的（內容已在 main？不合入，避免標成已合入卻沒有內容）" if getattr(res, "empty", None) else \
-                    self._stack_why(res, 0, "疊不上 main（撞檔）")
+                    self._stack_why(res, 0, "疊不上 %s（撞檔）" % target)
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "直接合入前" + why)
                 continue
             new = res.prefixes[0]
             store.apply_event(c, r["name"], Event.BATCH_START)
             try:
-                self.repo.fast_forward_main(new, main)
+                if is_stg:      # 不准 force：push_branch_ff 只快轉、遠端頭必須還是預期的 staging 頭
+                    self.repo.push_branch_ff(new, target, base)
+                else:
+                    self.repo.fast_forward_main(new, main)
             except MainMoved:
                 store.apply_event(c, r["name"], Event.BATCH_DEFERRED)
                 return
+            except Exception as e:
+                if not is_stg:
+                    raise                                  # 主線照舊：只有 MainMoved 延後，其他錯照原本往外丟（一審 1）
+                store.apply_event(c, r["name"], Event.BATCH_DEFERRED)   # 推 staging 失敗（含遠端頭已動）：下一輪重試，不硬推
+                store.add_event(c, "queue_error", r["name"], f"推 staging 失敗：{e!r}"[:300])
+                log.warning("STAGING_MERGE push_fail card=%s why=%r", r["name"], e)
+                return
             store.apply_event(c, r["name"], Event.BATCH_MERGED, merged_sha=new)
-            self._after_merge([r["name"]], new, None, main)
-            self.main = new
+            if is_stg:
+                self._after_staging_merge([r["name"]], new)
+            else:
+                self._after_merge([r["name"]], new, None, main)
+                self.main = new
 
     SNAPSHOT_MAX = 500
     SNAPSHOT_MERGED_S = 7200      # 快照裡保留最近合入的分支多久
@@ -265,6 +289,8 @@ class LoopMixin:
         """背景 loop：一次只跑一個；先處理二分，沒有二分就測最新 main（測過的 main 不重測）。"""
         if not self.cfg.loop_enabled:
             return
+        if self._cycle_round_on_staging():
+            return                            # TOOL-STAGING-CYCLE（ROUND-TARGET）：全量／穩定化期間整輪跑 staging，main 的整輪先讓出
         raw0 = store.get_meta(self.con, "loop_bisect")
         if raw0:
             try:
