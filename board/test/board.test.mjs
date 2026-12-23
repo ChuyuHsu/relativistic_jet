@@ -267,3 +267,41 @@ test('BDM 放手 stale 路徑：讀到後認領被覆蓋（條件式 UPDATE 0 �
   assert.equal(rel2.status, 200);
   assert.equal((await rel2.json()).reviewer, null);
 });
+
+test('BDM 同頭重審：退回後同頭回到 reviewing、換頭 409、第三次 409、路人 403、審查串與 OpusHigh 可叫', async () => {
+  const e = env();
+  assert.equal((await call(e, 'POST', '/api/roster', { actor: 'cmd-thread', roster: { commander: 'cmd-thread', reviewers: [{ name: '審查串甲', thread: 'rev-thread-1', letters: '*' }], devs: [], others: [], messengers: [] } })).status, 200);
+  await reviewingCard(e, 'reopen1');
+  assert.equal((await call(e, 'POST', `/api/cards/reopen1/reject`, { reason: '一審缺件：缺測試紀錄', actor: 'rev-b' })).status, 200);
+  assert.equal((await getCardBdm(e, 'reopen1')).stage, 'rejected');
+  const newHead = await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', commit: SHA40B, actor: 'dev-a', note: '補件完成' });
+  assert.equal(newHead.status, 409);
+  assert.match((await newHead.json()).error, /頭不能變/);
+  console.log(`BDM reopen_new_head=${newHead.status}`);
+  assert.equal((await getCardBdm(e, 'reopen1')).stage, 'rejected');   // 換頭被擋，卡留在退回
+  const stranger = await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', actor: '路人', note: '補件完成' });
+  assert.equal(stranger.status, 403);
+  assert.equal((await getCardBdm(e, 'reopen1')).stage, 'rejected');
+  const ok1 = await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', actor: 'dev-a', note: '補件完成' });
+  assert.equal(ok1.status, 200);
+  const ok1Body = await ok1.json();
+  assert.deepEqual([ok1Body.stage, ok1Body.submitted_commit, ok1Body.rejected_reason, ok1Body.reviewer, ok1Body.rejected], ['reviewing', SHA40, null, null, null]);
+  assert.match((await getCardBdm(e, 'reopen1')).events.map(x => x.note).join('\n'), /同頭重審：補件完成/);
+  console.log('BDM reopen_review=ok');
+  assert.equal((await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', actor: 'dev-a', note: '再叫一次' })).status, 409);   // 非 rejected 擋下，且不計次
+  assert.equal((await call(e, 'POST', '/api/cards/reopen1/reject', { reason: '還缺一件', actor: 'rev-c' })).status, 200);
+  const ok2 = await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', commit: SHA40, actor: '審查串甲', note: '補件完成二' });
+  assert.equal(ok2.status, 200);   // 名冊審查串 + 帶同一個頭
+  assert.equal((await ok2.json()).stage, 'reviewing');
+  assert.equal((await call(e, 'POST', '/api/cards/reopen1/reject', { reason: '第三次退回', actor: 'rev-d' })).status, 200);
+  const third = await call(e, 'PATCH', '/api/cards/reopen1', { action: 'reopen_review', actor: 'dev-a', note: '補件完成三' });
+  assert.equal(third.status, 409);
+  assert.match((await third.json()).error, /同頭退回三次，換接手串/);
+  console.log(`BDM reopen_third=${third.status}`);
+  assert.equal((await getCardBdm(e, 'reopen1')).stage, 'rejected');
+  await reviewingCard(e, 'reopen2');
+  assert.equal((await call(e, 'POST', '/api/cards/reopen2/reject', { reason: '一審缺件', actor: 'rev-b' })).status, 200);
+  const ok3 = await call(e, 'PATCH', '/api/cards/reopen2', { action: 'reopen_review', actor: 'OpusHigh', note: '補件完成' });
+  assert.equal(ok3.status, 200);   // OpusHigh（isClaimOverride）路徑
+  assert.equal((await ok3.json()).stage, 'reviewing');
+});
