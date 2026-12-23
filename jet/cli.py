@@ -345,6 +345,16 @@ def cmd_check_config(args):
     except (config.ConfigError, OSError) as e:
         print(f"設定檔有問題：{e}", file=sys.stderr)
         return 1
+    tok = getattr(cfg, "cycle_board_token_file", "") or ""
+    if tok:
+        try:
+            with open(tok, encoding="utf-8") as f:
+                tok_empty = not f.read().strip()
+        except OSError:
+            tok_empty = True
+        if tok_empty:
+            print(f"設定檔有問題：cycle.board_token_file 權杖檔不存在或為空：{tok}", file=sys.stderr)
+            return 1
     from .cores import pool_check
     bad = False
     for st, msg in pool_check(cfg):
