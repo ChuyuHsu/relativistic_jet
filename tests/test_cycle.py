@@ -1,6 +1,7 @@
 """TOOL-STAGING-CYCLE：六步週期（CYCLE-STATE）、整輪跑 staging＋軟搶佔（ROUND-TARGET）、穩定化先跑子集（SUBSET-RERUN）、
 WIP 上限只收修卡（WIP-CAP）。每個案例印一行 <前綴>_TEST case=<> ok=<0|1> 給驗收表讀（門檻規格定）。"""
 import json
+import unittest
 
 from jet import config, store
 from tests.test_cardflow import CF
@@ -399,3 +400,180 @@ class CycleRestart(CycleBase):
         self.assertEqual(self.cyc()["pending"], "subset")
         self.tick(2)
         self.assertTrue(any(j.kind == "cycle_subset" for j in self.s.jobs.values()))
+
+
+class RedItemsToken(unittest.TestCase):
+    """TOOL-JET-REDITEMS-TOKEN：週期抓紅項（_card_red_items 打 /api/cards）改用讀取 token，
+    順序 cycle.board_token_file → wt_gc.board_token_file → source.token_file；
+    /api/queue（source 清單）照舊用 queue token，兩邊互不借用；
+    抓不到照舊只印 red_items_fetch_fail 警告回 None，不擋週期（_cycle_note_staging_merge 退回全加）。"""
+
+    READ_TOK = "read-token-value"
+    QUEUE_TOK = "queue-token-value"
+    WRONG_TOK = "wrong-token-value"
+
+    def setUp(self):
+        import http.server
+        import os
+        import tempfile
+        import threading
+        self.t = tempfile.TemporaryDirectory()
+        self.addCleanup(self.t.cleanup)
+        self.seen = []                                  # [(path, authorization, status)]
+        seen = self.seen
+        read_tok, queue_tok = self.READ_TOK, self.QUEUE_TOK
+
+        class Board(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj):
+                seen.append((self.path, self.headers.get("Authorization") or "", code))
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization") or ""
+                if self.path.startswith("/api/cards"):
+                    if auth == "Bearer " + read_tok:
+                        self._send(200, [{"branch": "dev/stg/fix1",
+                                           "red_items": [{"item": "x"}, {"item": "y"}]}])
+                    else:
+                        self._send(401, {"error": "unauthorized"})
+                elif self.path.startswith("/api/queue"):
+                    if auth == "Bearer " + queue_tok:
+                        self._send(200, [{"branch": "dev/stg/fix1"}])
+                    else:
+                        self._send(401, {"error": "unauthorized"})
+                else:
+                    self._send(404, {"error": "not found"})
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Board)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.srv.shutdown)
+        self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.read_file = self._tokfile("read.txt", self.READ_TOK)
+        self.queue_file = self._tokfile("queue.txt", self.QUEUE_TOK)
+        self.wrong_file = self._tokfile("wrong.txt", self.WRONG_TOK)
+
+    def _tokfile(self, name, text):
+        import os
+        p = os.path.join(self.t.name, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        return p
+
+    def _obj(self, cycle=None, wt_gc=None, source_tok=None):
+        from types import SimpleNamespace
+        from jet.sched_cycle import CycleMixin
+        cfg = SimpleNamespace(
+            cycle_board_token_file=cycle or "",
+            wt_gc_board_token_file=wt_gc or "",
+            source={"url": self.base + "/api/queue/desired",
+                    "token_file": source_tok if source_tok is not None else self.queue_file,
+                    "timeout_s": 5})
+        o = CycleMixin.__new__(CycleMixin)
+        o.cfg = cfg
+        return o
+
+    def _direct(self, path, tok):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(self.base + path,
+                                     headers={"Authorization": "Bearer " + tok})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_cards_read_token_and_queue_token_both_200(self):
+        """假看板：/api/cards 只認讀取 token、/api/queue 只認 queue token；
+        _card_red_items 走 cycle.board_token_file（優先於 wt_gc 與 source）拿到紅項，
+        source 清單那條路（source.http_fetch 打 /api/queue/desired）用 queue token 拿到 200。"""
+        from jet import source
+        o = self._obj(cycle=self.read_file, wt_gc=self.wrong_file)
+        items = o._card_red_items("dev/stg/fix1")
+        entries = source.http_fetch(self.base + "/api/queue/desired", self.queue_file, 5)
+        cards_auth = [a for p, a, s in self.seen if p.startswith("/api/cards")]
+        queue_auth = [a for p, a, s in self.seen if p.startswith("/api/queue")]
+        ok = (items == ["x", "y"] and [e["branch"] for e in entries] == ["dev/stg/fix1"]
+              and cards_auth == ["Bearer " + self.READ_TOK]
+              and queue_auth == ["Bearer " + self.QUEUE_TOK]
+              and self._direct("/api/cards", self.QUEUE_TOK) == 401
+              and self._direct("/api/queue/desired", self.READ_TOK) == 401)
+        emit_case("RIT", "cards_read_token_queue_token", ok)
+        self.assertTrue(ok, f"items={items} entries={entries} seen={self.seen}")
+
+    def test_token_fallback_order(self):
+        """沒設 cycle.board_token_file 時退回 wt_gc.board_token_file，再沒有才用 source.token_file。"""
+        o1 = self._obj(wt_gc=self.read_file)
+        items1 = o1._card_red_items("dev/stg/fix1")
+        o2 = self._obj(source_tok=self.read_file)
+        items2 = o2._card_red_items("dev/stg/fix1")
+        ok = items1 == ["x", "y"] and items2 == ["x", "y"]
+        emit_case("RIT", "token_fallback_order", ok)
+        self.assertTrue(ok, f"wt_gc={items1} source={items2} seen={self.seen}")
+
+    def test_fetch_fail_warns_only(self):
+        """權杖全錯（假看板回 401）：_card_red_items 只印 red_items_fetch_fail 回 None 不丟例外；
+        _cycle_note_staging_merge 照舊退回當下全部紅項，不擋週期。"""
+        import os
+        o = self._obj(cycle=self.wrong_file, wt_gc=self.wrong_file)
+        with self.assertLogs("jet", level="WARNING") as cm:
+            items = o._card_red_items("dev/stg/fix1")
+        warned = any("red_items_fetch_fail" in x for x in cm.output)
+        st = {"state": "STABILIZE", "reds": ["x"], "fix_tries": {}, "fix_cards": []}
+        saved = []
+        o._cycle_get = lambda: st
+        o._cycle_save = lambda s: saved.append(dict(s))
+        with self.assertLogs("jet", level="WARNING") as cm2:
+            o._cycle_note_staging_merge(["dev/stg/fix1"], "tip")
+        ok = (items is None and warned and st.get("tries_next") == ["x"] and len(saved) == 1
+              and any("red_items_fetch_fail" in x for x in cm2.output))
+        emit_case("RIT", "fetch_fail_warns_only", ok)
+        self.assertTrue(ok, f"items={items} warned={warned} st={st} cm2={cm2.output}")
+
+    def test_check_config_cycle_board_token_file(self):
+        """check-config：cycle.board_token_file 有設時驗檔存在且非空（缺檔／空檔回 1），沒設不驗（回 0）。"""
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+        from jet import cli
+        good = {"git": {"remote": "x"}, "cores": {"pool": "2-9"},
+                "commands": {"test": ["t", "{layer}"]}}
+
+        def run(extra):
+            d = json.loads(json.dumps(good))
+            if extra is not None:
+                d["cycle"] = {"board_token_file": extra}
+            p = os.path.join(self.t.name, "jet.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(config.BASE_ENV, None)
+                with contextlib.redirect_stderr(err):
+                    rc = cli.main(["check-config", p])
+            return rc, err.getvalue()
+
+        missing = os.path.join(self.t.name, "nope.txt")
+        empty = self._tokfile("empty.txt", "")
+        rc_missing, err_missing = run(missing)
+        rc_empty, err_empty = run(empty)
+        rc_ok, _e1 = run(self.read_file)
+        rc_unset, _e2 = run(None)
+        self.assertEqual(config.parse(dict(good, cycle={"board_token_file": self.read_file})).cycle_board_token_file,
+                         self.read_file)
+        self.assertEqual(config.parse(good).cycle_board_token_file, "")
+        ok = (rc_missing == 1 and "cycle.board_token_file" in err_missing
+              and rc_empty == 1 and "cycle.board_token_file" in err_empty
+              and rc_ok == 0 and rc_unset == 0)
+        emit_case("RIT", "check_config_board_token_file", ok)
+        self.assertTrue(ok, f"missing={rc_missing}/{err_missing} empty={rc_empty}/{err_empty} ok={rc_ok} unset={rc_unset}")
