@@ -33,3 +33,5 @@ JOB-ENVINVALID _env_invalid_line tests/test_jetjobs.py
 WT-GC run_once tests/test_wt_gc.py
 STAGING-CYCLE _cycle_tick tests/test_cycle.py
 STAGING-BRANCH _staging_blocked tests/test_staging_branch.py
+NONUTF8-DIFF surrogateescape tests/test_nonutf8_diff.py
+REGEN-OFFLOOP JET_STACK_DONE tests/test_regen_offloop.py
