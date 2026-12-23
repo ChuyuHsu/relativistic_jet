@@ -35,3 +35,5 @@ STAGING-CYCLE _cycle_tick tests/test_cycle.py
 STAGING-BRANCH _staging_blocked tests/test_staging_branch.py
 NONUTF8-DIFF surrogateescape tests/test_nonutf8_diff.py
 REGEN-OFFLOOP JET_STACK_DONE tests/test_regen_offloop.py
+STACK-EMPTY-WHO JET_STACK_SKIP tests/test_stack_empty_who.py
+CHILD-BASE _stack_selftest tests/test_child_base.py
