@@ -214,6 +214,8 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 if not alive:
                     continue
                 kind, branch, head = r["kind"], r["branch"], r["commit_sha"]
+                extra_kind = None
+                only = None
                 if kind == "selftest":
                     row = store.get_branch(c, branch) if branch else None
                     if row is None or row["state"] != S.SELFTESTING.value:
@@ -224,6 +226,15 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                         restored[r["batch_id"]] = self._restore_batch(r["batch_id"])
                     if restored[r["batch_id"]] is None:
                         continue
+                elif kind == "bgextra":
+                    runs_map = self._bg_extra_meta("bg_extra_runs") if hasattr(self, "_bg_extra_meta") else {}
+                    extra_kind = runs_map.get(str(r["id"]))
+                    if not extra_kind:
+                        continue                      # 接管表查不到種類（舊版開跑的）：照舊不接，殺掉重排（FIX-JET-ADOPT-BGEXTRA）
+                elif kind in CYCLE_KINDS:
+                    if kind == "cycle_subset":
+                        st = self._cycle_get() if hasattr(self, "_cycle_get") else {}
+                        only = ",".join(sorted(str(x) for x in (st.get("reds") or []))) or None   # 子集名單沒存進資料庫：從週期狀態 reds 補回
                 elif kind not in ("baseline", "loopprobe", "nightly"):
                     continue                          # 背景探測（二分）與每日完整層跟基準一樣：結果靠資料庫裡的 loop_bisect／meta 接得起來（JET-16）
                 if not self.pool.reserve(cores):
@@ -233,7 +244,8 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 h = self.executor.adopt(job, r["pgid"], job.timeout_s - elapsed, elapsed)
                 out[r["id"]] = Running(h, self.repo.adopt_worktree(wd) if hasattr(self.repo, "adopt_worktree") else _NoCtx(),
                                        cores, r["id"], kind, branch, head, r["size"], r["batch_id"],
-                                       r["units"] or len(cores), r["approved_sha"], r["retest"], wd)
+                                       r["units"] or len(cores), r["approved_sha"], r["retest"], wd,
+                                       extra_kind=extra_kind, only=only)
             except Exception as e:                 # 接不起來的當沒接管，走舊辦法（殺掉重排）
                 log.warning("接管 run %s 失敗：%r", r["id"], e)
         self.jobs.update(out)
@@ -1107,7 +1119,7 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         if row is not None:      # 換版接管時要知道這次測的是哪個放行版本
             self.con.execute("UPDATE runs SET approved_sha=?, retest=? WHERE id=?", (row["approved_sha"], row["retest"], rid))
         self.jobs[rid] = Running(handle, ctx, cores, rid, kind, branch, head_sha or sha, size, batch_id, ncores,
-                                 row["approved_sha"] if row else None, row["retest"] if row else None, wd)
+                                 row["approved_sha"] if row else None, row["retest"] if row else None, wd, only=only)
         self._hold_note_dispatched(kind)       # 真的派出去了：逾時鎖存解除，之後再等核可重新升 hold
         return True
 

@@ -36,6 +36,7 @@ class Running:
     retest: Optional[int] = None
     workdir: str = ""
     extra_kind: Optional[str] = None     # kind＝bgextra 時：是 workflow.loop.extra 哪一筆
+    only: Optional[str] = None           # 子集工作（cycle_subset 等）的 only 名單：結果處理逾時那支要用（接管時從週期 reds 補回）
 
 
 class _NoCtx:
