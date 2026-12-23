@@ -37,6 +37,7 @@ const view = c => {
   return { ...c, last_result: undefined, result, stage, rejected, dropped, reviewer, reviewer_at, reviewer_unclaimed: stage === 'reviewing' && !reviewer };
 };
 const CLEAR_REVIEW = 'submitted_commit=NULL,submitted_at=NULL,rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,approved_commit=NULL,approved_by=NULL,approved_at=NULL,reviewer=NULL,reviewer_at=NULL';
+const REOPEN_KEY = id => `reopen_review:${id}`;   // meta 鍵：同頭重審次數（{commit,count,actor,at}）；同一頭最多重開 2 次，不加欄位
 const HEX = /^[0-9a-f]{7,64}$/i;
 // 通知名單（用逗號分隔的負責串 id 設定）攢批叫醒
 async function notify(db, owners, c, kind, detail) {
@@ -695,6 +696,38 @@ async function handleInner(req, env, ctx, gated = false) {
     const id = m[1];
     const c = await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
     if (!c) return json({ error: 'not found' }, 404);
+    // 同頭重審（TOOL-BOARD-REJECT-REOPEN）：被審查退回、程式沒改（頭不變）的卡，不用還卡三步，直接回到 reviewing；submitted_commit 不變，只清退回原因與審查認領。排隊器退回的卡照舊走 retest。
+    if (body.action === 'reopen_review') {
+      const stage = stageOf(c);
+      if (stage !== 'rejected') return json({ error: `現在是「${stage}」，只有 rejected（被退回）的卡能同頭重審`, stage }, 409);
+      if (!c.rejected_reason) return json({ error: '這是排隊器退回的卡，請用 retest，不要同頭重審', stage }, 409);
+      if (!c.submitted_commit) return json({ error: '這張卡沒有送審版本，不能同頭重審', stage }, 409);
+      const newHead = body.commit ?? body.submitted_commit;
+      if (newHead != null && String(newHead).trim() !== '') {
+        const nh = String(newHead).trim();
+        if (!HEX.test(nh) || !sameCommit(nh, String(c.submitted_commit))) return json({ error: `頭不能變（送審版本 ${String(c.submitted_commit).slice(0, 12)}），要換版本請重新送審`, stage }, 409);
+      }
+      const ros = await loadRoster(db);
+      const isReviewer = ((ros && ros.reviewers) || []).some(r => r.name === actor || r.thread === actor)
+        || reviewerThreads(env, ros).includes(actor)
+        || list(env.RED_ACKERS).includes(actor)
+        || (!!c.rejected_by && actor === c.rejected_by);   // 退回那一位審查者：補件後由他直接重審同頭
+      if (!((c.owner && actor === c.owner) || isReviewer || await isClaimOverride(env, db, actor))) return json({ error: '只有領卡本人、OpusHigh、協調者或審查串能同頭重審', stage }, 403);
+      const prev = readJson((await db.prepare('SELECT value FROM meta WHERE key=?').bind(REOPEN_KEY(id)).first())?.value);
+      const count = prev && prev.commit && sameCommit(String(prev.commit), String(c.submitted_commit)) ? Number(prev.count || 0) : 0;
+      if (count >= 2) return json({ error: '同頭退回三次，換接手串', stage }, 409);
+      const note = body.note ? String(body.note).slice(0, 300) : '';
+      const r = await db.prepare("UPDATE cards SET rejected_reason=NULL,rejected_by=NULL,rejected_at=NULL,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status=? AND IFNULL(submitted_commit,'')=? AND IFNULL(rejected_reason,'')=? RETURNING id")
+        .bind(now(), id, c.status, c.submitted_commit ?? '', c.rejected_reason ?? '').all();
+      if (r.results.length !== 1) {
+        const f = await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
+        return json({ error: '同時有別人改了這張卡，請重讀後再試', stage: f ? stageOf(f) : stage }, 409);
+      }
+      await db.prepare("INSERT INTO meta(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+        .bind(REOPEN_KEY(id), JSON.stringify({ commit: String(c.submitted_commit), count: count + 1, actor, at: now() }), now()).run();
+      await log(db, id, actor, note ? `同頭重審：${note}` : '同頭重審');
+      return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
+    }
     if (c.status === 'dropped' && body.status === undefined && 'discard_reason' in body && Object.keys(body).every(k => ['actor', 'discard_reason', 'note'].includes(k))) {   // 已放棄的卡只允許補寫放棄理由這一欄
       const why = String(body.discard_reason ?? '').trim();
       const bad = reasonProblem(why);
@@ -703,14 +736,14 @@ async function handleInner(req, env, ctx, gated = false) {
       await log(db, id, actor, '補寫放棄理由' + (body.note ? `：${body.note}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
     }
-    // 純文件卡直推 main 收 merged（TOOL-BOARD-DOC-MERGED-CLAIM）：只有從沒走排隊器（branch 空）、open／claimed（stage new／developing）、merged_commit 40 碼十六進位三者都成立才准；看板不查 git，hash 由呼叫者負責，事件照記供查帳
+    // 純文件卡直推 main 收 merged（TOOL-BOARD-DOC-MERGED-CLAIM／TOOL-BOARD-DOC-CLAIMED-MERGED）：只有從沒送審過（submitted_commit 與 approved_commit 都空；有沒有分支名不管，領卡時配的分支不算）、open／claimed（stage new／developing）、merged_commit 40 碼十六進位都成立才准，送審過（含被退回）照舊由排隊器收；看板不查 git，hash 由呼叫者負責，事件照記供查帳
     if (body.status === 'merged') {
       const stage = stageOf(c);
-      if (c.branch) return json({ error: '有分支的卡由排隊器收 merged', stage }, 409);
+      if (c.submitted_commit || c.approved_commit) return json({ error: '送審過的卡由排隊器收 merged', stage }, 409);
       const mergedCommit = String(body.merged_commit ?? '').trim();
       if (!/^[0-9a-f]{40}$/i.test(mergedCommit)) return json({ error: 'merged_commit 要是 40 碼十六進位', stage }, 400);
       if (!['new', 'developing'].includes(stage)) return json({ error: `現在是「${stage}」，只有 open 或 claimed 的純文件卡能收 merged`, stage }, 409);
-      const r = await db.prepare("UPDATE cards SET status='merged',phase='merged',phase_at=?,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status IN ('open','claimed') AND (branch IS NULL OR branch='') RETURNING id").bind(now(), now(), id).all();
+      const r = await db.prepare("UPDATE cards SET status='merged',phase='merged',phase_at=?,reviewer=NULL,reviewer_at=NULL,updated_at=? WHERE id=? AND status IN ('open','claimed') AND IFNULL(submitted_commit,'')='' AND IFNULL(approved_commit,'')='' RETURNING id").bind(now(), now(), id).all();
       if (r.results.length !== 1) return json({ error: '同時有別人改了這張卡，請重讀後再試', stage }, 409);
       await log(db, id, actor, `純文件直推 main ${mergedCommit.slice(0, 9)}` + (body.note ? `：${String(body.note).slice(0, 300)}` : ''));
       return json(view(await db.prepare('SELECT * FROM cards WHERE id=?').bind(id).first()));
