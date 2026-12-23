@@ -28,6 +28,12 @@ _IDENT = {
 }
 
 
+def storable(s: str) -> str:
+    """git 輸出要存進資料庫、寫檔或當訊息送出去之前用：把 surrogateescape 留下的非 UTF-8 位元組換成「�」。
+    還要拿回去餵 git 的字串不要轉（轉了就對不到原本的檔）。"""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 class GitError(Exception):
     pass
 
@@ -178,7 +184,7 @@ class GitRepo:
         if tree is None:
             r = self._git(*self._attr(onto), "merge-tree", "--write-tree", "--name-only", "--no-messages",
                           f"--merge-base={mb}", onto, branch, check=False)
-            res["conflicts"] = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
+            res["conflicts"] = sorted({storable(x) for x in r.stdout.split("\n")[1:] if x.strip()})
             tree = self._resolve_generated(onto, branch, mb) if self.regen is not None else None
         if tree is None:
             res.update(ok=False, why="撞檔（不全在重產清單內）")
@@ -195,9 +201,9 @@ class GitRepo:
         if why:
             res.update(ok=False, why=why, final=sq)
             return res
-        changed = sorted(f for f in self._git("diff", "--name-only", "-z", sq, new).stdout.split("\0") if f) if new != sq else []
+        changed = sorted(storable(f) for f in self._git("diff", "--name-only", "-z", sq, new).stdout.split("\0") if f) if new != sq else []
         res.update(ok=True, regen=new != sq, changed=changed, final=new,
-                   stat=self._out("-c", "core.quotepath=off", "show", "--stat", "--format=%H %s", new) if new != sq else "")
+                   stat=storable(self._out("-c", "core.quotepath=off", "show", "--stat", "--format=%H %s", new)) if new != sq else "")
         return res
 
     def commits_between(self, base: str, head: str) -> List[str]:
@@ -236,7 +242,7 @@ class GitRepo:
 
     def commit_subject(self, sha: str) -> str:
         try:
-            return self._git("log", "-1", "--format=%s", sha).stdout.strip()[:200]
+            return storable(self._git("log", "-1", "--format=%s", sha).stdout.strip()[:200])
         except GitError:
             return ""
 
@@ -280,7 +286,8 @@ class GitRepo:
         # 自己一個行程群組＋逾時：卡住的 git（例如 ssh 等不到回應）整群殺掉，不會把主迴圈卡死
         t = self.timeout_s if timeout is None else timeout
         proc = subprocess.Popen(full, cwd=cwd, env=e, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, text=True, errors="surrogateescape",   # 非 UTF-8 的 diff 不丟例外、原位元組可再餵回 git
+                                start_new_session=True)
         try:
             out, err = proc.communicate(input, timeout=t)
         except subprocess.TimeoutExpired:
@@ -290,7 +297,7 @@ class GitRepo:
                 pass
             proc.communicate()
             raise GitError(f"git {' '.join(args[:3])} 逾時（{t:.0f} 秒）")
-        r = subprocess.CompletedProcess(full, proc.returncode, out, err)
+        r = subprocess.CompletedProcess(full, proc.returncode, out, storable(err))   # stderr 只會進錯誤訊息
         if check and r.returncode != 0:
             raise GitError(f"git {' '.join(args[:3])} 失敗（{r.returncode}）：{r.stderr.strip()[:400]}")
         return r
@@ -408,7 +415,7 @@ class GitRepo:
     def changed_files(self, branch_sha: str, base_sha: str) -> List[str]:
         mb = self._merge_base(branch_sha, base_sha)
         out = self._git("diff", "--name-only", "-z", mb, branch_sha).stdout
-        return sorted(f for f in out.split("\0") if f)
+        return sorted(storable(f) for f in out.split("\0") if f)
 
     # ---- 合併（不碰工作目錄） ----
     def _merge_tree(self, tip: str, branch_sha: str, mb: str) -> Optional[str]:
@@ -468,7 +475,7 @@ class GitRepo:
         if r.returncode != 1:
             return []
         files = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
-        return [f for f in files if not self._in_regen_paths(f)] or files
+        return [storable(f) for f in files if not self._in_regen_paths(f)] or [storable(f) for f in files]
 
     def _retry_plain_base(self, tip: str, branch_sha: str, used_mb: str) -> Optional[str]:
         """squashed_tips 挑出的共同祖先只對「疊卡的父被 squash」才對；分支歷史裡剛好有已合入分支的舊尖端
@@ -558,7 +565,7 @@ class GitRepo:
             if not covered:
                 files = self._still_missing(files, bsha, [tsha, main_sha], main_sha)
                 covered = not files
-        res.update(covered=covered, missing_count=len(files), missing_files=files[:max_files])
+        res.update(covered=covered, missing_count=len(files), missing_files=[storable(f) for f in files[:max_files]])
         return res
 
     def stack(self, base_sha: str, items: List[Tuple[str, str]]) -> StackResult:
@@ -681,7 +688,7 @@ class GitRepo:
                 changed = sorted({e[3:] for e in st.split("\0") if len(e) > 3 and e[2] == " "})
                 outside = [f for f in changed if not self._in_regen_paths(f)]
                 if outside:
-                    why = "重產改到清單外的檔：" + "、".join(outside[:5])
+                    why = "重產改到清單外的檔：" + storable("、".join(outside[:5]))
                 elif changed:
                     self._git("add", "-A", "--", *changed, cwd=wt)
                     tree = self._out("write-tree", cwd=wt)
@@ -748,7 +755,7 @@ class GitRepo:
         r = self._git("show", f"{sha}:{path}", check=False)
         if r.returncode != 0 or len(r.stdout) > limit:
             return None
-        return r.stdout
+        return storable(r.stdout)
 
     def write_files(self, branch: str, files: Dict[str, bytes], message: str, tries: int = 4) -> str:
         """把檔案加進（或覆蓋到）某個分支、推上去；分支不存在就新開。不 force：被搶先就重抓重做。回傳新提交。"""
@@ -859,7 +866,7 @@ class GitRepo:
         if r.returncode == 1:
             r2 = self._git(*self._attr(main_sha), "-c", "core.quotepath=off", "merge-tree", "--write-tree", "--name-only",
                            "--no-messages", main_sha, src_sha, check=False)
-            files = sorted({x for x in r2.stdout.split("\n")[1:] if x.strip()})
+            files = sorted({storable(x) for x in r2.stdout.split("\n")[1:] if x.strip()})
             return None, files or ["?"]
         if r.returncode != 0:
             raise GitError(f"merge-tree 失敗（{r.returncode}）：{r.stderr.strip()[:400]}")

@@ -21,7 +21,7 @@ from . import config, executor, item_results as _item_results, staging, store
 from .batch import GREEN, RED, PENDING, ladder, judge
 from .cores import CorePool, PhysicalPool, foreign_busy as _foreign_busy, own_leftovers, kill_leftovers
 from .executor import Job
-from .gitops import MainMoved
+from .gitops import MainMoved, storable
 from .leases import KIND_PRIO, PRIOS
 from .states import Event, State
 
@@ -758,14 +758,20 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 stats["new"] += 1
             elif before[name] != sha:
                 stats["changed"] += 1
-            row = store.get_branch(self.con, name)
-            if row is not None and row["state"] == S.MERGED.value and row["head_sha"] != sha:
-                self.con.execute("DELETE FROM branches WHERE name=?", (name,))
-                row = None
-            if row is None:
-                self._insert(name, sha, remote)
-            elif row["head_sha"] != sha:
-                self._updated(row, sha)
+            where = "insert"
+            try:                                             # 逐張接：一張卡算不出來只跳過它，下一輪再試，不拖住整輪
+                row = store.get_branch(self.con, name)
+                if row is not None and row["state"] == S.MERGED.value and row["head_sha"] != sha:
+                    self.con.execute("DELETE FROM branches WHERE name=?", (name,))
+                    row = None
+                if row is None:
+                    self._insert(name, sha, remote)
+                elif row["head_sha"] != sha:
+                    where = "updated"
+                    self._updated(row, sha)
+            except Exception as e:
+                log.error("JET_BRANCH_ERR branch=%s where=%s err=%s:%s", storable(name), where, type(e).__name__,
+                          storable(" ".join(str(e).split()))[:200])
         for row in store.list_branches(self.con):
             if row["name"] not in remote and row["state"] != S.MERGED.value:
                 stats["dropped"] += 1
