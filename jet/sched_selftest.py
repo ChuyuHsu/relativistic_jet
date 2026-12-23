@@ -147,6 +147,8 @@ class SelftestMixin:
         c = self.con
         if self._nightly_starving():
             return                                            # 每日完整層等核太久：先不派新自測，讓核空出來給它
+        if self._stacker.pending("selftest"):
+            return                                            # 疊單還在背景算
         rows = [r for r in store.list_branches(c, S.PENDING.value) if not self._direct_docs(r)]
         now = self.clock()
         rows.sort(key=lambda r: self._selftest_order_key(r, now))
@@ -186,7 +188,9 @@ class SelftestMixin:
                 continue
             chain = self._chain(r["name"])
             base_sha = self._merge_base_sha(r["name"])   # TOOL-STAGING-BRANCH：staging 卡以 staging 頭為底，不是 main
-            res = self.repo.stack(base_sha, [(x["name"], x["head_sha"]) for x in chain])
+            res = self._stack("selftest", base_sha, [(x["name"], x["head_sha"]) for x in chain])
+            if res is None:
+                break                                         # 交給背景算了：好了再派，後面的卡不插隊
             if len(res.kept) != len(chain):
                 why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
                 if getattr(res, "empty", None):
@@ -284,7 +288,11 @@ class SelftestMixin:
             sha = tbase
             if rec.get("mode") == "retry":
                 chain = self._chain(name)
-                st = self.repo.stack(tbase, [(x["name"], x["head_sha"]) for x in chain])
+                if self._stacker.pending("recheck"):
+                    continue
+                st = self._stack("recheck", tbase, [(x["name"], x["head_sha"]) for x in chain])
+                if st is None:
+                    continue                               # 疊單還在背景算
                 if len(st.kept) != len(chain):
                     self._rc_wait.pop(name, None)
                     store.apply_event(self.con, name, Event.RETRY)   # 疊不上了：回待自測，照一般流程處理

@@ -23,8 +23,8 @@ class LoopMixin:
         c = self.con
         rows = [r for r in store.list_branches(c, S.QUEUED.value) if not self._direct_docs(r)]
         rows.sort(key=lambda r: (-r["prio_override"], self._board_prio(r["name"]), r["queued_at"] or 0, r["name"]))
-        if not rows or not self._repull():
-            return
+        if not rows or self._stacker.pending("direct") or not self._repull():
+            return                                         # 疊單還在背景算：這一輪不合
         for r in rows:
             r = store.get_branch(c, r["name"])
             if r is None or r["state"] != S.QUEUED.value or r["parent"] is not None:
@@ -49,7 +49,9 @@ class LoopMixin:
             if is_stg and not base:
                 log.info("STAGING_MERGE refused=no_remote_staging card=%s", r["name"])   # 遠端還沒建 staging：不出錯、先不合
                 continue
-            res = self.repo.stack(base, [(r["name"], r["head_sha"])])
+            res = self._stack("direct", base, [(r["name"], r["head_sha"])])
+            if res is None:
+                return                                     # 交給背景算了：好了再合，後面的卡不插隊
             if len(res.kept) != 1:
                 why = "壓合結果是空的（內容已在 main？不合入，避免標成已合入卻沒有內容）" if getattr(res, "empty", None) else \
                     self._stack_why(res, 0, "疊不上 %s（撞檔）" % target)

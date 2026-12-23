@@ -9,15 +9,18 @@ fast_forward_main、delete_branch。其餘都在自己的 work_dir 副本（一�
 """
 import contextlib
 import fnmatch
+import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Callable, ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
+log = logging.getLogger("jet")
 MIN_GIT = (2, 38)
 EMPTY_ID = "empty"  # 沒有任何改動的分支的內容指紋
 
@@ -122,6 +125,7 @@ class _Worktree:
 
 
 class GitRepo:
+    regen_runs = regen_skips = 0          # 這個物件跑了／跳過幾次重產（背景疊單每份各算各的）
     PUSH_RETRY_DELAYS_S = (2, 4, 8, 16)   # 推 main 失敗後退避重試的間隔秒數：初次失敗後最多重試 4 次
 
     def __init__(self, remote: str, work_dir: str, main: str = "main",
@@ -143,6 +147,7 @@ class GitRepo:
         self.sparse_exclude: List[str] = []            # git.sparse_exclude；空＝worktree 整份檢出
         self._regen_cache: Dict[tuple, Tuple[Optional[str], str]] = {}
         self.regen_log: List[str] = []                 # 最近一次重產的輸出（乾跑印用）
+        self._init_locks()
         self._check_version()
         os.makedirs(self.work_dir, exist_ok=True)
         if not os.path.isdir(self.mirror):
@@ -163,9 +168,16 @@ class GitRepo:
         self.wt_root = os.path.join(self.work_dir, "wt")
         self.squashed_tips, self.old_tips = frozenset(), {}
         self.regen, self._regen_cache, self.regen_log = None, {}, []
+        self._init_locks()
         self._check_version()
         os.makedirs(self.work_dir, exist_ok=True)
         return self
+
+    def _init_locks(self) -> None:
+        """背景疊單跟主執行緒共用鏡像：worktree 登記表與重產快取要排隊動。"""
+        self._wt_lock = threading.Lock()
+        self._regen_lock = threading.Lock()
+        self.regen_dirs: set = set()                   # 正在重產的 worktree（磁碟清理不准動）
 
     def rev(self, rev: str) -> str:
         """提交名（sha、分支名、origin/xx）→ 完整 sha。"""
@@ -609,7 +621,12 @@ class GitRepo:
             msg = f"{subject}\n\n壓合自 {b[:12]}\n"
             sq = self._out("commit-tree", tree, "-p", tip, "-m", msg, env=env)
             if getattr(self, "regen", None) is not None:
-                new_tip, why = self.regen_commit(sq, env)
+                if self._docs_only(tip, sq):
+                    self.regen_skips += 1
+                    log.info("JET_REGEN_SKIP sha=%s why=docs_only", sq[:9])
+                    new_tip, why = sq, ""
+                else:
+                    new_tip, why = self.regen_commit(sq, env)
                 if why:
                     failed[i] = why
                     continue
@@ -623,6 +640,11 @@ class GitRepo:
         return StackResult(kept, prefixes, empty, failed, regen)
 
     # ---- 重產（compose.regen） ----
+    def _docs_only(self, prev: str, sha: str) -> bool:
+        """sha 相對前一個尖端只改文件（docs/ 底下或 .md），而且沒碰重產清單：前一個尖端已經重產一致，不用再跑。"""
+        files = [f for f in self._git("diff", "--name-only", "--no-renames", "-z", prev, sha).stdout.split("\0") if f]
+        return bool(files) and all((f.startswith("docs/") or f.endswith(".md")) and not self._in_regen_paths(f) for f in files)
+
     def _in_regen_paths(self, f: str) -> bool:
         rc = getattr(self, "regen", None)
         return rc is not None and f in rc.paths
@@ -659,17 +681,17 @@ class GitRepo:
         rc = getattr(self, "regen", None)
         if rc is None:
             return sha, ""
-        if not hasattr(self, "_regen_cache"):
-            self._regen_cache = {}
         key = (sha, tuple(rc.cmd), tuple(rc.paths), rc.message)
-        if key in self._regen_cache:
-            new, why = self._regen_cache[key]
-            return (new or sha), why
+        with self._regen_lock:
+            hit = self._regen_cache.get(key)
+        if hit is not None:
+            return (hit[0] or sha), hit[1]
+        self.regen_runs += 1
         if env is None:
             when = self._out("log", "-1", "--format=%cI", sha)
             env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
         new, why = sha, ""
-        with self.worktree(sha) as wt:
+        with self.worktree(sha) as wt, self._regen_dir(wt):
             try:
                 p = subprocess.run(list(rc.cmd), cwd=wt, capture_output=True, text=True, timeout=rc.timeout_s,
                                    start_new_session=True)
@@ -693,10 +715,19 @@ class GitRepo:
                     self._git("add", "-A", "--", *changed, cwd=wt)
                     tree = self._out("write-tree", cwd=wt)
                     new = self._out("commit-tree", tree, "-p", sha, "-m", rc.message + "\n", env=env)
-        self._regen_cache[key] = (new, why)
-        if len(self._regen_cache) > 256:
-            self._regen_cache.pop(next(iter(self._regen_cache)))
+        with self._regen_lock:
+            self._regen_cache[key] = (new, why)
+            if len(self._regen_cache) > 256:
+                self._regen_cache.pop(next(iter(self._regen_cache)))
         return new, why
+
+    @contextlib.contextmanager
+    def _regen_dir(self, path: str) -> Iterator[None]:
+        self.regen_dirs.add(path)                          # 就地改：背景用的是淺拷貝，主執行緒要看得到
+        try:
+            yield
+        finally:
+            self.regen_dirs.discard(path)
 
     # ---- worktree ----
     def worktree(self, sha: str) -> "_Worktree":
@@ -704,14 +735,19 @@ class GitRepo:
             raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
         os.makedirs(self.wt_root, exist_ok=True)
         path = os.path.join(self.wt_root, uuid.uuid4().hex[:12])
-        if not self.sparse_exclude:
-            self._git("worktree", "add", "--detach", "-q", path, sha)
+        with self._wt_lock:                                # 只鎖登記；檢出檔案很久，放在鎖外面，主執行緒跟背景疊單不互等
+            self._git("worktree", "add", "--detach", "--no-checkout", "-q", path, sha)
+        try:
+            if not self.sparse_exclude:
+                self._git("reset", "-q", "--hard", cwd=path)       # worktree add 自己檢出時也是跑這個
+                return _Worktree(self, path)
+            pats = ["/*"] + ["!/%s/" % d.strip("/") for d in self.sparse_exclude]
+            self._git("sparse-checkout", "set", "--no-cone", *pats, cwd=path)
+            self._git("checkout", "-q", "--detach", sha, cwd=path)
             return _Worktree(self, path)
-        self._git("worktree", "add", "--detach", "--no-checkout", "-q", path, sha)
-        pats = ["/*"] + ["!/%s/" % d.strip("/") for d in self.sparse_exclude]
-        self._git("sparse-checkout", "set", "--no-cone", *pats, cwd=path)
-        self._git("checkout", "-q", "--detach", sha, cwd=path)
-        return _Worktree(self, path)
+        except BaseException:
+            self._remove_worktree(path)                    # 檢出一半失敗（例如碟滿）：不留半棵
+            raise
 
     def adopt_worktree(self, path: str) -> "_Worktree":
         """接管上一代留下、測試還在用的 worktree（之後離開時照常清掉）。"""
@@ -722,10 +758,9 @@ class GitRepo:
         return p.startswith(self.wt_root + os.sep) and os.path.isdir(p)
 
     def _remove_worktree(self, path: str) -> None:
-        self._git("worktree", "remove", "--force", path, check=False)
-        if os.path.exists(path):
-            shutil.rmtree(path, ignore_errors=True)
-        self._git("worktree", "prune", check=False)
+        shutil.rmtree(path, ignore_errors=True)            # 刪檔很久，放在鎖外面；登記交給 prune 清
+        with self._wt_lock:
+            self._git("worktree", "prune", check=False)
 
     def cleanup_worktrees(self, keep: Sequence[str] = ()) -> int:
         """啟動時清掉上次當掉留下的 worktree，回傳清掉幾個。keep＝被接管的工作還在用的目錄，不動。"""
@@ -737,7 +772,8 @@ class GitRepo:
                     continue
                 shutil.rmtree(os.path.join(self.wt_root, d), ignore_errors=True)
                 n += 1
-        self._git("worktree", "prune", check=False)
+        with self._wt_lock:
+            self._git("worktree", "prune", check=False)
         return n
 
     # ---- 測試工作分支（jetjob）----
