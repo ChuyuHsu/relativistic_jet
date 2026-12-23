@@ -4,7 +4,8 @@
   · 一次只算一份，照交單先後；每個步驟（直合、派自測、批測…）同時最多一份沒算完的單。
   · 結果用「全部輸入」當鍵：底、每張卡的頭、舊尖端名單、重產設定。輸入變了鍵就對不上，舊結果丟掉、用新輸入重算；
     算到一半的那份讓它算完（不殺重產指令）。
-  · 只有派自測例外：main 前進不作廢（合入前直合／批測會用最新的底再疊一次），見 _stack_selftest。
+  · 兩個例外：派自測時 main 前進不作廢（合入前直合／批測會用最新的底再疊一次），見 _stack_selftest；
+    直合時目標只多了純文件，就把算好的提交接到新頭上、不重產，見 _stack_direct。
   · 背景只建物件與 worktree，不動任何 ref；資料庫也只有主執行緒碰。
 """
 import copy
@@ -13,6 +14,7 @@ import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
+from .gitops import StackResult
 from .sched_common import log
 
 STEP_SLOW_S = 5.0           # 主迴圈一步超過幾秒就印 JET_STEP_SLOW
@@ -142,6 +144,21 @@ class StackMixin:
                     log.info("JET_STACK_REUSE card=%s base=%s now=%s", items[-1][0], r.base[:9], base[:9])
                 return r.res, r.base
         return self._stack("selftest", base, items), base
+
+    def _stack_direct(self, base: str, items):
+        """直合用的疊單（單張卡）：算好之後目標換頭、但只多了純文件，就接到新頭上，不然一直有人推文件就永遠合不進去。
+        其他換頭照舊重算。推的當下又換頭時，原本那份還在，下一輪再接一次。"""
+        if getattr(self.repo, "regen", None) is not None:
+            for r in self._stacker.reusable("direct", self._stack_key(base, items)[0]):
+                if r.res.kept != [0] or r.res.failed or r.res.empty:
+                    continue
+                tip = self.repo.carry_docs(r.base, r.res.prefixes[0], base)
+                if tip is None:
+                    continue
+                r.used = True                              # 有拿去用：別張卡交單時不要當過期清掉
+                log.info("JET_STACK_CARRY step=direct card=%s base=%s now=%s", items[0][0], r.base[:9], base[:9])
+                return StackResult([0], [tip], regen={0: tip} if r.res.regen else {})
+        return self._stack("direct", base, items)
 
     def _stack_spent(self, items) -> None:
         """這份疊單已經拿去開測或退回了：同一個頭之後再測（重測、重試）要疊在當時最新的底上。"""
