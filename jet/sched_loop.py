@@ -49,7 +49,7 @@ class LoopMixin:
             if is_stg and not base:
                 log.info("STAGING_MERGE refused=no_remote_staging card=%s", r["name"])   # 遠端還沒建 staging：不出錯、先不合
                 continue
-            res = self._stack("direct", base, [(r["name"], r["head_sha"])])
+            res = self._stack_direct(base, [(r["name"], r["head_sha"])])
             if res is None:
                 return                                     # 交給背景算了：好了再合，後面的卡不插隊
             if len(res.kept) != 1:

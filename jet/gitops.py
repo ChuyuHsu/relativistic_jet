@@ -645,6 +645,28 @@ class GitRepo:
         files = [f for f in self._git("diff", "--name-only", "--no-renames", "-z", prev, sha).stdout.split("\0") if f]
         return bool(files) and all((f.startswith("docs/") or f.endswith(".md")) and not self._in_regen_paths(f) for f in files)
 
+    def carry_docs(self, old_base: str, tip: str, new_base: str) -> Optional[str]:
+        """疊在 old_base 上算好的 tip（壓合，可能再加重產），改接到 new_base 上；回新尖端，不能接回 None（呼叫端重算）。
+        只有兩個底之間的總差異是純文件（_docs_only）才接：重產結果不受影響，不用再跑。
+        訊息、作者、時間照原提交，所以接出來跟在新底上從頭疊一次一樣。只建物件，不動 ref、不開 worktree。"""
+        if not self.is_ancestor(old_base, new_base) or not self._docs_only(old_base, new_base):
+            return None
+        base_tree = prev_tree = self._out("rev-parse", f"{new_base}^{{tree}}")
+        new = new_base
+        for line in self._out("rev-list", "--reverse", "--topo-order", "--parents", tip, f"^{old_base}").splitlines():
+            c, *parents = line.split()
+            if len(parents) != 1:
+                return None
+            tree = self._merge_tree(new, c, parents[0])
+            if tree is None or tree == prev_tree:          # 撞檔，或這筆的內容新底已經有了：重算才知道該怎麼退
+                return None
+            keys = ("AUTHOR_NAME", "AUTHOR_EMAIL", "AUTHOR_DATE", "COMMITTER_NAME", "COMMITTER_EMAIL", "COMMITTER_DATE")
+            who = self._git("log", "-1", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI", c).stdout.rstrip("\n").split("\0")
+            msg = self._git("cat-file", "commit", c).stdout.partition("\n\n")[2]
+            new = self._out("commit-tree", tree, "-p", new, input=msg, env={"GIT_" + k: v for k, v in zip(keys, who)})
+            prev_tree = tree
+        return None if prev_tree == base_tree else new
+
     def _in_regen_paths(self, f: str) -> bool:
         rc = getattr(self, "regen", None)
         return rc is not None and f in rc.paths
