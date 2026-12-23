@@ -38,3 +38,4 @@ REGEN-OFFLOOP JET_STACK_DONE tests/test_regen_offloop.py
 STACK-EMPTY-WHO JET_STACK_SKIP tests/test_stack_empty_who.py
 CHILD-BASE _stack_selftest tests/test_child_base.py
 REDITEMS-TOKEN cycle_board_token_file tests/test_cycle.py
+CHILD-CARRY _target_head_sha tests/test_child_carry.py
