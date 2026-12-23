@@ -4,6 +4,7 @@
   · 一次只算一份，照交單先後；每個步驟（直合、派自測、批測…）同時最多一份沒算完的單。
   · 結果用「全部輸入」當鍵：底、每張卡的頭、舊尖端名單、重產設定。輸入變了鍵就對不上，舊結果丟掉、用新輸入重算；
     算到一半的那份讓它算完（不殺重產指令）。
+  · 只有派自測例外：main 前進不作廢（合入前直合／批測會用最新的底再疊一次），見 _stack_selftest。
   · 背景只建物件與 worktree，不動任何 ref；資料庫也只有主執行緒碰。
 """
 import copy
@@ -24,6 +25,8 @@ class _Req:
         self.res = None
         self.err: Optional[BaseException] = None
         self.used = False
+        self.spent = False                                 # 已拿去開測或退回：之後重測要用新的底，不准再跨底沿用
+        self.reuse_logged: Optional[str] = None
 
 
 class StackWorker:
@@ -72,6 +75,21 @@ class StackWorker:
                     self._thread.start()
             return None
 
+    def reusable(self, step: str, key: tuple) -> List[_Req]:
+        """底或舊尖端名單不同，但每張卡的名字與頭、重產設定都一樣、還沒用掉的結果（新的在前）。
+        鍵完全一樣的已經有了就回空的：照 ask 的路走。"""
+        with self._cv:
+            if (step,) + key in self._done:
+                return []
+            return [r for r in reversed(list(self._done.values()))
+                    if r.step == step and r.err is None and not r.spent and r.key[2] == key[1] and r.key[5] == key[4]]
+
+    def spend(self, step: str, items) -> None:
+        with self._cv:
+            for r in self._done.values():
+                if r.step == step and r.key[2] == tuple(items):
+                    r.spent = True
+
     def _run(self) -> None:
         while True:
             with self._cv:
@@ -95,17 +113,39 @@ class StackWorker:
 
 
 class StackMixin:
+    def _stack_key(self, base: str, items):
+        """（鍵, 這幾張卡的舊尖端）。鍵的欄位順序 StackWorker.reusable 有用到。"""
+        rc = self.repo.regen
+        old: Dict[str, frozenset] = {n: self.repo.old_tips[n] for n, _ in items if n in self.repo.old_tips}
+        return (base, tuple(items), self.repo.squashed_tips, tuple(sorted(old.items(), key=lambda kv: kv[0])),
+                (tuple(rc.cmd), tuple(rc.paths), rc.timeout_s, rc.message)), old
+
     def _stack(self, step: str, base: str, items):
         """疊單。沒設 compose.regen（或假 repo）就直接算；有設就交背景，還沒好回 None——呼叫端這一輪跳過這一步。"""
-        rc = getattr(self.repo, "regen", None)
-        if rc is None:
+        if getattr(self.repo, "regen", None) is None:
             return self.repo.stack(base, items)
-        old: Dict[str, frozenset] = {n: self.repo.old_tips[n] for n, _ in items if n in self.repo.old_tips}
-        key = (base, tuple(items), self.repo.squashed_tips, tuple(sorted(old.items(), key=lambda kv: kv[0])),
-               (tuple(rc.cmd), tuple(rc.paths), rc.timeout_s, rc.message))
+        key, old = self._stack_key(base, items)
         view = copy.copy(self.repo)                        # 主迴圈每輪會換掉舊尖端名單：背景看交單當下的那份（鏡像、鎖、快取共用）
         view.old_tips, view.regen_runs, view.regen_skips = old, 0, 0
         return self._stacker.ask(step, key, view, base, list(items))
+
+    def _stack_selftest(self, base: str, items):
+        """派自測用的疊單：回（結果, 算的時候的底）；還沒好回（None, base）。
+        算好的底是現在這個底的祖先就照用，不然 main 換得比疊單快時永遠派不出去。合入那幾步不准走這裡。"""
+        if getattr(self.repo, "regen", None) is not None:
+            for r in self._stacker.reusable("selftest", self._stack_key(base, items)[0]):
+                if not self.repo.is_ancestor(r.base, base):
+                    continue
+                r.used = True
+                if r.reuse_logged != base:                 # 等核時每輪都會來問：同一個底只印一次
+                    r.reuse_logged = base
+                    log.info("JET_STACK_REUSE card=%s base=%s now=%s", items[-1][0], r.base[:9], base[:9])
+                return r.res, r.base
+        return self._stack("selftest", base, items), base
+
+    def _stack_spent(self, items) -> None:
+        """這份疊單已經拿去開測或退回了：同一個頭之後再測（重測、重試）要疊在當時最新的底上。"""
+        self._stacker.spend("selftest", items)
 
     def _step(self, name: str, fn, *args):
         """跑主迴圈的一步，超過 STEP_SLOW_S 秒印一行。"""

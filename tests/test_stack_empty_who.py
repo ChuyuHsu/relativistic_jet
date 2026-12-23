@@ -10,10 +10,11 @@ from types import SimpleNamespace
 
 from jet import db, store
 from jet.sched_selftest import SelftestMixin
+from jet.sched_stack import StackMixin, StackWorker
 from tests.test_gitops import Base, sh
 
 
-class _Stub(SelftestMixin):
+class _Stub(SelftestMixin, StackMixin):
     """驅動真 _dispatch_selftests 的最小外殼：stack／store／_chain 都走真的，
     _launch 只記錄（不真開工作），其餘先決條件一律放行。"""
 
@@ -28,7 +29,7 @@ class _Stub(SelftestMixin):
         self._blocked = set()
         self._wait_proven = set()
         self._entries = {}
-        self._stacker = SimpleNamespace(pending=lambda step: False)
+        self._stacker = StackWorker()
         self.launched = []          # [(branch, sha)]
 
     def clock(self):
@@ -46,14 +47,14 @@ class _Stub(SelftestMixin):
     def _parent_waiting(self, r):
         return False
 
-    def _merge_base_sha(self, name):
+    def _target_head_sha(self, name):
         return self.repo.main_sha()
+
+    def _is_staging_card(self, name):
+        return False
 
     def _stale_parent(self, r):
         return False
-
-    def _stack(self, step, base, items):
-        return self.repo.stack(base, items)
 
     def _launch(self, *a, **kw):
         self.launched.append((kw.get("branch"), a[2] if len(a) > 2 else None))
