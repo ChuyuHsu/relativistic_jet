@@ -191,13 +191,28 @@ class SelftestMixin:
             res = self._stack("selftest", base_sha, [(x["name"], x["head_sha"]) for x in chain])
             if res is None:
                 break                                         # 交給背景算了：好了再派，後面的卡不插隊
-            if len(res.kept) != len(chain):
-                why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
-                if getattr(res, "empty", None):
+            kept = set(res.kept)
+            empty = set(getattr(res, "empty", None) or ())
+            failed = getattr(res, "failed", None) or {}
+            skipped = [i for i in range(len(chain)) if i not in kept]
+            for i in skipped:
+                why_code = "empty" if i in empty else "regen" if i in failed else "conflict"
+                log.info("JET_STACK_SKIP card=%s who=%s idx=%d why=%s", r["name"], chain[i]["name"], i, why_code)
+            child_idx = len(chain) - 1
+            # 只有父卡是空的（內容已在底版）、子卡自己疊得上：照疊好的結果測子卡，不退。
+            if skipped and not (child_idx in kept and all(i in empty for i in skipped)):
+                anc_conflict = next((i for i in skipped if i < child_idx and i not in empty and i not in failed), None)
+                anc_failed = next((i for i in skipped if i < child_idx and i in failed), None)
+                if anc_conflict is not None:
+                    why = f"父卡 {chain[anc_conflict]['name']} 疊不上 main（撞檔），子卡退回"
+                elif child_idx in failed:
+                    why = failed[child_idx]
+                elif child_idx in empty:
                     why = "壓合結果是空的（內容已在 main？不測也不合）"
-                fails = getattr(res, "failed", None) or {}
-                if fails:
-                    why = fails[min(fails)]
+                elif anc_failed is not None:
+                    why = f"父卡 {chain[anc_failed]['name']} {failed[anc_failed]}，子卡退回"
+                else:
+                    why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
