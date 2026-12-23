@@ -147,6 +147,7 @@ class Config:
     cycle_cut_every_s: float = 14400  # cycle.cut_every_s：離上次切版多久就切
     cycle_wip_cap: int = 20           # cycle.wip_cap：main 領先 stable 幾張卡就切版（WIP 上限共用）
     cycle_midsync_s: float = 14400    # cycle.midsync_s：穩定化這麼久還沒推進、有修卡進 staging 就中途回流
+    cycle_board_token_file: str = ""   # cycle.board_token_file：週期抓紅項（_card_red_items）專用看板讀取 token 檔（沒設退回 wt_gc.board_token_file，再沒有才 source.token_file；不改 jobs.token_file）
     cycle_hook_cmd: Optional[List[str]] = None    # commands.cycle_hook：事件 JSON 從 stdin 餵進去
     wip_cap_mode: str = "off"         # policy.wip_cap：off｜dry｜on
     stable_gate_cmd: Optional[List[str]] = None   # commands.stable_gate：閘門指令，{sha} {stable} {results} 會被換掉；要印 JSON（ok、new_red、unaccepted…）
@@ -332,6 +333,7 @@ def parse(d: dict) -> Config:
         cycle_cut_every_s=(d.get("cycle") or {}).get("cut_every_s", 14400),
         cycle_wip_cap=(d.get("cycle") or {}).get("wip_cap", 20),
         cycle_midsync_s=(d.get("cycle") or {}).get("midsync_s", 14400),
+        cycle_board_token_file=os.path.expanduser(str((d.get("cycle") or {}).get("board_token_file", ""))),
         cycle_hook_cmd=cmds.get("cycle_hook"),
         wip_cap_mode=pol.get("wip_cap", "off"),
         disk_hook=_disk_hook(cmds.get("disk_hook")),
