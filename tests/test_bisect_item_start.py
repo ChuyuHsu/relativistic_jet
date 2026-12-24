@@ -47,7 +47,7 @@ class LineExecutor(FakeExecutor):
     def __init__(self, repo, items, bad, rounds=None, skip_probe=0, job_of=None):
         super().__init__(repo)
         self.items, self.bad, self.rounds = items, bad, rounds or {}
-        self.skip_probe, self.job_of, self.probe_shas = skip_probe, job_of or {}, []
+        self.skip_probe, self.job_of, self.probe_shas, self.ran = skip_probe, job_of or {}, [], []
 
     def poll(self, h):
         for c in h.job.cores:
@@ -62,8 +62,10 @@ class LineExecutor(FakeExecutor):
             if self.skip_probe > 0:
                 self.skip_probe -= 1
                 ran = {"base"}
-        with open(os.path.join(h.job.workdir, TIMES), "w", encoding="utf-8") as f:
-            f.write("".join(f"{self.job_of.get(i, i)}\t1\t2\n" for i in sorted(ran)))
+        if not h.job.only:                               # 指定項目的探測只寫報告、不寫逐項耗時檔（8+9 的 run_tests.py 就是這樣）
+            with open(os.path.join(h.job.workdir, TIMES), "w", encoding="utf-8") as f:
+                f.write("".join(f"{self.job_of.get(i, i)}\t1\t2\n" for i in sorted(ran)))
+        self.ran.append((sha, h.job.only, ran))
         reds = sorted(i for i in ran if i in self.bad and self.repo.line.index(sha) >= self.bad[i])
         return JobResult("fail" if reds else "pass", 1 if reds else 0, reds,
                          item_results=[{"item": self.job_of.get(i, ""), "result_name": i, "status": "fail" if i in reds else "pass",
@@ -141,34 +143,29 @@ class BisectItemStart(Base):
         self.assertEqual([(e["failed_items"], e["detail"]) for e in red], [(["street"], "street 之前沒有打過，找不到起點")])
 
     def test_probe_that_missed_the_item_is_not_green(self):
-        """前兩次探測沒跑到街道（整體是 pass）：不能動 lo、不能結抖動；之後量到了照樣點對人。"""
-        self.world(6, {"street": 3}, skip_probe=2)
+        """第一次探測沒跑到街道（整體是 pass）：同一個提交再排一次，不能動 lo、不能結抖動；之後量到了照樣點對人。"""
+        self.world(6, {"street": 3}, skip_probe=1)
         self.rounds_to_red("c0", "c5")
-        lo0, moved, seen = self.first["lo"], 0, 0
+        before = self.bisect()
         for _ in range(20):
-            before = self.bisect()
             self.s.tick()
-            if len(self.ex.probe_shas) > seen:
-                seen = len(self.ex.probe_shas)
-                after = self.bisect()
-                if seen <= 2 and (after is None or after["lo"] != before["lo"]):
-                    moved += 1
-                if seen >= 2:
-                    break
-        unstable = [e for e in self.events("loop_green") if e.get("unstable_items")]
-        print(f"\nJBI_CASE probe_missing moved={moved} missed={seen} unstable={len(unstable)} lo={lo0}")
-        self.assertEqual((moved, seen, unstable), (0, 2, []))
-        self.assertEqual(len(set(self.ex.probe_shas)), 1)                    # 重排的是同一個提交
+            if self.ex.probe_shas:
+                break
+        after = self.bisect()
+        moved = int(after is None or after["lo"] != before["lo"])
+        self.assertEqual((moved, len(self.ex.probe_shas)), (0, 1))
         self.settle()
-        self.assertEqual(self.culprits(), ["c3"])
+        unstable = [e for e in self.events("loop_green") if e.get("unstable_items")]
+        print(f"\nJBI_CASE probe_missing moved={moved} unstable={len(unstable)} probes={','.join(self.ex.probe_shas)}")
+        self.assertEqual(self.ex.probe_shas[0], self.ex.probe_shas[1])        # 重排的是同一個提交
+        self.assertEqual((unstable, self.culprits()), ([], ["c3"]))
 
     def test_probe_runs_only_the_red_items(self):
         self.world(9, {"street": 5})
         self.rounds_to_red("c0", "c8")
         self.settle()
-        probes = self.probe_runs()
-        ran = {r["id"]: {x[0] for x in self.con.execute("SELECT item FROM item_times WHERE run_id=?", (r["id"],))} for r in probes}
-        full = sum(1 for v in ran.values() if v != {"street"})
+        probes = [r for sha, only, r in self.ex.ran if sha in self.ex.probe_shas and only]
+        full = len(self.ex.probe_shas) - sum(1 for r in probes if r == {"street"})
         print(f"\nJBI_CASE probe_only full_gate={full} probes={len(probes)}")
         self.assertGreater(len(probes), 0)
         self.assertEqual(full, 0)
@@ -188,14 +185,23 @@ class BisectItemStart(Base):
         self.assertEqual((got[0][0], got[0][2]), ([f"c{i}" for i in range(3, 9)], ["c6"]))
 
     # ---------- 邊界 ----------
-    def test_three_misses_pause_like_infra(self):
-        """一直跑不到紅項：跟 infra 一樣連續 3 次暫停、發待辦，不會無限重排，也不點名。"""
-        self.world(6, {"street": 3}, skip_probe=99)
+    def test_misses_never_pause_the_queue(self):
+        """一直量不到：同一個提交試兩次就結案、不點名、loop_green 不動；連續三輪都這樣，排隊器照常派工。"""
+        self.world(9, {"a": 3, "b": 6, "d": 8}, items=("base", "a", "b", "d"), skip_probe=99)
         self.rounds_to_red("c0", "c5")
         self.settle()
-        self.assertTrue(store.is_paused(self.con))
-        self.assertEqual(len(self.probe_runs()), 3)
-        self.assertEqual((self.bisect()["lo"], self.culprits()), (-1, []))
+        self.assertEqual((self.ex.probe_shas[0], len(self.ex.probe_shas)), (self.ex.probe_shas[1], 2))
+        self.assertEqual(store.get_meta(self.con, "loop_green"), "c0")
+        for sha in ("c7", "c8"):                                             # 又兩輪，各有一項新紅，一樣量不到
+            self.one_round(sha)
+            self.ex.bisecting = {sha}
+            self.settle()
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='loop_unmeasured'").fetchone()[0]
+        tested = store.get_meta(self.con, "loop_tested")
+        print(f"\nJBI_CASE never_measured paused={int(store.is_paused(self.con))} missed={len(self.ex.probe_shas)} closed={n} last_round={tested}")
+        self.assertFalse(store.is_paused(self.con))
+        self.assertEqual((len(self.ex.probe_shas), n), (6, 3))
+        self.assertEqual((self.culprits(), tested), ([], "c8"))
 
     def test_earliest_start_wins_and_lost_item_is_left_out(self):
         """三項同一輪紅：a 起點 c3、b 起點 c1、new 從沒打過。候選從 c1 之後算，探測只帶 a、b。"""

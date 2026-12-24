@@ -561,13 +561,13 @@ class LoopMixin:
         return None
 
     def _loop_candidates(self, sha, new_red, res):
-        """每個新紅項各自找起點，候選從最早的起點算到 sha。回 (起點, 候選提交, 有起點的項, 沒起點的項, {項: 查 item_times 用的名字})。"""
+        """每個新紅項各自找起點，候選從最早的起點算到 sha。回 (起點, 候選提交, 有起點的項, 沒起點的項)。"""
         between = getattr(self.repo, "commits_between", None)
         items = sorted(new_red)
         names = {i: [i] for i in items}
         if not self._item_times_on():
             green = store.get_meta(self.con, "loop_green")
-            return green, (between(green, sha) if green and between else []), items, [], names
+            return green, (between(green, sha) if green and between else []), items, []
         for x in getattr(res, "item_results", None) or ():     # 逐項耗時檔記的是工作名，紅項是結果名：報告有對照就兩個名字都認
             i, job = x.get("result_name"), x.get("item")
             if i in names and job and job not in names[i]:
@@ -582,7 +582,7 @@ class LoopMixin:
             got = between(start, sha) if between else []
             if green is None or len(got) > len(cands):
                 green, cands = start, got
-        return green, cands, have, lost, names
+        return green, cands, have, lost
 
     def _loop_result(self, sha, res, summ=None):
         """對最新 main 的一次 gate 結果：沒有新紅就記為綠；有新紅就從「紅的那幾項上次真的打過且過了」的提交到這個 sha 二分找兇手。"""
@@ -598,7 +598,7 @@ class LoopMixin:
             self._wf_status("green", main_sha=sha, last_run_at=self.clock(), last_result="green")
             return
         store.set_meta(c, "loop_streak", "0")
-        green, cands, items, lost, names = self._loop_candidates(sha, new_red, res)
+        green, cands, items, lost = self._loop_candidates(sha, new_red, res)
         n_cands_raw = len(cands)
         cands = self._drop_docs_commits(cands)
         if n_cands_raw and not cands:
@@ -616,7 +616,7 @@ class LoopMixin:
         self._wf_status("bisecting" if len(cands) > 1 else "red", main_sha=sha, last_run_at=self.clock(),
                         last_result="red", failed_items=sorted(new_red))
         if len(cands) > 1:
-            st = {"items": items, "names": names, "cands": cands, "lo": -1, "hi": len(cands) - 1, "phase": "bisect",
+            st = {"items": items, "cands": cands, "lo": -1, "hi": len(cands) - 1, "phase": "bisect",
                   "queue": [], "red_sha": sha}
             if self.cfg.loop_triage == "code_first":
                 st["phase"] = "triage"
@@ -634,7 +634,7 @@ class LoopMixin:
         elif len(cands) == 1:
             # 只剩單一嫌疑提交也先對它自己重測一次紅項（和二分收尾同一條路：_loop_step 的 hi_ok 重測），再紅才點名、沒再紅＝抖動不開急修；
             # 一次的紅可能是偶發（機器忙、逾時類），不能單憑它就把一個提交釘成兇手
-            store.set_meta(c, "loop_bisect", json.dumps({"items": items, "names": names, "cands": cands, "lo": -1, "hi": 0,
+            store.set_meta(c, "loop_bisect", json.dumps({"items": items, "cands": cands, "lo": -1, "hi": 0,
                                                           "phase": "bisect", "queue": [], "red_sha": sha}))
 
     def _loop_suspect_idx(self, st):
@@ -660,18 +660,18 @@ class LoopMixin:
         idx = st["cands"].index(j.head_sha)
         red = bool(set(res.failed_items) & set(st["items"])) if res.status != "pass" else False
         if not red and self._item_times_on():
-            missed = [i for i in st["items"] if not self._item_ran(j.run_id, (st.get("names") or {}).get(i) or [i])]
+            got = {x.get("result_name") for x in res.item_results or ()}
+            missed = [i for i in st["items"] if i not in got]
             if missed:
-                # 紅項這次沒跑到＝沒量到，不是綠：不動 lo、不結抖動，照 infra 重排。_collect 看到這次有結果已把連續次數歸零，
-                # 所以次數記在二分狀態裡補回去；不補的話會無限重排，永遠到不了「連續 3 次就暫停」
-                n = int(st.get("unmeasured") or 0)
-                st["unmeasured"] = n + 1
+                # 報告裡沒有紅項＝沒量到，不是綠：不動 lo、不結抖動。同一個提交重排一次，還是沒有就結案不點名。
+                # 測試本身有跑起來，不算基礎設施錯誤，不碰會讓排隊器暫停的那個次數
+                if j.head_sha in st.setdefault("unmeasured", []):
+                    self._loop_unmeasured(st, j.head_sha, missed)
+                    return
+                st["unmeasured"].append(j.head_sha)
                 store.set_meta(self.con, "loop_bisect", json.dumps(st))
-                log.warning("二分探測 %s 沒跑到 %s，當沒量到、重排", j.head_sha[:9], ",".join(missed))
-                self._infra_streak = max(self._infra_streak, n)
-                self._infra_retry("loopprobe（沒跑到紅項）")
+                log.warning("二分探測 %s 的報告裡沒有 %s，同一個提交再排一次", j.head_sha[:9], ",".join(missed))
                 return
-        st["unmeasured"] = 0
         if idx == st["hi"]:
             if not red:
                 # 兇手候選（hi）自己重測沒再紅＝抖動（機器忙、偶發），不是哪個提交的錯：結案成「不穩」，不點名（JET-12）
@@ -725,6 +725,19 @@ class LoopMixin:
         store.set_meta(c, "loop_green", sha)
         store.set_meta(c, "loop_streak", "0")                    # 抖動結案不算乾淨的一輪綠
         self._wf_status("green", main_sha=sha, last_run_at=self.clock(), last_result="green")
+
+    def _loop_unmeasured(self, st, sha, missed):
+        """二分結案：同一個提交探測兩次，報告裡都沒有紅的那幾項。main 還是紅的，不推 loop_green、不點名，下一次 main 往前照常測。"""
+        c = self.con
+        store.add_info_event(c, "loop_unmeasured", None, f"背景測試：{','.join(missed)[:300]} 在 {sha[:9]} 探測兩次都沒打到，量不到，不點名")
+        store.set_meta(c, "loop_bisect", "")
+        self._wf_status("red", main_sha=st["red_sha"], last_run_at=self.clock(), last_result="red", failed_items=st["items"])
+        for rid, k in list(self.jobs.items()):               # 同時在跑的其他探測沒用了
+            if k.kind == "loopprobe":
+                try:
+                    self.executor.cancel(k.handle)
+                finally:
+                    self._release_job(rid, "cancelled")
 
     def _loop_conclude(self, st):
         c = self.con
