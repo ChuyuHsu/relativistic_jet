@@ -202,14 +202,15 @@ class SourceMixin:
     def _same_patches(self, row, ap) -> bool:
         if not hasattr(self.repo, "commit_ids"):
             return False
-        key = (row["name"], row["head_sha"], ap, self.main)
+        sbase = self._target_head_sha(row["name"]) or self.main   # FIX-JET-CHILD-CARRY：底是合入目標的頭（staging 卡跟 staging 比），不是父卡頭
+        key = (row["name"], row["head_sha"], ap, sbase)
         cache = getattr(self, "_same_cache", None)
         if cache is None or len(cache) > 500:
             cache = self._same_cache = {}
         if key not in cache:
             try:
-                head_ids = self.repo.commit_ids(row["head_sha"], self.main)
-                ap_ids = self.repo.commit_ids(ap, self.main)
+                head_ids = self.repo.commit_ids(row["head_sha"], sbase)
+                ap_ids = self.repo.commit_ids(ap, sbase)
                 cache[key] = bool(head_ids) and head_ids <= ap_ids
             except Exception:
                 cache[key] = False
@@ -257,13 +258,14 @@ class SourceMixin:
         fn = getattr(self.repo, "clean_merge_carry", None)
         if fn is None or not ap or not head or len(str(ap)) != 40:
             return False
-        key = (name, ap, head, self.main)
+        sbase = self._target_head_sha(name) or self.main   # FIX-JET-CHILD-CARRY：乾淨併的是合入目標（staging 卡併 staging），不是父卡頭
+        key = (name, ap, head, sbase)
         cache = getattr(self, "_carry_cache", None)
         if cache is None or len(cache) > 500:
             cache = self._carry_cache = {}
         if key not in cache:
             try:
-                cache[key] = fn(ap, head, self.main)
+                cache[key] = fn(ap, head, sbase)
             except Exception as e:
                 cache[key] = (False, f"git_error {e!r}"[:100])
             ok, reason = cache[key]

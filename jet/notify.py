@@ -20,7 +20,7 @@ NOTIFY_KINDS = ("rejected", "conflict", "halted", "queue_error")   # 要人處�
 MACHINE_KINDS = ("pushed", "tested_green", "tested_red", "queued", "merged", "approved", "revoked",
                  "superseded", "parent_blocked", "drop_checked", "selftest_started", "batch_started",
                  "workflow_status", "loop_red", "loop_green", "loop_culprit", "loop_triage", "loop_perf", "state_snapshot", "full_result", "idle_blocked",
-                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance", "bg_extra_red")  # 給機器看的狀態變化
+                 "conflict_early", "conflict_cleared", "approval_carried", "approval_void", "card_class", "stable_advance", "cycle", "bg_extra_red")  # 給機器看的狀態變化
 ALL_KINDS = NOTIFY_KINDS + MACHINE_KINDS
 KIND_TEXT = {
     "rejected": "被退回", "conflict": "跟 main 撞檔", "halted": "暫停待人處理", "queue_error": "排隊器出狀況",
@@ -214,6 +214,13 @@ def _enrich(con, r) -> Dict[str, Any]:
                 for k in ("state", "target", "stable_before", "refused", "new_red", "unaccepted", "lag_cards", "oldest_min",
                           "blockers", "round", "auto_accepted", "ledger_line", "error"):
                     e[k] = d.get(k)
+            if e["kind"] == "cycle":                            # TOOL-STAGING-CYCLE：週期事件（子種類改名 cycle_kind，免得蓋掉事件種類）
+                for k in ("state", "from", "why", "sha", "staging_sha", "reds", "fix_tries", "item", "tries", "files", "main",
+                          "first_pass", "full_runs", "mode", "stable_before", "midsync", "suspects", "fix_cards"):
+                    if k in d:
+                        e[k] = d.get(k)
+                e["cycle_kind"] = d.get("kind")
+                d = {"reason": " ".join(str(x) for x in (d.get("kind"), d.get("state") or d.get("item") or "", d.get("why") or "") if x)}
             if e["kind"] == "card_class":                       # 護欄檔閘門：卡的種類與碰了哪些護欄檔
                 for k in ("guard", "files", "thresholds", "count"):
                     e[k] = d.get(k)

@@ -91,7 +91,9 @@ class BatchMixin:
 
     def _select(self):
         """依順序挑最多 N 條；子一定在父後面、而且父也被選上。"""
-        rows = [r for r in store.list_branches(self.con, S.QUEUED.value) if not self._direct_docs(r)]
+        # TOOL-STAGING-BRANCH：批測只合主線；staging 卡不進批（避免誤合進 main），留給 direct_merge 路徑合進 staging
+        rows = [r for r in store.list_branches(self.con, S.QUEUED.value)
+                if not self._direct_docs(r) and not self._is_staging_card(r["name"])]
         rows = [r for r in rows if not self._blocked_by_main_red(r)]       # main 自己紅著：只有能修它的卡可以進批
         kept = []
         for r in rows:
@@ -125,6 +127,8 @@ class BatchMixin:
         c, main = self.con, self.main
         if not self._may_push():
             return                                        # 清單太舊：不開新批測（只做自測）
+        if self._stacker.pending("batch"):
+            return                                        # 疊單還在背景算
         cand = self._select()
         for r in list(cand):                              # 父卡改版、子卡沒重接：退回，不進批
             if self._stale_parent(r) or (self._src_parent(r["name"]) and
@@ -162,7 +166,9 @@ class BatchMixin:
         cand = [r for r in ok if r["name"] not in gone]
         res = None
         while cand:
-            res = self.repo.stack(main, [(r["name"], r["head_sha"]) for r in cand])
+            res = self._stack("batch", main, [(r["name"], r["head_sha"]) for r in cand])
+            if res is None:
+                return
             kept = set(res.kept)
             skipped = {cand[i]["name"] for i in range(len(cand)) if i not in kept}
             if not skipped:
@@ -280,6 +286,8 @@ class BatchMixin:
             self._finish_batch_inner(v)
 
     def _finish_batch_inner(self, v):
+        if self._stacker.pending("batch_push"):
+            return                                           # 疊單還在背景算
         b, c = self.batch, self.con
         m = v.merge_upto
         if m > 0:
@@ -318,7 +326,9 @@ class BatchMixin:
                 if not self._is_docs(files):
                     self._abort_batch("批測途中 main 被動過")
                     return
-                res = self.repo.stack(cur, [(n, h) for n, _, h in b.members[:m]])
+                res = self._stack("batch_push", cur, [(n, h) for n, _, h in b.members[:m]])
+                if res is None:
+                    return
                 if len(res.kept) != m:
                     self._abort_batch("純文件更動後重疊失敗")
                     return

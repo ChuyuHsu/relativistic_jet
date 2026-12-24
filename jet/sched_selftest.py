@@ -34,6 +34,18 @@ class SelftestMixin:
 
     RECHECK_INFRA_MAX = 2        # 同一張卡在 main 上重跑連續幾次 infra 就不再重排、直接認定自測紅
 
+    def _run_base_sha(self, j):
+        """這次工作開跑時的底（runs.base_sha）；查不到回 None。正規卡＝main 頭，staging 卡＝staging 頭。"""
+        rid = getattr(j, "run_id", None)
+        if rid:
+            try:
+                r = self.con.execute("SELECT base_sha FROM runs WHERE id=?", (rid,)).fetchone()
+                if r is not None and r["base_sha"]:
+                    return r["base_sha"]
+            except Exception:
+                pass
+        return getattr(j, "base_sha", None)
+
     def _board_prio(self, name) -> float:
         """看板清單上這張卡的優先序（數字小的先）。跟手動的 jet priority 共存：手動值（大的先）優先比，同值才看這個；
         沒有來源、清單沒帶就排最後（同為沒帶的照原順序）。"""
@@ -83,7 +95,7 @@ class SelftestMixin:
     AGING_STEP_S = 3600     # 每等這麼久，有效優先序升一級（數字減 1），免得老卡被新來的小數字卡一直插隊
 
     def _selftest_order_key(self, r, now):
-        """自測派工順序：手動 prio_override（大的先）→ HOTFIX 最先 → 看板優先序（每等 60 分鐘升一級）→ 先到先排。
+        """自測派工順序：手動 prio_override（大的先）→ HOTFIX 最先 → 底是 staging 的卡 → 看板優先序（每等 60 分鐘升一級）→ 先到先排。
         父卡規則不在這裡（子卡要等父卡綠，由 _parent_waiting／_ancestor_unproven 擋，順序不影響）。"""
         base = self._board_prio(r["name"])
         if base == float("inf"):
@@ -93,7 +105,8 @@ class SelftestMixin:
         bname = r["name"].lower()
         bname = bname[4:] if bname.startswith("dev/") else bname
         hot = 0 if bname.startswith("hotfix-") else 1   # 只認 HOTFIX- 前綴；dev/fix-loop-*（背景輪次自動修卡）走一般優先序，不插隊
-        return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
+        stg = 0 if self._is_staging_card(r["name"]) else 1   # 穩定化在等的修卡：排在一般卡前面
+        return (-r["prio_override"], hot, stg, eff, r["seen_at"], r["name"])
 
     def _selftest_reserve_units(self) -> int:
         """有已放行卡在等自測時，要留給它們的核數（池單位，跟 selftest_cores 同單位）。
@@ -135,6 +148,8 @@ class SelftestMixin:
         c = self.con
         if self._nightly_starving():
             return                                            # 每日完整層等核太久：先不派新自測，讓核空出來給它
+        if self._stacker.pending("selftest"):
+            return                                            # 疊單還在背景算
         rows = [r for r in store.list_branches(c, S.PENDING.value) if not self._direct_docs(r)]
         now = self.clock()
         rows.sort(key=lambda r: self._selftest_order_key(r, now))
@@ -173,21 +188,42 @@ class SelftestMixin:
                 self._reject_stale(r)
                 continue
             chain = self._chain(r["name"])
-            res = self.repo.stack(self.main, [(x["name"], x["head_sha"]) for x in chain])
-            if len(res.kept) != len(chain):
-                why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
-                if getattr(res, "empty", None):
+            # 底是合入目標的頭（main 或 staging），不是父卡的頭：父卡已經在 chain 裡，拿它當底會把它自己壓成空的
+            items = [(x["name"], x["head_sha"]) for x in chain]
+            res, base_sha = self._stack_selftest(self._target_head_sha(r["name"]) or self.main, items)   # base_sha＝算的時候的底
+            if res is None:
+                break                                         # 交給背景算了：好了再派，後面的卡不插隊
+            kept = set(res.kept)
+            empty = set(getattr(res, "empty", None) or ())
+            failed = getattr(res, "failed", None) or {}
+            skipped = [i for i in range(len(chain)) if i not in kept]
+            for i in skipped:
+                why_code = "empty" if i in empty else "regen" if i in failed else "conflict"
+                log.info("JET_STACK_SKIP card=%s who=%s idx=%d why=%s", r["name"], chain[i]["name"], i, why_code)
+            child_idx = len(chain) - 1
+            # 只有父卡是空的（內容已在底版）、子卡自己疊得上：照疊好的結果測子卡，不退。
+            if skipped and not (child_idx in kept and all(i in empty for i in skipped)):
+                anc_conflict = next((i for i in skipped if i < child_idx and i not in empty and i not in failed), None)
+                anc_failed = next((i for i in skipped if i < child_idx and i in failed), None)
+                if anc_conflict is not None:
+                    why = f"父卡 {chain[anc_conflict]['name']} 疊不上 main（撞檔），子卡退回"
+                elif child_idx in failed:
+                    why = failed[child_idx]
+                elif child_idx in empty:
                     why = "壓合結果是空的（內容已在 main？不測也不合）"
-                fails = getattr(res, "failed", None) or {}
-                if fails:
-                    why = fails[min(fails)]
+                elif anc_failed is not None:
+                    why = f"父卡 {chain[anc_failed]['name']} {failed[anc_failed]}，子卡退回"
+                else:
+                    why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
+                self._stack_spent(items)
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
             if not self._launch("selftest", "selftest", res.prefixes[-1], self.cfg.selftest_cores * k,
                                 self.cfg.selftest_timeout_s, branch=r["name"],
-                                base_sha=self.main, head_sha=r["head_sha"]):
+                                base_sha=base_sha, head_sha=r["head_sha"]):
                 break
+            self._stack_spent(items)
             store.apply_event(c, r["name"], Event.SELFTEST_START)
             jr = next((j for j in self.jobs.values() if j.branch == r["name"] and j.kind == "selftest"), None)
             if jr is not None:
@@ -232,7 +268,7 @@ class SelftestMixin:
         if low:
             store.add_info_event(c, "selftest_slow", j.branch,
                                  f"自測逾時，平均只用 {avg:.1f} 核（配給 {j.units} 個物理核）：加核沒用，是測項本身太慢，不加倍")
-        base = self._known_red("selftest", self.main)
+        base = self._known_red("selftest", self._run_base_sha(j) or self.main)   # staging 卡的底是 staging 頭（開跑時記在 runs.base_sha）
         self._store_items(j.run_id, res, base)
         if self._red(res, base) and self._ancestor_unproven(j.branch):
             self._wait_proven.add(j.branch)
@@ -267,17 +303,22 @@ class SelftestMixin:
             if row is None or row["state"] != S.SELFTESTING.value:
                 self._rc_wait.pop(name, None)
                 continue
-            sha = self.main
+            tbase = self._target_head_sha(name) or self.main   # 複驗的乾淨底跟自測同一條：合入目標的頭
+            sha = tbase
             if rec.get("mode") == "retry":
                 chain = self._chain(name)
-                st = self.repo.stack(self.main, [(x["name"], x["head_sha"]) for x in chain])
+                if self._stacker.pending("recheck"):
+                    continue
+                st = self._stack("recheck", tbase, [(x["name"], x["head_sha"]) for x in chain])
+                if st is None:
+                    continue                               # 疊單還在背景算
                 if len(st.kept) != len(chain):
                     self._rc_wait.pop(name, None)
                     store.apply_event(self.con, name, Event.RETRY)   # 疊不上了：回待自測，照一般流程處理
                     continue
                 sha = st.prefixes[-1]
             if self._launch("recheck", "selftest", sha, self.cfg.selftest_cores, self.cfg.selftest_timeout_s,
-                            branch=name, base_sha=self.main, only=",".join(sorted(rec["new_red"]))):
+                            branch=name, base_sha=tbase, only=",".join(sorted(rec["new_red"]))):
                 self._rc[name] = self._rc_wait.pop(name)
 
     def _on_recheck(self, j, res):
@@ -325,7 +366,7 @@ class SelftestMixin:
                         store.add_event(c, "rejected", j.branch, why)
                 return
             main_red = (set(res.failed_items) & rec["new_red"]) if res.status in ("fail", "pass") else set()
-            if rec.get("mode") != "retry" and res.status in ("pass", "fail"):
+            if rec.get("mode") != "retry" and res.status in ("pass", "fail") and not self._is_staging_card(j.branch):
                 # 在乾淨 main 上單獨重跑這些紅項：過了記一遍（湊滿兩遍清 main 紅標記），還紅歸零（下面 _declare 也會歸零）
                 self._note_main_pass(getattr(j, "base_sha", None) or self.main, set(rec.get("new_red") or ()),
                                      set(res.failed_items or ()),
@@ -339,10 +380,12 @@ class SelftestMixin:
                 except Exception:
                     pass
             gate_red = {i for i in main_red if not any(re.search(p, i) for p in pats)}
+            if gate_red and self._is_staging_card(j.branch):
+                gate_red = set()               # TOOL-STAGING-BRANCH：紅在 staging 底上，不宣告 main 自己紅、不擋主線批次
             if gate_red:                       # 只有範圍內（沒被 policy.main_red_ignore 排除）的項目才算「main 自己紅」並擋批次
                 self._declare_main_red(gate_red, j.branch)
             ignored = main_red - gate_red
-            if ignored:                        # 範圍外的：寫進這個 main 的基準（批測才不會當成新紅），但不宣告 main 紅、不擋批次
+            if ignored and not self._is_staging_card(j.branch):   # 範圍外的：寫進這個 main 的基準（批測才不會當成新紅），但不宣告 main 紅、不擋批次
                 for layer in ("gate", "selftest"):
                     b = store.get_baseline(c, self.main, layer) or set()
                     store.set_baseline(c, self.main, layer, b | ignored, copied=True)

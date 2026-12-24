@@ -153,6 +153,7 @@ class JobRunner:
         self._accepted_recovered = False                      # 看板 accepted 重收完成沒：啟動先帶 include_accepted 翻完所有 accepted 才算
         self._last_log_clean = 0.0                             # 上次刷新 log 保護快照的時間（主行程算好、背景只讀）
         self._sha_branch: Dict[str, Optional[str]] = {}        # commit 雜湊 → 所屬分支（查不到是 None）；同一 sha 只查一次
+        self._disk_waiting: set = set()                        # 正在等碟的單 id（JET_DISK_WAIT 同一單連續只印一次）
 
     @property
     def cfg(self):
@@ -209,12 +210,10 @@ class JobRunner:
             self.s.con.execute("UPDATE jetjobs SET status='interrupted', finished_at=? WHERE id=?", (self.s.clock(), r["id"]))
             if r["board_id"] and r["spec"]:                  # 看板的單不會再出現在排隊清單：自己重排一次
                 spec = json.loads(r["spec"])
-                lease = L.request(self.s.con, self.s.clock(), {"owner": f"job:{r['board_id']}"[:64], "cores": spec["cores"],
-                                                                "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
-                                                                "prio": spec["prio"], "note": spec.get("note", ""), "whole": 1 if spec.get("whole") else 0})
+                lid = self._request_lease(f"job:{r['board_id']}"[:64], spec)
                 self.s.con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
                                    "VALUES(?,?,?,'queued',?,?,?,?)", (r["name"], r["sha"], r["target_sha"], self.s.clock(),
-                                                                      r["spec"], lease["id"], r["board_id"]))
+                                                                      r["spec"], lid, r["board_id"]))
 
     def _scan(self):
         con, repo = self.s.con, self.s.repo
@@ -237,12 +236,9 @@ class JobRunner:
                 row = con.execute("SELECT * FROM jetjobs WHERE id=?", (cur.lastrowid,)).fetchone()
                 self._finish(row, "invalid", None, f"工作設定不對：{e}")
                 continue
-            lease = L.request(con, self.s.clock(), {"owner": f"jetjob:{name}"[:64], "cores": spec["cores"],
-                                                     "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
-                                                     "prio": spec["prio"], "note": spec["note"],
-                                                     "whole": 1 if spec.get("whole") else 0})
+            lid = self._request_lease(f"jetjob:{name}"[:64], spec)
             con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id) VALUES(?,?,?,'queued',?,?,?)",
-                        (name, sha, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"]))
+                        (name, sha, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lid))
         # 工作分支被推新提交或被刪：還在排的舊版本取消
         for r in list(con.execute("SELECT * FROM jetjobs WHERE status='queued'")):
             if refs.get(r["name"]) != r["sha"]:
@@ -299,13 +295,10 @@ class JobRunner:
                 self._finish(con.execute("SELECT * FROM jetjobs WHERE id=?", (cur.lastrowid,)).fetchone(),
                              "invalid", None, f"測試單不對：{e}")
                 continue
-            lease = L.request(con, self.s.clock(), {"owner": f"job:{bid}"[:64], "cores": spec["cores"],
-                                                     "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
-                                                     "prio": spec["prio"], "note": spec["note"],
-                                                     "whole": 1 if spec.get("whole") else 0})
+            lid = self._request_lease(f"job:{bid}"[:64], spec)    # 碟不夠先不租（lid=None），_maybe_start 碟夠了再租
             cur = con.execute("INSERT INTO jetjobs(name,sha,target_sha,status,queued_at,spec,lease_id,board_id) "
                               "VALUES(?,?,?,'queued',?,?,?,?)",
-                              (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lease["id"], bid))
+                              (name, target, target, self.s.clock(), json.dumps(spec, ensure_ascii=False), lid, bid))
             # 單已進本地佇列（租約已 request）：背景回報 accepted，把看板領單窗讓出來（不擋主迴圈；送不出照 report 重送）。
             # 重收的單看板本來就是 accepted，不再送（省一筆寫入）。
             if not recovering:
@@ -587,19 +580,59 @@ class JobRunner:
                 out.append(r["log_path"])
         return out
 
+    def _disk_low(self) -> Optional[str]:
+        """碟超額的原因（why_low 回的字）；沒開碟額度或碟夠回 None。"""
+        disk = getattr(self.s, "disk", None)
+        if disk is None or not disk.enabled:
+            return None
+        return disk.why_low(self.cfg.state_dir) or None
+
+    def _disk_wait_note(self, rid: int, act: str, why: str) -> None:
+        """同一單連續等碟只印第一次（TOOL-JET-DISK-WAIT-RELEASE）。"""
+        if rid in self._disk_waiting:
+            return
+        self._disk_waiting.add(rid)
+        line = f"JET_DISK_WAIT job={rid} act={act} why={why}"
+        log.warning(line)
+        print(line, flush=True)
+
+    def _lease_owner(self, r) -> str:
+        return (f"job:{r['board_id']}" if r["board_id"] else f"jetjob:{r['name']}")[:64]
+
+    def _request_lease(self, owner: str, spec: Dict[str, Any]) -> Optional[int]:
+        """碟不夠就先不租（照 scheduler 派工先看碟）：回 None，單留 queued 等下一輪 _maybe_start 再問。"""
+        if self._disk_low():
+            return None
+        return L.request(self.s.con, self.s.clock(), {"owner": owner, "cores": spec["cores"],
+                                                       "est_s": spec["est_s"], "max_s": spec["max_s"], "group": spec.get("group"),
+                                                       "prio": spec["prio"], "note": spec.get("note", ""),
+                                                       "whole": 1 if spec.get("whole") else 0})["id"]
+
     def _maybe_start(self, r):
         """租約拿到核了就把「建 worktree＋開行程」丟背景；主迴圈不等，下一輪 _collect_starts 收結果寫資料庫。"""
         con = self.s.con
+        if not r["lease_id"]:                         # 等碟中還沒租：碟夠了才租，否則留在 queued（不算 infra、不算失敗）
+            why = self._disk_low()
+            if why:
+                self._disk_wait_note(r["id"], "no_lease", why)
+                return
+            lid = self._request_lease(self._lease_owner(r), json.loads(r["spec"]))
+            if lid is not None:
+                con.execute("UPDATE jetjobs SET lease_id=? WHERE id=? AND status='queued'", (lid, r["id"]))
+                self._disk_waiting.discard(r["id"])
+            return
         lease = con.execute("SELECT * FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
         if lease is None or lease["status"] in ("cancelled", "expired", "lost", "released"):
             self._finish(r, "infra", None, f"租約沒拿到核：{lease['end_reason'] if lease else '不見了'}")
             return
         if lease["status"] != "granted":
             return
-        disk = getattr(self.s, "disk", None)
-        if disk is not None and disk.enabled and disk.why_low(self.cfg.state_dir):
-            con.execute("UPDATE leases SET heartbeat_at=? WHERE id=? AND status='granted'", (self.s.clock(), r["lease_id"]))
-            return                                    # 超額：先等清理，不開新 worktree（租約照心跳）
+        why = self._disk_low()
+        if why:                                       # 租到後碟才不夠：放掉租約、單回排隊，不拿著核空等到 deadline 變 infra
+            L._end(con, r["lease_id"], "released", self.s.clock(), "disk_wait")
+            con.execute("UPDATE jetjobs SET lease_id=NULL WHERE id=? AND status='queued'", (r["id"],))
+            self._disk_wait_note(r["id"], "release", why)
+            return
         spec = json.loads(r["spec"])
         cores = [int(x) for x in lease["cores"].split(",")]
         d = os.path.join(self.cfg.state_dir, "jetjobs", str(r["id"]))
@@ -705,6 +738,7 @@ class JobRunner:
     def _finish(self, r, status: str, rc: Optional[int], why: Optional[str]) -> None:
         con, now = self.s.con, self.s.clock()
         rid = r["id"]
+        self._disk_waiting.discard(rid)
         lf = self.logs.pop(rid, None)
         if lf:
             lf.close()

@@ -9,15 +9,18 @@ fast_forward_main、delete_branch。其餘都在自己的 work_dir 副本（一�
 """
 import contextlib
 import fnmatch
+import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Callable, ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
+log = logging.getLogger("jet")
 MIN_GIT = (2, 38)
 EMPTY_ID = "empty"  # 沒有任何改動的分支的內容指紋
 
@@ -26,6 +29,12 @@ _IDENT = {
     "GIT_AUTHOR_NAME": "jet", "GIT_AUTHOR_EMAIL": "jet@localhost",
     "GIT_COMMITTER_NAME": "jet", "GIT_COMMITTER_EMAIL": "jet@localhost",
 }
+
+
+def storable(s: str) -> str:
+    """git 輸出要存進資料庫、寫檔或當訊息送出去之前用：把 surrogateescape 留下的非 UTF-8 位元組換成「�」。
+    還要拿回去餵 git 的字串不要轉（轉了就對不到原本的檔）。"""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 class GitError(Exception):
@@ -93,6 +102,12 @@ class Repo(Protocol):
         """把遠端 branch 從 expect 快轉到 sha。不是快轉、遠端已經不是 expect 都丟 GitError。絕不 force。"""
     def delete_branch(self, name: str, expect_sha: str) -> None:
         """刪已合入的分支；sha 對不上就不刪。"""
+    def create_branch(self, sha: str, branch: str) -> None:
+        """遠端還沒有 branch 時建一條指向 sha（TOOL-STAGING-CYCLE 第一次切版）。已經有就丟 GitError，絕不 force。"""
+    def back_merge(self, src_sha: str, main_sha: str) -> Tuple[Optional[str], List[str]]:
+        """在副本裡做 `merge --no-ff src` 進 main（不碰工作目錄、不推）：回 (合併提交, [])；撞檔回 (None, 撞的檔)。"""
+    def queue_merge_count(self, base: str, head: str) -> int:
+        """base..head 第一親代上排隊器的合入提交數（訊息有「壓合自 」）。"""
 
 
 class _Worktree:
@@ -110,6 +125,7 @@ class _Worktree:
 
 
 class GitRepo:
+    regen_runs = regen_skips = 0          # 這個物件跑了／跳過幾次重產（背景疊單每份各算各的）
     PUSH_RETRY_DELAYS_S = (2, 4, 8, 16)   # 推 main 失敗後退避重試的間隔秒數：初次失敗後最多重試 4 次
 
     def __init__(self, remote: str, work_dir: str, main: str = "main",
@@ -131,6 +147,7 @@ class GitRepo:
         self.sparse_exclude: List[str] = []            # git.sparse_exclude；空＝worktree 整份檢出
         self._regen_cache: Dict[tuple, Tuple[Optional[str], str]] = {}
         self.regen_log: List[str] = []                 # 最近一次重產的輸出（乾跑印用）
+        self._init_locks()
         self._check_version()
         os.makedirs(self.work_dir, exist_ok=True)
         if not os.path.isdir(self.mirror):
@@ -151,9 +168,16 @@ class GitRepo:
         self.wt_root = os.path.join(self.work_dir, "wt")
         self.squashed_tips, self.old_tips = frozenset(), {}
         self.regen, self._regen_cache, self.regen_log = None, {}, []
+        self._init_locks()
         self._check_version()
         os.makedirs(self.work_dir, exist_ok=True)
         return self
+
+    def _init_locks(self) -> None:
+        """背景疊單跟主執行緒共用鏡像：worktree 登記表與重產快取要排隊動。"""
+        self._wt_lock = threading.Lock()
+        self._regen_lock = threading.Lock()
+        self.regen_dirs: set = set()                   # 正在重產的 worktree（磁碟清理不准動）
 
     def rev(self, rev: str) -> str:
         """提交名（sha、分支名、origin/xx）→ 完整 sha。"""
@@ -172,7 +196,7 @@ class GitRepo:
         if tree is None:
             r = self._git(*self._attr(onto), "merge-tree", "--write-tree", "--name-only", "--no-messages",
                           f"--merge-base={mb}", onto, branch, check=False)
-            res["conflicts"] = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
+            res["conflicts"] = sorted({storable(x) for x in r.stdout.split("\n")[1:] if x.strip()})
             tree = self._resolve_generated(onto, branch, mb) if self.regen is not None else None
         if tree is None:
             res.update(ok=False, why="撞檔（不全在重產清單內）")
@@ -189,9 +213,9 @@ class GitRepo:
         if why:
             res.update(ok=False, why=why, final=sq)
             return res
-        changed = sorted(f for f in self._git("diff", "--name-only", "-z", sq, new).stdout.split("\0") if f) if new != sq else []
+        changed = sorted(storable(f) for f in self._git("diff", "--name-only", "-z", sq, new).stdout.split("\0") if f) if new != sq else []
         res.update(ok=True, regen=new != sq, changed=changed, final=new,
-                   stat=self._out("-c", "core.quotepath=off", "show", "--stat", "--format=%H %s", new) if new != sq else "")
+                   stat=storable(self._out("-c", "core.quotepath=off", "show", "--stat", "--format=%H %s", new)) if new != sq else "")
         return res
 
     def commits_between(self, base: str, head: str) -> List[str]:
@@ -230,7 +254,7 @@ class GitRepo:
 
     def commit_subject(self, sha: str) -> str:
         try:
-            return self._git("log", "-1", "--format=%s", sha).stdout.strip()[:200]
+            return storable(self._git("log", "-1", "--format=%s", sha).stdout.strip()[:200])
         except GitError:
             return ""
 
@@ -274,7 +298,8 @@ class GitRepo:
         # 自己一個行程群組＋逾時：卡住的 git（例如 ssh 等不到回應）整群殺掉，不會把主迴圈卡死
         t = self.timeout_s if timeout is None else timeout
         proc = subprocess.Popen(full, cwd=cwd, env=e, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, text=True, errors="surrogateescape",   # 非 UTF-8 的 diff 不丟例外、原位元組可再餵回 git
+                                start_new_session=True)
         try:
             out, err = proc.communicate(input, timeout=t)
         except subprocess.TimeoutExpired:
@@ -284,7 +309,7 @@ class GitRepo:
                 pass
             proc.communicate()
             raise GitError(f"git {' '.join(args[:3])} 逾時（{t:.0f} 秒）")
-        r = subprocess.CompletedProcess(full, proc.returncode, out, err)
+        r = subprocess.CompletedProcess(full, proc.returncode, out, storable(err))   # stderr 只會進錯誤訊息
         if check and r.returncode != 0:
             raise GitError(f"git {' '.join(args[:3])} 失敗（{r.returncode}）：{r.stderr.strip()[:400]}")
         return r
@@ -402,7 +427,7 @@ class GitRepo:
     def changed_files(self, branch_sha: str, base_sha: str) -> List[str]:
         mb = self._merge_base(branch_sha, base_sha)
         out = self._git("diff", "--name-only", "-z", mb, branch_sha).stdout
-        return sorted(f for f in out.split("\0") if f)
+        return sorted(storable(f) for f in out.split("\0") if f)
 
     # ---- 合併（不碰工作目錄） ----
     def _merge_tree(self, tip: str, branch_sha: str, mb: str) -> Optional[str]:
@@ -462,7 +487,7 @@ class GitRepo:
         if r.returncode != 1:
             return []
         files = sorted({x for x in r.stdout.split("\n")[1:] if x.strip()})
-        return [f for f in files if not self._in_regen_paths(f)] or files
+        return [storable(f) for f in files if not self._in_regen_paths(f)] or [storable(f) for f in files]
 
     def _retry_plain_base(self, tip: str, branch_sha: str, used_mb: str) -> Optional[str]:
         """squashed_tips 挑出的共同祖先只對「疊卡的父被 squash」才對；分支歷史裡剛好有已合入分支的舊尖端
@@ -552,7 +577,7 @@ class GitRepo:
             if not covered:
                 files = self._still_missing(files, bsha, [tsha, main_sha], main_sha)
                 covered = not files
-        res.update(covered=covered, missing_count=len(files), missing_files=files[:max_files])
+        res.update(covered=covered, missing_count=len(files), missing_files=[storable(f) for f in files[:max_files]])
         return res
 
     def stack(self, base_sha: str, items: List[Tuple[str, str]]) -> StackResult:
@@ -596,7 +621,12 @@ class GitRepo:
             msg = f"{subject}\n\n壓合自 {b[:12]}\n"
             sq = self._out("commit-tree", tree, "-p", tip, "-m", msg, env=env)
             if getattr(self, "regen", None) is not None:
-                new_tip, why = self.regen_commit(sq, env)
+                if self._docs_only(tip, sq):
+                    self.regen_skips += 1
+                    log.info("JET_REGEN_SKIP sha=%s why=docs_only", sq[:9])
+                    new_tip, why = sq, ""
+                else:
+                    new_tip, why = self.regen_commit(sq, env)
                 if why:
                     failed[i] = why
                     continue
@@ -610,6 +640,33 @@ class GitRepo:
         return StackResult(kept, prefixes, empty, failed, regen)
 
     # ---- 重產（compose.regen） ----
+    def _docs_only(self, prev: str, sha: str) -> bool:
+        """sha 相對前一個尖端只改文件（docs/ 底下或 .md），而且沒碰重產清單：前一個尖端已經重產一致，不用再跑。"""
+        files = [f for f in self._git("diff", "--name-only", "--no-renames", "-z", prev, sha).stdout.split("\0") if f]
+        return bool(files) and all((f.startswith("docs/") or f.endswith(".md")) and not self._in_regen_paths(f) for f in files)
+
+    def carry_docs(self, old_base: str, tip: str, new_base: str) -> Optional[str]:
+        """疊在 old_base 上算好的 tip（壓合，可能再加重產），改接到 new_base 上；回新尖端，不能接回 None（呼叫端重算）。
+        只有兩個底之間的總差異是純文件（_docs_only）才接：重產結果不受影響，不用再跑。
+        訊息、作者、時間照原提交，所以接出來跟在新底上從頭疊一次一樣。只建物件，不動 ref、不開 worktree。"""
+        if not self.is_ancestor(old_base, new_base) or not self._docs_only(old_base, new_base):
+            return None
+        base_tree = prev_tree = self._out("rev-parse", f"{new_base}^{{tree}}")
+        new = new_base
+        for line in self._out("rev-list", "--reverse", "--topo-order", "--parents", tip, f"^{old_base}").splitlines():
+            c, *parents = line.split()
+            if len(parents) != 1:
+                return None
+            tree = self._merge_tree(new, c, parents[0])
+            if tree is None or tree == prev_tree:          # 撞檔，或這筆的內容新底已經有了：重算才知道該怎麼退
+                return None
+            keys = ("AUTHOR_NAME", "AUTHOR_EMAIL", "AUTHOR_DATE", "COMMITTER_NAME", "COMMITTER_EMAIL", "COMMITTER_DATE")
+            who = self._git("log", "-1", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI", c).stdout.rstrip("\n").split("\0")
+            msg = self._git("cat-file", "commit", c).stdout.partition("\n\n")[2]
+            new = self._out("commit-tree", tree, "-p", new, input=msg, env={"GIT_" + k: v for k, v in zip(keys, who)})
+            prev_tree = tree
+        return None if prev_tree == base_tree else new
+
     def _in_regen_paths(self, f: str) -> bool:
         rc = getattr(self, "regen", None)
         return rc is not None and f in rc.paths
@@ -646,17 +703,17 @@ class GitRepo:
         rc = getattr(self, "regen", None)
         if rc is None:
             return sha, ""
-        if not hasattr(self, "_regen_cache"):
-            self._regen_cache = {}
         key = (sha, tuple(rc.cmd), tuple(rc.paths), rc.message)
-        if key in self._regen_cache:
-            new, why = self._regen_cache[key]
-            return (new or sha), why
+        with self._regen_lock:
+            hit = self._regen_cache.get(key)
+        if hit is not None:
+            return (hit[0] or sha), hit[1]
+        self.regen_runs += 1
         if env is None:
             when = self._out("log", "-1", "--format=%cI", sha)
             env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
         new, why = sha, ""
-        with self.worktree(sha) as wt:
+        with self.worktree(sha) as wt, self._regen_dir(wt):
             try:
                 p = subprocess.run(list(rc.cmd), cwd=wt, capture_output=True, text=True, timeout=rc.timeout_s,
                                    start_new_session=True)
@@ -675,15 +732,24 @@ class GitRepo:
                 changed = sorted({e[3:] for e in st.split("\0") if len(e) > 3 and e[2] == " "})
                 outside = [f for f in changed if not self._in_regen_paths(f)]
                 if outside:
-                    why = "重產改到清單外的檔：" + "、".join(outside[:5])
+                    why = "重產改到清單外的檔：" + storable("、".join(outside[:5]))
                 elif changed:
                     self._git("add", "-A", "--", *changed, cwd=wt)
                     tree = self._out("write-tree", cwd=wt)
                     new = self._out("commit-tree", tree, "-p", sha, "-m", rc.message + "\n", env=env)
-        self._regen_cache[key] = (new, why)
-        if len(self._regen_cache) > 256:
-            self._regen_cache.pop(next(iter(self._regen_cache)))
+        with self._regen_lock:
+            self._regen_cache[key] = (new, why)
+            if len(self._regen_cache) > 256:
+                self._regen_cache.pop(next(iter(self._regen_cache)))
         return new, why
+
+    @contextlib.contextmanager
+    def _regen_dir(self, path: str) -> Iterator[None]:
+        self.regen_dirs.add(path)                          # 就地改：背景用的是淺拷貝，主執行緒要看得到
+        try:
+            yield
+        finally:
+            self.regen_dirs.discard(path)
 
     # ---- worktree ----
     def worktree(self, sha: str) -> "_Worktree":
@@ -691,14 +757,19 @@ class GitRepo:
             raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
         os.makedirs(self.wt_root, exist_ok=True)
         path = os.path.join(self.wt_root, uuid.uuid4().hex[:12])
-        if not self.sparse_exclude:
-            self._git("worktree", "add", "--detach", "-q", path, sha)
+        with self._wt_lock:                                # 只鎖登記；檢出檔案很久，放在鎖外面，主執行緒跟背景疊單不互等
+            self._git("worktree", "add", "--detach", "--no-checkout", "-q", path, sha)
+        try:
+            if not self.sparse_exclude:
+                self._git("reset", "-q", "--hard", cwd=path)       # worktree add 自己檢出時也是跑這個
+                return _Worktree(self, path)
+            pats = ["/*"] + ["!/%s/" % d.strip("/") for d in self.sparse_exclude]
+            self._git("sparse-checkout", "set", "--no-cone", *pats, cwd=path)
+            self._git("checkout", "-q", "--detach", sha, cwd=path)
             return _Worktree(self, path)
-        self._git("worktree", "add", "--detach", "--no-checkout", "-q", path, sha)
-        pats = ["/*"] + ["!/%s/" % d.strip("/") for d in self.sparse_exclude]
-        self._git("sparse-checkout", "set", "--no-cone", *pats, cwd=path)
-        self._git("checkout", "-q", "--detach", sha, cwd=path)
-        return _Worktree(self, path)
+        except BaseException:
+            self._remove_worktree(path)                    # 檢出一半失敗（例如碟滿）：不留半棵
+            raise
 
     def adopt_worktree(self, path: str) -> "_Worktree":
         """接管上一代留下、測試還在用的 worktree（之後離開時照常清掉）。"""
@@ -709,10 +780,9 @@ class GitRepo:
         return p.startswith(self.wt_root + os.sep) and os.path.isdir(p)
 
     def _remove_worktree(self, path: str) -> None:
-        self._git("worktree", "remove", "--force", path, check=False)
-        if os.path.exists(path):
-            shutil.rmtree(path, ignore_errors=True)
-        self._git("worktree", "prune", check=False)
+        shutil.rmtree(path, ignore_errors=True)            # 刪檔很久，放在鎖外面；登記交給 prune 清
+        with self._wt_lock:
+            self._git("worktree", "prune", check=False)
 
     def cleanup_worktrees(self, keep: Sequence[str] = ()) -> int:
         """啟動時清掉上次當掉留下的 worktree，回傳清掉幾個。keep＝被接管的工作還在用的目錄，不動。"""
@@ -724,7 +794,8 @@ class GitRepo:
                     continue
                 shutil.rmtree(os.path.join(self.wt_root, d), ignore_errors=True)
                 n += 1
-        self._git("worktree", "prune", check=False)
+        with self._wt_lock:
+            self._git("worktree", "prune", check=False)
         return n
 
     # ---- 測試工作分支（jetjob）----
@@ -742,7 +813,7 @@ class GitRepo:
         r = self._git("show", f"{sha}:{path}", check=False)
         if r.returncode != 0 or len(r.stdout) > limit:
             return None
-        return r.stdout
+        return storable(r.stdout)
 
     def write_files(self, branch: str, files: Dict[str, bytes], message: str, tries: int = 4) -> str:
         """把檔案加進（或覆蓋到）某個分支、推上去；分支不存在就新開。不 force：被搶先就重抓重做。回傳新提交。"""
@@ -836,6 +907,39 @@ class GitRepo:
                 break
             self._wait_push_retry(self.PUSH_RETRY_DELAYS_S[attempt])
         raise GitError(f"推 main 失敗：{last_err}")
+
+    def create_branch(self, sha: str, branch: str) -> None:
+        if branch == self.main:
+            raise GitError("create_branch 不准用在主線")
+        if not self._has(sha):
+            raise GitError(f"副本裡沒有這個提交：{sha[:12]}")
+        if self._remote_sha(branch) is not None:
+            raise GitError(f"遠端已經有 {branch}，不重建（要走快轉）")
+        r = self._git("push", "-q", "origin", f"{sha}:refs/heads/{branch}", check=False)   # 新分支：不帶 force
+        if r.returncode != 0:
+            raise GitError(f"建 {branch} 失敗：{r.stderr.strip()[:300]}")
+
+    def back_merge(self, src_sha: str, main_sha: str) -> Tuple[Optional[str], List[str]]:
+        r = self._git(*self._attr(main_sha), "merge-tree", "--write-tree", main_sha, src_sha, check=False)
+        if r.returncode == 1:
+            r2 = self._git(*self._attr(main_sha), "-c", "core.quotepath=off", "merge-tree", "--write-tree", "--name-only",
+                           "--no-messages", main_sha, src_sha, check=False)
+            files = sorted({storable(x) for x in r2.stdout.split("\n")[1:] if x.strip()})
+            return None, files or ["?"]
+        if r.returncode != 0:
+            raise GitError(f"merge-tree 失敗（{r.returncode}）：{r.stderr.strip()[:400]}")
+        tree = r.stdout.split()[0]
+        when = self._out("log", "-1", "--format=%cI", main_sha)
+        env = dict(_IDENT, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        msg = f"回流：staging {src_sha[:12]} 合回 main（--no-ff）\n"
+        return self._out("commit-tree", tree, "-p", main_sha, "-p", src_sha, "-m", msg, env=env), []
+
+    def queue_merge_count(self, base: str, head: str) -> int:
+        try:
+            out = self._git("log", "--first-parent", "--format=%B%x00", f"{base}..{head}").stdout
+        except GitError:
+            return 0
+        return sum(1 for m in out.split("\0") if "壓合自 " in m)
 
     def delete_branch(self, name: str, expect_sha: str) -> None:
         if name == self.main:

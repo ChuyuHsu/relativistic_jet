@@ -28,6 +28,7 @@ class Batch17Test(JobBase):
 
     def test_batch17_all_pass_and_worktrees_under_quota(self):
         self.cfg.disk_quota_mb = QUOTA_MB
+        self.cfg.disk_floor_free_mb = 0      # 量的是本測試 worktree 用量對額度；不吃跑測試那台機器整顆碟剩多少（開發機根碟常低於預設 10240 MB 保底）
         cmd = ["python3", "-c", "open('payload.bin','wb').write(b'x' * %d)" % PAYLOAD_BYTES]
         for i in range(BATCH):
             self.push_job(f"jetjob/batch{i}", {"cmd": cmd, "cores": 1, "est_s": 10})

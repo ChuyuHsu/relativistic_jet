@@ -275,15 +275,21 @@ class ParallelProbeTest(SchedBase):
 class AdoptKindsTest(SchedBase):
     """JET-16：換版接管要接背景探測（loopprobe）與每日完整層（nightly），不能只接基準；沒接的會被殺掉重排，白白丟掉十幾分鐘。"""
 
-    def _run(self, kind):
+    def _insert(self, kind, rid=9, cores="3,4", sha=None):
         import os
-        s = self.mk(workflow={"mode": "direct_merge"})
-        wd = os.path.join(self.t.name, "wd"); os.makedirs(wd, exist_ok=True)
-        log_dir = os.path.join(self.t.name, "runs", "9"); os.makedirs(log_dir, exist_ok=True)
+        sha = sha or ("c" * 40)
+        wd = os.path.join(self.t.name, f"wd{rid}"); os.makedirs(wd, exist_ok=True)
+        log_dir = os.path.join(self.t.name, "runs", str(rid)); os.makedirs(log_dir, exist_ok=True)
         open(os.path.join(log_dir, "exit.json"), "w").write("{}")          # exit.json 在：視為還活著可接管
         self.con.execute("INSERT INTO runs(id,kind,status,layer,started_at,pgid,cores,workdir,commit_sha,base_sha,log_path,report_path,timeout_s,units) "
-                         "VALUES(9,?,?,?,?,?,?,?,?,?,?,?,?,?)", (kind, "running", "gate", 1000.0, 4242, "3,4", wd, "c" * 40, "c" * 40,
-                                                                 os.path.join(log_dir, "output.log"), os.path.join(log_dir, "report.json"), 3600, 2))
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (rid, kind, "running", "gate", 1000.0, 4242, cores, wd, sha, sha,
+                                                                  os.path.join(log_dir, "output.log"), os.path.join(log_dir, "report.json"), 3600,
+                                                                  len(cores.split(","))))
+        return wd
+
+    def _run(self, kind, rid=9, cores="3,4", sha=None):
+        s = self.mk(workflow={"mode": "direct_merge"})
+        self._insert(kind, rid, cores, sha)
         self.ex.adopt = lambda job, pgid, remaining, elapsed: NS(pgid=pgid)
         return s
 
@@ -297,6 +303,38 @@ class AdoptKindsTest(SchedBase):
     def test_unknown_kind_still_not_adopted(self):
         s = self._run("recheck")                          # 複驗的記錄在記憶體裡，換版後接不起來：照舊不接（殺掉重排）
         self.assertEqual(s._adopt_runs(), {})
+
+    def test_adopt_cycle_and_subset(self):
+        """FIX-JET-ADOPT-BGEXTRA：staging 週期整輪（cycle）與子集（cycle_subset）換版都接得起來，結果進得了週期；
+        子集名單 only 沒存進資料庫，接管時從週期狀態 reds 補回（逾時那支靠它認紅項）。"""
+        s = self._run("cycle", rid=9, cores="1,2", sha="m0")
+        self.repo.stable = "m0"
+
+        def adopt(job, pgid, remaining, elapsed):
+            self.ex.live_cores.extend(job.cores)
+            return NS(job=job, left=0, pgid=pgid)
+        self.ex.adopt = adopt
+        s.stable_runner = lambda sha, cur, summary, *extra: {"ok": True}
+        store.set_meta(self.con, "cycle_state", json.dumps(
+            {"state": "FULL_TEST", "staging_sha": "m0", "reds": [], "pending": "full", "full_runs": 0, "fix_tries": {}}))
+        out = s._adopt_runs()
+        full_adopt_ok = 9 in out and out[9].kind == "cycle" and getattr(out[9], "only", None) is None
+        s._collect()                                        # 全量跑完（過）→ 進得了週期：推到 stable、回流、回累積
+        st = json.loads(store.get_meta(self.con, "cycle_state"))
+        full_result_ok = st["state"] == "ACCUMULATE" and st.get("full_runs") == 1
+        # 子集在跑時換版：接管 + only 從 reds 補回；逾時結果用補回的名單認紅項、留在穩定化
+        store.set_meta(self.con, "cycle_state", json.dumps(
+            {"state": "STABILIZE", "staging_sha": "m0", "reds": ["y", "x"], "pending": "subset", "fix_tries": {}, "full_runs": 1}))
+        wd = self._insert("cycle_subset", rid=10, cores="1,2", sha="m0")
+        self.ex.force[wd] = "timeout"
+        out2 = s._adopt_runs()
+        subset_adopt_ok = 10 in out2 and out2[10].kind == "cycle_subset" and getattr(out2[10], "only", None) == "x,y"
+        s._collect()
+        st2 = json.loads(store.get_meta(self.con, "cycle_state"))
+        subset_result_ok = st2["state"] == "STABILIZE" and st2.get("reds") == ["x", "y"]
+        ok = int(full_adopt_ok and full_result_ok and subset_adopt_ok and subset_result_ok)
+        print(f"\nADOPT_BG_TEST case=adopt_cycle ok={ok}")
+        self.assertEqual(ok, 1, (full_adopt_ok, st, subset_adopt_ok, st2))
 
 
 if __name__ == "__main__":

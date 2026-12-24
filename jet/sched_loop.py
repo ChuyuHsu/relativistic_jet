@@ -23,8 +23,8 @@ class LoopMixin:
         c = self.con
         rows = [r for r in store.list_branches(c, S.QUEUED.value) if not self._direct_docs(r)]
         rows.sort(key=lambda r: (-r["prio_override"], self._board_prio(r["name"]), r["queued_at"] or 0, r["name"]))
-        if not rows or not self._repull():
-            return
+        if not rows or self._stacker.pending("direct") or not self._repull():
+            return                                         # 疊單還在背景算：這一輪不合
         for r in rows:
             r = store.get_branch(c, r["name"])
             if r is None or r["state"] != S.QUEUED.value or r["parent"] is not None:
@@ -37,24 +37,50 @@ class LoopMixin:
                 continue                                   # 要合的版本不是放行版本：留在待處理，不合入
             if self._fresh_approved_mismatch(r):           # 合入當下現場再比一次（stack 前）
                 continue
+            # TOOL-STAGING-BRANCH：dev/stg/* 只在 STABILIZE 才收，收了合進 staging；不在穩定化印拒收行、卡留 queued
+            if self._staging_blocked(r["name"]):
+                continue
+            if self._cycle_backmerge_hold(r["name"]) or self._wip_hold(r["name"]):
+                continue                                   # TOOL-STAGING-CYCLE：回流撞檔只收 dev/backmerge-*；WIP 上限只收修卡
             main = self.repo.main_sha()
-            res = self.repo.stack(main, [(r["name"], r["head_sha"])])
+            target = self._route_target(r["name"])
+            is_stg = target != getattr(self.cfg, "main_branch", "main")
+            base = self._target_head_sha(r["name"]) if is_stg else main
+            if is_stg and not base:
+                log.info("STAGING_MERGE refused=no_remote_staging card=%s", r["name"])   # 遠端還沒建 staging：不出錯、先不合
+                continue
+            res = self._stack_direct(base, [(r["name"], r["head_sha"])])
+            if res is None:
+                return                                     # 交給背景算了：好了再合，後面的卡不插隊
             if len(res.kept) != 1:
                 why = "壓合結果是空的（內容已在 main？不合入，避免標成已合入卻沒有內容）" if getattr(res, "empty", None) else \
-                    self._stack_why(res, 0, "疊不上 main（撞檔）")
+                    self._stack_why(res, 0, "疊不上 %s（撞檔）" % target)
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "直接合入前" + why)
                 continue
             new = res.prefixes[0]
             store.apply_event(c, r["name"], Event.BATCH_START)
             try:
-                self.repo.fast_forward_main(new, main)
+                if is_stg:      # 不准 force：push_branch_ff 只快轉、遠端頭必須還是預期的 staging 頭
+                    self.repo.push_branch_ff(new, target, base)
+                else:
+                    self.repo.fast_forward_main(new, main)
             except MainMoved:
                 store.apply_event(c, r["name"], Event.BATCH_DEFERRED)
                 return
+            except Exception as e:
+                if not is_stg:
+                    raise                                  # 主線照舊：只有 MainMoved 延後，其他錯照原本往外丟（一審 1）
+                store.apply_event(c, r["name"], Event.BATCH_DEFERRED)   # 推 staging 失敗（含遠端頭已動）：下一輪重試，不硬推
+                store.add_event(c, "queue_error", r["name"], f"推 staging 失敗：{e!r}"[:300])
+                log.warning("STAGING_MERGE push_fail card=%s why=%r", r["name"], e)
+                return
             store.apply_event(c, r["name"], Event.BATCH_MERGED, merged_sha=new)
-            self._after_merge([r["name"]], new, None, main)
-            self.main = new
+            if is_stg:
+                self._after_staging_merge([r["name"]], new)
+            else:
+                self._after_merge([r["name"]], new, None, main)
+                self.main = new
 
     SNAPSHOT_MAX = 500
     SNAPSHOT_MERGED_S = 7200      # 快照裡保留最近合入的分支多久
@@ -265,6 +291,8 @@ class LoopMixin:
         """背景 loop：一次只跑一個；先處理二分，沒有二分就測最新 main（測過的 main 不重測）。"""
         if not self.cfg.loop_enabled:
             return
+        if self._cycle_round_on_staging():
+            return                            # TOOL-STAGING-CYCLE（ROUND-TARGET）：全量／穩定化期間整輪跑 staging，main 的整輪先讓出
         raw0 = store.get_meta(self.con, "loop_bisect")
         if raw0:
             try:
@@ -803,12 +831,76 @@ class LoopMixin:
             return False
         for rid in set(self.jobs) - before:
             self.jobs[rid].extra_kind = spec["kind"]
+            runs = self._bg_extra_meta("bg_extra_runs")        # {run id: 種類}：換版接管靠這張表認種類（FIX-JET-ADOPT-BGEXTRA）
+            runs[str(rid)] = spec["kind"]
+            self._bg_extra_set("bg_extra_runs", runs)
         log.info("BG_EXTRA_LAUNCH kind=%s sha=%s prio=%d only=%s n=1", spec["kind"], sha, 3, only)
         return True
+
+    BG_EXTRA_REQUEUE_MAX = 2       # 同頭同種最多重排幾次，第 3 次記 cancelled 收掉（FIX-JET-ADOPT-BGEXTRA）
+
+    def _round_unstick(self, specs) -> None:
+        """自己脫困：一輪開著、閘門已測完這個頭、沒有加項在跑也沒有在排、卻還有種類沒跑完時處理。
+
+        開著的頭就是現在的 main：把沒跑完的種類重新排一次（同頭同種最多重排 BG_EXTRA_REQUEUE_MAX 次，
+        再來一次就記成 cancelled 收掉，摘要照實寫沒跑成、不算綠）。main 已換頭：放掉這輪（清 round_open），
+        下一輪測新頭。條件不齊（閘門或加項還在跑、還有在排的、全部跑完了）什麼都不做。"""
+        if not specs:
+            return
+        op = self._round_open() if hasattr(self, "_round_open") else None
+        if op is None:
+            return
+        sha = op["sha"]
+        if store.get_meta(self.con, "loop_tested") != sha:
+            return                                           # 閘門還沒測完這個頭
+        if any(j.kind == "baseline" and j.head_sha == sha for j in self.jobs.values()):
+            return                                           # 閘門還在跑
+        if self._extra_running_kinds():
+            return                                           # 加項還在跑
+        if self._bg_extra_meta("bg_extra_pending"):
+            return                                           # 還有加項在排：照常走排程，不插手
+        fin = self._bg_extra_meta("bg_extra_finished")
+        missing = [k for k in specs if fin.get(k) != sha]
+        if not missing:
+            return
+        if sha != self.main:
+            store.set_meta(self.con, "round_open", "")       # 放掉這輪，下一輪測新頭（跟「閘門沒跑成就放掉」同一個道理）
+            line = f"ROUND_UNSTICK sha={str(sha)[:9]} why=drop missing={len(missing)}"
+            log.info(line)
+            store.add_info_event(self.con, "round_unstick", None, line)
+            return
+        counts = self._bg_extra_meta("bg_extra_requeue") or {}       # {sha: {kind: 已重排次數}}
+        by_sha = counts.get(sha) if isinstance(counts.get(sha), dict) else {}
+        by_sha = dict(by_sha)
+        pend = self._bg_extra_meta("bg_extra_pending")               # 上面已確認是空的
+        last = None
+        fin_changed = False
+        for k in missing:
+            n = int(by_sha.get(k) or 0)
+            if n >= self.BG_EXTRA_REQUEUE_MAX:                       # 重排用完：記成 cancelled 收掉，讓這一輪收得掉
+                fin[k] = sha
+                fin_changed = True
+                if last is None:
+                    last = self._bg_extra_meta("bg_extra_last")
+                last[k] = {"sha": sha, "status": "cancelled", "failed_items": [], "run_id": None}
+                continue
+            by_sha[k] = n + 1
+            pend[k] = sha
+        if fin_changed:
+            self._bg_extra_set("bg_extra_finished", fin)
+            self._bg_extra_set("bg_extra_last", last)
+        if pend:
+            self._bg_extra_set("bg_extra_pending", pend)
+        counts[sha] = by_sha
+        self._bg_extra_set("bg_extra_requeue", counts)
+        line = f"ROUND_UNSTICK sha={str(sha)[:9]} why=requeue missing={len(missing)}"
+        log.info(line)
+        store.add_info_event(self.con, "round_unstick", None, line)
 
     def _extra_step(self) -> None:
         """排著的加項：頭已不是 main 的取消；是 main 的照 background 優先序開跑（有更優先的在等就讓）。"""
         specs = {e["kind"]: e for e in self._extra_specs()}
+        self._round_unstick(specs)                                  # 卡住的一輪先自己脫困（要在「沒有排著就返回」之前）
         pend = self._bg_extra_meta("bg_extra_pending")
         if not pend:
             return
@@ -839,6 +931,10 @@ class LoopMixin:
 
     def _on_bg_extra(self, rid, j, res) -> None:
         """加項跑完：逐項寫 item_results（source bg_extra:<kind>）；紅了發一則 bg_extra_red。不擋合入、不動基準與二分。"""
+        runs = self._bg_extra_meta("bg_extra_runs")        # 收到結果就從接管表拿掉這一筆
+        if str(rid) in runs:
+            del runs[str(rid)]
+            self._bg_extra_set("bg_extra_runs", runs)
         k = getattr(j, "extra_kind", None) or "unknown"
         if res.status != "cancelled":
             fin = self._bg_extra_meta("bg_extra_finished")

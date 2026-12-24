@@ -26,6 +26,8 @@ STABLE_CARDS_MAX = 60
 class StableMixin:
     def _stable_step(self, sha, res, summ=None, run_id=None) -> None:
         mode = getattr(self.cfg, "stable_advance", "off")
+        if (getattr(self.cfg, "cycle_mode", "off") or "off") != "off":
+            return                                          # TOOL-STAGING-CYCLE：週期開著時 stable 只由週期推（sched_cycle.py）
         if mode == "off" or not getattr(self.cfg, "stable_gate_cmd", None):
             return
         try:
@@ -50,16 +52,16 @@ class StableMixin:
         return {"commit": sha, "finished": res.status in ("pass", "fail"), "round": f"baseline#{run_id}" if run_id else "baseline",
                 "items": items}
 
-    def _stable_gate(self, sha, stable_sha, summary) -> dict:
+    def _stable_gate(self, sha, stable_sha, summary, extra=()) -> dict:
         runner = getattr(self, "stable_runner", None)       # 測試用：直接給結論
         if runner is not None:
-            return runner(sha, stable_sha, summary) or {}
+            return (runner(sha, stable_sha, summary, *extra) if extra else runner(sha, stable_sha, summary)) or {}
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False)
             path = f.name
         try:
             argv = [a.replace("{sha}", sha).replace("{stable}", stable_sha).replace("{results}", path)
-                    for a in self.cfg.stable_gate_cmd]
+                    for a in self.cfg.stable_gate_cmd] + list(extra)
             out = subprocess.run(argv, capture_output=True, text=True, timeout=STABLE_GATE_TIMEOUT_S, cwd=self._classify_dir())
             if out.returncode != 0:
                 return {"ok": False, "error": f"閘門指令回傳碼 {out.returncode}：{(out.stderr or out.stdout).strip()[:200]}"}
