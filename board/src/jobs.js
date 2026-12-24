@@ -96,18 +96,21 @@ export const quotaCfg = env => ({
 });
 const parse = v => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
 const r1 = x => Math.round(x * 10) / 10;
-// 一張單用掉的核心秒：跑完的用排隊器回報的秒數（沒有就用起訖時間）；在跑的算到現在；還在排的算預估（pending）。
+// 一張單用掉的核心秒：跑完的優先用排隊器回報的「實際拿到核的秒數」（leased_seconds；一次都沒拿到核的 infra 是 0、不算沒量到），
+// 沒有這個欄位的舊單照舊用回報秒數（沒有就用起訖時間）；在跑的算到現在；還在排的算預估（pending）。
 // 回 [used, pending, measured]；跑完卻沒有秒數也沒有起訖時間＝沒量到（measured=false），用預估秒數頂著算，不當 0。
 export function jobCoreSeconds(row, t) {
   const cores = Number(row.cores) || 1, est = Number(row.est) || 0;
   if (row.status === 'queued' || row.status === 'accepted') return [0, cores * est, true];
   if (row.status === 'running') return [cores * Math.max(0, t - (Number(row.started_at) || t)), 0, true];
   if (row.status === 'cancelled' && !row.started_at) return [0, 0, true];
+  const leased = row.leased_secs != null && Number.isFinite(Number(row.leased_secs)) ? Math.max(0, Number(row.leased_secs)) : null;
+  if (leased != null) return [cores * leased, 0, true];
   const secs = row.secs != null && Number.isFinite(Number(row.secs)) ? Number(row.secs)
     : (row.started_at && row.finished_at ? Math.max(0, row.finished_at - row.started_at) : null);
   return secs == null ? [cores * est, 0, false] : [cores * secs, 0, true];
 }
-const USAGE_COLS = "id, status, started_at, finished_at, json_extract(spec,'$.cores') AS cores, json_extract(spec,'$.est_s') AS est, json_extract(result,'$.seconds') AS secs, json_extract(spec,'$.group') AS grp, branch";
+const USAGE_COLS = "id, status, started_at, finished_at, json_extract(spec,'$.cores') AS cores, json_extract(spec,'$.est_s') AS est, json_extract(result,'$.seconds') AS secs, json_extract(result,'$.leased_seconds') AS leased_secs, json_extract(spec,'$.group') AS grp, branch";
 async function cardFor(db, group, branch) {
   if (group) { const c = await db.prepare('SELECT * FROM cards WHERE id=? COLLATE NOCASE').bind(String(group)).first(); if (c) return c; }
   if (branch) { const c = await db.prepare("SELECT * FROM cards WHERE branch=? AND status!='dropped' ORDER BY created_at DESC LIMIT 1").bind(String(branch)).first(); if (c) return c; }

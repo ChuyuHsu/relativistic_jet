@@ -39,6 +39,14 @@ START_WORKERS = 8            # 同時在背景建幾個 worktree。開一張單�
 LOG_KEEP_S = 24 * 3600       # 測試單 log 至少留到所屬卡放行或撤回後這麼久（還沒放行就一直留，見 _job_resolved_at）
 
 
+def _leased_seconds(granted_at, ended_at, now: float) -> float:
+    """實際拿到核的秒數：租約授予到放掉（ended_at 還沒寫就用 now）；沒授予過回 0。"""
+    if granted_at is None:
+        return 0
+    end = float(ended_at) if ended_at is not None else float(now)
+    return round(max(0.0, end - float(granted_at)), 1)
+
+
 def job_log_deletable(finished_at, resolved_at, now: float, keep_s: float = LOG_KEEP_S) -> bool:
     """這份 log 現在可不可以清：卡的放行／撤回／合併／放棄時間（resolved_at）已知，
     且單結束與該時間都超過保留期才可以。resolved_at 不知道（None）一律保留——寧可多留不可清掉還要用的。"""
@@ -746,12 +754,17 @@ class JobRunner:
         if wd and ctx is not None:
             files.update(_artifacts(wd, spec.get("artifacts", []), self.cfg.jobs_max_artifact_kb))
             self._pool.submit(_quiet_exit, ctx)          # 刪 worktree 也丟背景（一個約 1 秒，一批單同時跑完會卡主迴圈）
+        leased_seconds: Any = 0
         if r["lease_id"]:
+            lease_row = con.execute("SELECT granted_at, ended_at FROM leases WHERE id=?", (r["lease_id"],)).fetchone()
+            if lease_row is not None:
+                leased_seconds = _leased_seconds(lease_row["granted_at"], lease_row["ended_at"], now)
             L._end(con, r["lease_id"], "released", now, "工作結束")
         started = r["started_at"]
         res = {"name": r["name"], "sha": r["sha"], "target_sha": r["target_sha"], "status": status, "exit_code": rc,
                "reason": why, "cores": r["cores"], "queued_at": r["queued_at"], "started_at": started, "finished_at": now,
-               "seconds": round(now - started, 1) if started else None, "captured": caps, "tail": tail,
+               "seconds": round(now - started, 1) if started else None, "leased_seconds": leased_seconds,
+               "captured": caps, "tail": tail,
                "artifacts": sorted(files), "cmd": spec.get("cmd"), "log_on_host": log_p}
         if r["board_id"]:
             if status not in ("cancelled", "interrupted"):

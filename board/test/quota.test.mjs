@@ -13,11 +13,11 @@ async function card(e, id) {
   await call(e, 'POST', '/api/cards', { actor: 'oh', id, title: id });
   await call(e, 'POST', '/api/claim', { id, owner: 'w', owner_thread: 'th' });
 }
-// 送一張單並讓它跑完 secs 秒
-async function ran(e, spec, secs, status = 'pass') {
+// 送一張單並讓它跑完 secs 秒（extra 併進 result；withRunning=false 模擬沒拿到核、沒回報 running 就結束的 infra）
+async function ran(e, spec, secs, status = 'pass', extra = {}, withRunning = true) {
   const r = await (await call(e, 'POST', '/api/jobs', spec)).json();
-  await call(e, 'POST', '/hooks/jobs', { id: r.id, status: 'running' }, 'h');
-  await call(e, 'POST', '/hooks/jobs', { id: r.id, status, result: secs == null ? { exit_code: 0 } : { exit_code: 0, seconds: secs } }, 'h');
+  if (withRunning) await call(e, 'POST', '/hooks/jobs', { id: r.id, status: 'running' }, 'h');
+  await call(e, 'POST', '/hooks/jobs', { id: r.id, status, result: { exit_code: 0, ...(secs == null ? {} : { seconds: secs }), ...extra } }, 'h');
   return r;
 }
 const usage = async (e, id) => (await call(e, 'GET', `/api/usage?card=${id}`, undefined, 'rd')).json();
@@ -75,6 +75,28 @@ test('沒量到不算 0：跑完卻沒有秒數也沒有起訖時間的單，用
   assert.deepEqual(jobCoreSeconds({ status: 'queued', cores: 4, est: 60 }, 1000), [0, 240, true]);
   assert.deepEqual(jobCoreSeconds({ status: 'running', cores: 2, est: 60, started_at: 900 }, 1000), [200, 0, true]);
   assert.deepEqual(jobCoreSeconds({ status: 'cancelled', cores: 2, est: 60 }, 1000), [0, 0, true]);
+});
+
+test('TOOL-QUOTA-NO-LEASE-FREE：沒拿到核的 infra 算 0，拿到核才 infra 照租約秒數算，舊單沒新欄位照舊算', async () => {
+  assert.deepEqual(jobCoreSeconds({ status: 'infra', cores: 2, est: 300, secs: 600, leased_secs: 0, started_at: 100, finished_at: 700 }, 1000), [0, 0, true]);
+  assert.deepEqual(jobCoreSeconds({ status: 'infra', cores: 2, est: 60, secs: 999, leased_secs: 120, started_at: 100, finished_at: 1099 }, 1000), [240, 0, true]);
+  const e = mkenv(); await card(e, 'CARD-1');
+  await ran(e, { ...job, cores: 1 }, null, 'infra', { leased_seconds: 0 }, false);   // 等核逾時判 infra、一次都沒拿到核
+  let u = await usage(e, 'CARD-1');
+  assert.equal(u.used_core_min, 0); assert.equal(u.unmeasured_jobs, 0);
+  console.log(`QUOTA_TEST case=no_lease used=${u.used_core_min}`);
+  await ran(e, job, 999, 'infra', { leased_seconds: 120 });                          // 拿到核 120 秒才 infra（2 核 → 4 核心分鐘，不照 seconds 999）
+  u = await usage(e, 'CARD-1');
+  assert.equal(u.used_core_min, 4); assert.equal(u.unmeasured_jobs, 0);
+  console.log(`QUOTA_TEST case=leased_infra used=${u.used_core_min}`);
+  const e2 = mkenv(); await card(e2, 'CARD-1');
+  await ran(e2, job, 120, 'infra');                                                  // 舊單：result 沒有 leased_seconds，照 seconds 算
+  const u2 = await usage(e2, 'CARD-1');
+  const legacy = jobCoreSeconds({ status: 'infra', cores: 2, est: 60, secs: 120, started_at: 100, finished_at: 220 }, 1000);
+  const withLeased = jobCoreSeconds({ status: 'infra', cores: 2, est: 60, secs: 120, leased_secs: 120, started_at: 100, finished_at: 220 }, 1000);
+  const same = u2.used_core_min === 4 && JSON.stringify(legacy) === JSON.stringify(withLeased);
+  assert.equal(u2.used_core_min, 4); assert.equal(same, true);
+  console.log(`QUOTA_TEST case=legacy same=${same ? 1 : 0}`);
 });
 
 test('urgent 只給名單上的人：預設只記；enforce 拒收；沒設名單不檢查', async () => {
