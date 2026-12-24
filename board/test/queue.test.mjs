@@ -1013,6 +1013,19 @@ test('背景測試效能：畫面量測（FPS、繪製數）存下並出排行�
   assert.deepEqual(p.most_draw_calls.map(s => [s.item, s.avg, s.max, s.last]), [['shop_a', 275, 300, 250], ['shop_c', 260, 260, 260]]);
 });
 
+test('TOOL-JET-PERF-NOTES：loop_perf 的 notes 存下、/api/perf 回出（沒帶的是 null）', async () => {
+  const e = mkenv();
+  const notes = [{ item: 'x_item_seg3', line: 'NOTE demo_cost seg=3 sec=310.2 spawn=78' }, { item: 'x_item_seg2', line: 'NOTE demo_cost seg=2 sec=446.2 spawn=98' }];
+  await hook(e, [{ id: 'pn1', kind: 'loop_perf', main_sha: 'aaa', perf: { kind: 'baseline', result: 'green', wall_s: 600, notes } }]);
+  await hook(e, [{ id: 'pn2', kind: 'loop_perf', main_sha: 'bbb', perf: { kind: 'baseline', result: 'green', wall_s: 500 } }]);
+  const p = await (await call(e, 'GET', '/api/perf')).json();
+  try {
+    assert.equal(p.runs[0].notes, null);   // 沒帶 notes 的那輪（新到舊第一筆）回 null
+    assert.deepEqual(p.runs[1].notes, notes);
+  } catch (err) { console.log('PN_TEST case=board_roundtrip ok=0'); throw err; }
+  console.log('PN_TEST case=board_roundtrip ok=1');
+});
+
 test('放行要完整 hash：送審是完整的，放行帶短前綴就補成完整；兩邊都短就拒收', async () => {
   const e = mkenv();
   await claim(e, 'h1', 'th'); await act(e, 'h1', 'submit', { commit: SHA, actor: 'w' });
