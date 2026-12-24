@@ -94,6 +94,8 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         self.resources_ok = resources_ok or (lambda: default_resources_ok(cfg, self.disk))
         self.foreign_busy = foreign_busy
         self.pool = make_pool(cfg)
+        if hasattr(executor, "pool_cores"):
+            executor.pool_cores = set(self.pool.all)   # Executor 開工前檢查帶同一核池：整池釘住的外人行程不算占用
         from .leases import LeaseBook
         self.leases = LeaseBook(self)             # 資源池租約（外部工作宣告核數與時間）
         from .jetjobs import JobRunner
@@ -1029,9 +1031,20 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
 
     def _bad_cores(self) -> Set[int]:
         if self._bad is None:
-            bad = set(self.foreign_busy(self.pool.all, self._own_pgids()))
+            fn = self.foreign_busy
+            try:                       # 預設那支帶核池（逐行程判整池釘住）；測試注入的舊簽名假支不帶 wide_of
+                import inspect
+                params = inspect.signature(fn).parameters
+                accepts_wide = "wide_of" in params or any(
+                    q.kind == inspect.Parameter.VAR_KEYWORD for q in params.values())
+            except (TypeError, ValueError):
+                accepts_wide = False
+            if accepts_wide:
+                bad = set(fn(self.pool.all, self._own_pgids(), wide_of=self.pool.all))
+            else:
+                bad = set(fn(self.pool.all, self._own_pgids()))
             if len(bad) >= self.FOREIGN_WIDE_RATIO * len(self.pool.all):
-                bad = set()
+                bad = set()            # 加總九成那條留著：多行程合計釘住整池也視為整池釘住
             self._bad = bad
         return self._bad
 
@@ -1074,6 +1087,40 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         cores = self._acquire(ncores, "one" if one_thread else None, seg, prio=kind_prio)
         if not cores:
             return False
+        can_start = getattr(self.executor, "can_start", None)   # 假 executor 沒這支就跳過（照舊到 start 才知道）
+        if can_start is not None:
+            wt_root = getattr(self.repo, "wt_root", "")
+            check_path = wt_root if wt_root and os.path.isdir(wt_root) else getattr(self.cfg, "state_dir", "")
+            try:
+                refuse = can_start(list(cores), check_path)   # 檢出之前先問：開不起來就不白抓一份工作目錄
+            except Exception as e:
+                refuse = {"kind": "resource", "reason": str(e)}
+            if refuse is not None:
+                if isinstance(refuse, dict):
+                    why_kind = str(refuse.get("kind") or "resource")
+                    pid = refuse.get("pid", "-")
+                    comm = refuse.get("comm", "-")
+                    aff = refuse.get("aff", 0)
+                    reason = str(refuse.get("reason") or why_kind)
+                elif isinstance(refuse, (tuple, list)) and len(refuse) >= 4:
+                    why_kind, pid, comm, aff = str(refuse[0]), refuse[1], refuse[2], refuse[3]
+                    reason = str(refuse[4]) if len(refuse) > 4 else why_kind
+                else:
+                    reason = str(refuse)
+                    why_kind = "core_busy" if ("占用" in reason or "core_busy" in reason) else "resource"
+                    pid, comm, aff = "-", "-", 0
+                if why_kind not in ("core_busy", "resource"):
+                    why_kind = "core_busy" if why_kind == "core" else "resource"
+                sig = (why_kind, str(pid), str(comm), aff, reason)
+                if sig != getattr(self, "_launch_refuse_last", None):
+                    log.info("JET_LAUNCH_REFUSE kind=%s why=%s pid=%s comm=%s aff=%s",
+                             kind, why_kind, pid, comm, aff)   # 同一原因沒變不重印
+                    self._launch_refuse_last = sig
+                self.pool.release(cores)
+                self._start_fail += 1
+                if self._start_fail == 3:
+                    store.add_event(self.con, "queue_error", branch, f"工作開不起來：{reason}")
+                return False
         ctx = self.repo.worktree(sha)
         wd = ctx.__enter__()
         cur = self.con.execute(
@@ -1114,6 +1161,7 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 store.add_event(self.con, "queue_error", branch, f"工作開不起來：{e!r}")
             return False
         self._start_fail = 0
+        self._launch_refuse_last = None   # 成功開過一次：下次同原因拒絕照印
         self.con.execute("UPDATE runs SET pgid=? WHERE id=?", (getattr(handle, "pgid", None), rid))
         row = store.get_branch(self.con, branch) if branch else None
         if row is not None:      # 換版接管時要知道這次測的是哪個放行版本

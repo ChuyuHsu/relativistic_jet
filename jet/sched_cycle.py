@@ -171,7 +171,15 @@ class CycleMixin:
         n = self._wip_count()
         why = None
         if cap and n >= cap:
-            why = f"wip n={n} cap={cap}"
+            # 張數到上限要切版前，用遠端的 stable 再數一次（剛推完 stable 時本機副本可能是舊的）：
+            # 遠端數不到上限就不切（除非時間也到，那就照時間切）。
+            n = self._wip_count(remote=True)
+            if cap and n >= cap:
+                why = f"wip n={n} cap={cap}"
+            elif last is None or now - float(last) >= every:
+                why = "first_cut" if last is None else f"every {int(every)}s"
+            else:
+                return
         elif last is None or now - float(last) >= every:
             why = "first_cut" if last is None else f"every {int(every)}s"
         if why is None:
@@ -445,7 +453,15 @@ class CycleMixin:
     def _cycle_stabilize(self, st: dict) -> None:
         now = self.clock()
         mode = self._cycle_mode()
-        cur = self.repo.branch_sha(self._cycle_staging_branch()) if mode == "push" else st.get("staging_sha")
+        if mode == "push":
+            # 先看本機副本（remote_branch_sha，背景 fetch 會更新成遠端頭）：跟 staging_sha 一樣就不上網；
+            # 不一樣才上網問一次，以遠端為準——遠端說沒變就當沒事，不取消工作、不加修的次數。
+            fn = getattr(self.repo, "remote_branch_sha", None)
+            local = fn(self._cycle_staging_branch()) if fn is not None else None
+            cur = local if local is not None and local == st.get("staging_sha") \
+                else self.repo.branch_sha(self._cycle_staging_branch())
+        else:
+            cur = st.get("staging_sha")
         if cur and cur != st.get("staging_sha"):
             st["staging_sha"] = cur
             tries = st.setdefault("fix_tries", {})
@@ -563,12 +579,26 @@ class CycleMixin:
         return True
 
     # ---------- WIP 上限 ----------
-    def _wip_count(self) -> int:
+    def _stable_sha(self, branch: str, remote: bool = False):
+        """stable 的頭：remote=True 上網問（branch_sha）；平常看本機副本（remote_branch_sha），
+        repo 沒這支就退回上網問（舊行為）。"""
+        if remote:
+            return self.repo.branch_sha(branch)
+        fn = getattr(self.repo, "remote_branch_sha", None)
+        return fn(branch) if fn is not None else self.repo.branch_sha(branch)
+
+    def _wip_count(self, remote: bool = False) -> int:
         """main 領先 stable 幾張卡：stable..main 第一親代上排隊器的合入提交數（切版與 WIP 上限共用這一支）。
-        dry 不推 stable：改從上一輪「照算該推到的 stable」（virtual_stable）數起，免得 dry 一直以為超量、連續切版。"""
-        stable = self.repo.branch_sha(getattr(self.cfg, "stable_branch", "stable"))
+        dry 不推 stable：改從上一輪「照算該推到的 stable」（virtual_stable）數起，免得 dry 一直以為超量、連續切版。
+        平常看本機副本的 stable（remote_branch_sha，背景 fetch 更新，不上網）；remote=True 才上網問遠端
+        （剛推完 stable 那一下副本可能是舊的，_cycle_try_cut 要切版前用這一支重數確認）。"""
+        br = getattr(self.cfg, "stable_branch", "stable")
         if self._cycle_mode() == "dry":
-            stable = self._cycle_get().get("virtual_stable") or stable
+            stable = self._cycle_get().get("virtual_stable")
+            if stable is None:
+                stable = self._stable_sha(br, remote)
+        else:
+            stable = self._stable_sha(br, remote)
         main = self.main
         if not stable or not main or stable == main:
             return 0

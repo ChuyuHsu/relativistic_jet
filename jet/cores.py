@@ -473,16 +473,23 @@ def default_baseline() -> Set[int]:
         return online_cpus()
 
 
+FOREIGN_WIDE_RATIO = 0.9      # 單一行程綁住核池九成以上視為整池釘住，不算占用（同 scheduler.FOREIGN_WIDE_RATIO）
+
+
 def foreign_busy(cores: Iterable[int], own_pgids: Set[int], *, baseline: Optional[Set[int]] = None,
-                 include_running: bool = False, procs: Optional[List[ProcInfo]] = None) -> Set[int]:
+                 include_running: bool = False, procs: Optional[List[ProcInfo]] = None,
+                 wide_of: Optional[Iterable[int]] = None) -> Set[int]:
     """掃 /proc，找不屬於我方行程群組、而且綁在這些核上的行程，回傳被別人佔用的核。
     派工前呼叫。「綁」＝行程的可用核是基準的真子集（刻意限制過），而且跟這些核有交集；
     沒限制過的一般行程可以跑在任何核上，不算佔用。include_running=True 時，
     正在這些核上執行（狀態 R）的行程也算。核心執行緒、殭屍、自己（本行程）、
-    我方行程群組（含同工作階段）都不算外人。"""
+    我方行程群組（含同工作階段）都不算外人。
+    wide_of 給核池時，單一行程綁住核池九成以上（整池釘住，例如外面行程綁整池跑）
+    不算占用：逐行程各自判，窄釘的行程照舊算。沒給 wide_of 時行為不變（doctor、測試）。"""
     want = set(cores)
     if not want:
         return set()
+    pool = set(wide_of) if wide_of is not None else set()
     base = default_baseline() if baseline is None else set(baseline)
     me = os.getpid()
     busy: Set[int] = set()
@@ -508,6 +515,8 @@ def foreign_busy(cores: Iterable[int], own_pgids: Set[int], *, baseline: Optiona
             aff = set(os.sched_getaffinity(p.pid))
         except (OSError, AttributeError):
             continue
+        if pool and aff and aff < base and len(aff & pool) >= FOREIGN_WIDE_RATIO * len(pool):
+            continue                     # 整池釘住的行程不算占用（連 include_running 也不算）
         if aff and aff < base:
             busy |= aff & want
         if include_running and p.state == "R" and p.cpu in want:

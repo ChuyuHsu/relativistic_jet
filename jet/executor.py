@@ -289,7 +289,7 @@ class Executor:
     def __init__(self, test_cmd: Optional[List[str]] = None, min_free_mem_mb: int = 0,
                  min_free_disk_mb: int = 0, grace_s: float = 3.0,
                  baseline_cpus: Optional[Set[int]] = None, overload_cpu_ratio: float = 0.6,
-                 overload_psi: float = 20.0):
+                 overload_psi: float = 20.0, pool_cores: Optional[Set[int]] = None):
         self.overload_cpu_ratio = overload_cpu_ratio
         self.overload_psi = overload_psi
         self.test_cmd = list(test_cmd) if test_cmd else None
@@ -297,6 +297,7 @@ class Executor:
         self.min_free_disk_mb = min_free_disk_mb
         self.grace_s = grace_s
         self.baseline_cpus = baseline_cpus   # 測試用：指定「沒綁核」的基準；平常 None＝自動判斷
+        self.pool_cores = set(pool_cores) if pool_cores is not None else None   # 核池（排隊器建構時接上）：整池釘住的外人行程不算占用
         self._live: Set[Handle] = set()
         self.disk_check: Optional[Callable[[str], Optional[str]]] = None   # 有設就取代 min_free_disk_mb（看專案額度）
 
@@ -323,6 +324,69 @@ class Executor:
                 return f"可用磁碟 {d} MB，低於水位 {self.min_free_disk_mb} MB"
         return None
 
+    def _busy_detail(self, busy: Set[int], mine: Set[int]):
+        """核被占用時是誰：回 (pid, comm, aff數)。我方行程優先（給它的 pgid），
+        否則掃 /proc 找綁住這些核的外人行程（整池釘住的不算，跟 foreign_busy 同一條規則）；找不到回 ("-", "-", 0)。"""
+        def comm_of(pid) -> str:
+            try:
+                with open(f"/proc/{int(pid)}/comm", encoding="utf-8") as f:
+                    return f.read().strip() or "-"
+            except (OSError, ValueError):
+                return "-"
+        if mine:
+            for h in self._live:
+                if mine & set(h.job.cores):
+                    return h.pgid, comm_of(h.pgid), len(h.job.cores)
+        base = _cores.default_baseline() if self.baseline_cpus is None else set(self.baseline_cpus)
+        pool = set(self.pool_cores or ())
+        own = self.live_pgids()
+        plist = _cores.scan_procs()
+        by_pid = {q.pid: q for q in plist}
+        me = os.getpid()
+
+        def ours(p) -> bool:
+            q, hops = p, 0
+            while q is not None and hops < 64:
+                if q.pgrp in own or q.sid in own:
+                    return True
+                q = by_pid.get(q.ppid)
+                hops += 1
+            return False
+
+        for p in plist:
+            if p.pid == me or p.state in ("Z", "X") or p.flags & _cores.PF_KTHREAD or ours(p):
+                continue
+            try:
+                aff = set(os.sched_getaffinity(p.pid))
+            except (OSError, AttributeError):
+                continue
+            if not aff or not aff < base or not aff & busy:
+                continue
+            if pool and len(aff & pool) >= _cores.FOREIGN_WIDE_RATIO * len(pool):
+                continue                 # 整池釘住的行程不是要找的窄釘占用者
+            return p.pid, comm_of(p.pid), len(aff)
+        return "-", "-", 0
+
+    def can_start(self, cores, path: str):
+        """檢出工作目錄之前先問開不開得起來（核占用＋資源水位，跟 start 同一組檢查）。
+        可以開回 None；不行回原因 dict：{"kind": "core_busy"|"resource", "pid", "comm", "aff", "reason", "cores"}，
+        core_busy 時 cores 是被占用的核集合、pid/comm/aff 是占用者行程的編號／名字／它綁的核數。"""
+        want = set(cores or ())
+        if not want:
+            return {"kind": "resource", "pid": "-", "comm": "-", "aff": 0, "cores": set(),
+                    "reason": "工作的核清單不可為空或重複"}
+        mine = want & self.live_cores()
+        busy = mine or _cores.foreign_busy(want, self.live_pgids(), baseline=self.baseline_cpus,
+                                            wide_of=self.pool_cores)
+        if busy:
+            pid, comm, aff = self._busy_detail(busy, mine)
+            return {"kind": "core_busy", "pid": pid, "comm": comm, "aff": aff, "cores": set(busy),
+                    "reason": f"核被佔用：{sorted(busy)}"}
+        why = self.check_resources(path)
+        if why:
+            return {"kind": "resource", "pid": "-", "comm": "-", "aff": 0, "cores": set(), "reason": why}
+        return None
+
     # ------------------------------------------------------------ 開跑
     def start(self, job: Job) -> Handle:
         template = job.argv or self.test_cmd
@@ -331,15 +395,11 @@ class Executor:
         cores = set(job.cores)
         if not cores or len(cores) != len(job.cores):
             raise ExecutorError("工作的核清單不可為空或重複")
-        mine = cores & self.live_cores()
-        if mine:
-            raise CoreBusy(mine)   # 任何時刻不共用同一顆核
-        outsider = _cores.foreign_busy(cores, self.live_pgids(), baseline=self.baseline_cpus)
-        if outsider:
-            raise CoreBusy(outsider)
-        why = self.check_resources(job.workdir)
-        if why:
-            raise ResourceLow(why)
+        refuse = self.can_start(cores, job.workdir)   # 開跑前再驗一次（排隊器檢出前已問過 can_start）
+        if refuse:
+            if refuse.get("kind") == "core_busy":
+                raise CoreBusy(set(refuse.get("cores") or cores))   # 任何時刻不共用同一顆核
+            raise ResourceLow(str(refuse.get("reason") or "資源不足"))
         argv = fill_argv(template, job)
         if resolve_command(argv[0], job.workdir) is None:
             raise ExecutorError("找不到指令：%s" % argv[0])

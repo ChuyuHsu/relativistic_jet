@@ -21,6 +21,10 @@ class FakeRepo:
         self.drop_calls = []
         self.broken = set()     # (父 head, 子 head)：父不是子的祖先（子沒重新接上）
         self.remote_heads = {}  # 分支 → 遠端現在的頭（蓋掉 branches 裡的 sha，模擬「掃描後又被推新頭」）
+        self.local_heads = {}   # 分支 → 本機副本的頭（remote_branch_sha 回的）；沒設的分支照舊跟遠端頭一致
+        self.branch_sha_calls = []   # branch_sha 被叫的分支名（上網問遠端的次數記錄）
+        self.wip_by_base = {}   # queue_merge_count 依 base 回的數（沒設的 base 用 wip_n）
+        self.worktree_calls = 0        # worktree() 被叫的次數（檢出次數）
         self.staging = None     # TOOL-STAGING-BRANCH：遠端 staging 頭（None＝還沒建）；push_log_staging 記快轉推
         self.push_log_staging = []
         self.stable = None      # TOOL-STAGING-CYCLE：遠端 stable 頭（None＝沒有）；push_log 記所有快轉推
@@ -55,10 +59,15 @@ class FakeRepo:
 
     def fetch(self): pass
     def remote_branch_sha(self, branch):
+        """本機副本的頭：local_heads 有設就用它（模擬副本舊了），否則照舊跟遠端頭一致。"""
+        if branch in self.local_heads:
+            return self.local_heads[branch]
         if branch in self.remote_heads:
             return self.remote_heads[branch]
         if branch == "staging":
             return self.staging
+        if branch == "stable":
+            return self.stable
         b = self.branches.get(branch)
         return b["sha"] if b else None
 
@@ -80,9 +89,16 @@ class FakeRepo:
         raise Exception(f"FakeRepo 不支援推 {branch}")
 
     def branch_sha(self, branch):
+        """上網問遠端現在的頭（跟本機副本 local_heads 無關）。"""
+        self.branch_sha_calls.append(branch)
+        if branch in self.remote_heads:
+            return self.remote_heads[branch]
         if branch == "stable":
             return self.stable
-        return self.remote_branch_sha(branch)
+        if branch == "staging":
+            return self.staging
+        b = self.branches.get(branch)
+        return b["sha"] if b else None
 
     def create_branch(self, sha, branch):
         assert branch == "staging" and self.staging is None, "假 repo 只建 staging、而且只能建一次"
@@ -97,7 +113,7 @@ class FakeRepo:
         return f"{main}~bm", []
 
     def queue_merge_count(self, base, head):
-        return self.wip_n
+        return self.wip_by_base.get(base, self.wip_n)
 
     def commits_between(self, base, head):
         return []
@@ -147,6 +163,7 @@ class FakeRepo:
 
     @contextlib.contextmanager
     def worktree(self, sha):
+        self.worktree_calls += 1
         yield sha
 
     def stack_names_of(self, sha):
@@ -191,6 +208,10 @@ class FakeExecutor:
         self.live_cores = []
         self.once = {}   # 層 → 第一次完整跑會紅一次的項目（之後不再紅）
         self.force = {}  # commit → 強制狀態（"infra"/"timeout"）
+        self.can_start_refuse = None   # 設了就回這個拒絕原因（dict 或字串），模擬檢出前問到開不起來
+
+    def can_start(self, cores, path):
+        return self.can_start_refuse
 
     def start(self, job):
         # 核絕不共用
