@@ -33,4 +33,11 @@ JOB-ENVINVALID _env_invalid_line tests/test_jetjobs.py
 WT-GC run_once tests/test_wt_gc.py
 STAGING-CYCLE _cycle_tick tests/test_cycle.py
 STAGING-BRANCH _staging_blocked tests/test_staging_branch.py
+NONUTF8-DIFF surrogateescape tests/test_nonutf8_diff.py
+REGEN-OFFLOOP JET_STACK_DONE tests/test_regen_offloop.py
+STACK-EMPTY-WHO JET_STACK_SKIP tests/test_stack_empty_who.py
+CHILD-BASE _stack_selftest tests/test_child_base.py
+REDITEMS-TOKEN cycle_board_token_file tests/test_cycle.py
+CHILD-CARRY _target_head_sha tests/test_child_carry.py
+DIRECT-DOCS _stack_direct tests/test_direct_docs.py
 PERF-NOTES perf_notes_from_log tests/test_perf_notes.py

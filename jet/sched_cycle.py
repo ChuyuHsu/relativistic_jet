@@ -407,7 +407,9 @@ class CycleMixin:
         self._cycle_save(st)
 
     def _card_red_items(self, branch: str) -> Optional[List[str]]:
-        """看板上這條分支那張卡登記的 red_items 項目名（GET /api/cards 找 branch 相同的卡）；讀不到或沒登記回 None。"""
+        """看板上這條分支那張卡登記的 red_items 項目名（GET /api/cards 找 branch 相同的卡）；讀不到或沒登記回 None。
+        權杖檔順序：cycle.board_token_file → wt_gc.board_token_file → source.token_file（/api/cards 要讀取權限，
+        不能再借 queue 權限的 source.token_file 打頭陣）；都沒有就無權杖打，失敗照舊只印警告回 None。"""
         fetch = getattr(self, "card_red_fetch", None)              # 測試用
         if fetch is not None:
             return fetch(branch)
@@ -421,8 +423,13 @@ class CycleMixin:
             from .source import read_token
             u = urllib.parse.urlsplit(url)
             headers = {"Accept": "application/json", "User-Agent": "relativistic-jet"}
-            if src.get("token_file"):
-                headers["Authorization"] = "Bearer " + read_token(src["token_file"])
+            token_file = str(getattr(self.cfg, "cycle_board_token_file", "") or "")
+            if not token_file:
+                token_file = str(getattr(self.cfg, "wt_gc_board_token_file", "") or "")
+            if not token_file:
+                token_file = str(src.get("token_file") or "")
+            if token_file:
+                headers["Authorization"] = "Bearer " + read_token(token_file)
             req = urllib.request.Request(f"{u.scheme}://{u.netloc}/api/cards", headers=headers)
             with urllib.request.urlopen(req, timeout=float(src.get("timeout_s") or 30)) as r:
                 data = json.loads(r.read(8 << 20).decode("utf-8"))

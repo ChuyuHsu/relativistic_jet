@@ -21,7 +21,7 @@ from . import config, executor, item_results as _item_results, staging, store
 from .batch import GREEN, RED, PENDING, ladder, judge
 from .cores import CorePool, PhysicalPool, foreign_busy as _foreign_busy, own_leftovers, kill_leftovers
 from .executor import Job
-from .gitops import MainMoved
+from .gitops import MainMoved, storable
 from .leases import KIND_PRIO, PRIOS
 from .states import Event, State
 
@@ -41,6 +41,7 @@ from .sched_idle import IdleMixin
 from .sched_early import EarlyConflictMixin
 from .sched_guard import GuardMixin
 from .sched_stable import StableMixin
+from .sched_stack import StackMixin, StackWorker
 
 
 def make_pool(cfg):
@@ -76,12 +77,13 @@ def default_resources_ok(cfg, disk=None) -> bool:
 
 
 class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, DropMixin, SelftestMixin, LoopMixin, DocsMixin, BatchMixin, RelativeMixin, IdleMixin,
-                EarlyConflictMixin):
+                EarlyConflictMixin, StackMixin):
     def __init__(self, cfg, con, repo, executor, clock: Callable[[], float] = time.time,
                  resources_ok: Optional[Callable[[], bool]] = None,
                  foreign_busy=_foreign_busy, async_fetch: bool = False, source=None):
         self.cfg, self.con, self.repo, self.executor = cfg, con, repo, executor
         self._apply_regen(cfg)
+        self._stacker = StackWorker()
         self.clock = clock
         from .diskquota import DiskGuard
         self.disk = DiskGuard(cfg, getattr(repo, "wt_root", os.path.join(cfg.work_dir, "wt")), clock=clock)
@@ -212,6 +214,8 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 if not alive:
                     continue
                 kind, branch, head = r["kind"], r["branch"], r["commit_sha"]
+                extra_kind = None
+                only = None
                 if kind == "selftest":
                     row = store.get_branch(c, branch) if branch else None
                     if row is None or row["state"] != S.SELFTESTING.value:
@@ -222,6 +226,15 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                         restored[r["batch_id"]] = self._restore_batch(r["batch_id"])
                     if restored[r["batch_id"]] is None:
                         continue
+                elif kind == "bgextra":
+                    runs_map = self._bg_extra_meta("bg_extra_runs") if hasattr(self, "_bg_extra_meta") else {}
+                    extra_kind = runs_map.get(str(r["id"]))
+                    if not extra_kind:
+                        continue                      # 接管表查不到種類（舊版開跑的）：照舊不接，殺掉重排（FIX-JET-ADOPT-BGEXTRA）
+                elif kind in CYCLE_KINDS:
+                    if kind == "cycle_subset":
+                        st = self._cycle_get() if hasattr(self, "_cycle_get") else {}
+                        only = ",".join(sorted(str(x) for x in (st.get("reds") or []))) or None   # 子集名單沒存進資料庫：從週期狀態 reds 補回
                 elif kind not in ("baseline", "loopprobe", "nightly"):
                     continue                          # 背景探測（二分）與每日完整層跟基準一樣：結果靠資料庫裡的 loop_bisect／meta 接得起來（JET-16）
                 if not self.pool.reserve(cores):
@@ -231,7 +244,8 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 h = self.executor.adopt(job, r["pgid"], job.timeout_s - elapsed, elapsed)
                 out[r["id"]] = Running(h, self.repo.adopt_worktree(wd) if hasattr(self.repo, "adopt_worktree") else _NoCtx(),
                                        cores, r["id"], kind, branch, head, r["size"], r["batch_id"],
-                                       r["units"] or len(cores), r["approved_sha"], r["retest"], wd)
+                                       r["units"] or len(cores), r["approved_sha"], r["retest"], wd,
+                                       extra_kind=extra_kind, only=only)
             except Exception as e:                 # 接不起來的當沒接管，走舊辦法（殺掉重排）
                 log.warning("接管 run %s 失敗：%r", r["id"], e)
         self.jobs.update(out)
@@ -272,6 +286,7 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
 
     def handover(self):
         """換版（jet restart）：把測試留給下一代主行程，自己什麼都不殺、不等。只放掉自己的暫時資源。"""
+        self._stacker.finish_current()                   # 正在重產的那份讓它跑完，不留半路的重產行程給下一代
         self._cls_close()
         log.info("換版交接：%d 個測試留給下一代接管", len(self.jobs))
 
@@ -565,66 +580,67 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                            "pool_busy": (len(self.pool.units) - self.pool.free_count()) if phys else len(self.pool.busy),
                            "pool_total": len(self.pool.units) if phys else len(self.pool.all)})
         self._check_pool()
-        if not self._maybe_fetch():
+        if not self._step("fetch", self._maybe_fetch):
             return
-        self._sync_squashed_tips()
+        self._step("sync_squashed_tips", self._sync_squashed_tips)
         self.main = self.repo.main_sha()
         self._repulled = False
-        self._source_step()
-        self._scan()
+        self._step("source", self._source_step)
+        self._step("scan", self._scan)
         if self.source is not None:
-            self._reconcile_parents()
-        self._sweep_parents()
+            self._step("reconcile_parents", self._reconcile_parents)
+        self._step("sweep_parents", self._sweep_parents)
         if self.source is not None:
-            self._apply_source_approvals()
-            self._early_conflict_step()
-        self._guard_step()
-        self._collect()
+            self._step("apply_source_approvals", self._apply_source_approvals)
+            self._step("early_conflict", self._early_conflict_step)
+        self._step("guard", self._guard_step)
+        self._step("collect", self._collect)
         self.leases.hold_prio = PRIOS["normal"] if self._hold_elevated_kinds() else None
         _chp = self._cycle_hold_prio()      # TOOL-STAGING-CYCLE 軟搶佔：週期工作等核時，normal 以下的租約先不授予
         if _chp is not None and (self.leases.hold_prio is None or _chp < self.leases.hold_prio):
             self.leases.hold_prio = _chp
-        self.leases.step()
+        self._step("leases", self.leases.step)
         self._put("leases", self.leases.info())
-        self._disk_step()
-        self.jetjobs.step()
-        self._start_rechecks()
-        self._reap_orphans()
-        self._enforce_review_first()
+        self._step("disk", self._disk_step)
+        self._step("jetjobs", self.jetjobs.step)
+        self._step("start_rechecks", self._start_rechecks)
+        self._step("reap_orphans", self._reap_orphans)
+        self._step("enforce_review_first", self._enforce_review_first)
         self._put("guard", self._guard_info())
-        self._promote()
-        self._snapshot_step()
+        self._step("promote", self._promote)
+        self._step("snapshot", self._snapshot_step)
         if store.is_paused(self.con) or not self.resources_ok():
             return
         if not self.draining and self.cfg.workflow_mode != "direct_merge":
-            self._nightly_step()
-        self._orphan_step()
+            self._step("nightly", self._nightly_step)
+        self._step("orphan", self._orphan_step)
         if self.cfg.workflow_mode != "direct_merge":
             self._wf_status("idle", main_sha=self.main)        # 批測閘門模式：沒有背景 loop，只回報目前模式
         if self.cfg.workflow_mode == "direct_merge":
             if not self.draining:
-                self._cycle_tick()            # TOOL-STAGING-CYCLE：六步週期（off 時什麼都不做）
-                self._loop_step()
-                self._extra_step()
-                self._round_step()
-                self._direct_merge_step()
-                self._dispatch_selftests()
-                self._nightly_step()          # 完整層排在自測與閘門之後：只用空出來的核
-                self._idle_step()
+                self._step("cycle_tick", self._cycle_tick)            # TOOL-STAGING-CYCLE：六步週期（off 時什麼都不做）
+                self._step("loop", self._loop_step)
+                self._step("extra", self._extra_step)
+                self._step("round", self._round_step)
+                self._step("direct_merge", self._direct_merge_step)
+                self._step("dispatch_selftests", self._dispatch_selftests)
+                self._step("nightly", self._nightly_step)          # 完整層排在自測與閘門之後：只用空出來的核
+                self._step("idle", self._idle_step)
                 self._cycle_hold_report()
             return
         if self.draining:
             if self.batch is not None:
-                self._batch_step()
+                self._step("batch", self._batch_step)
             return
-        if not self._ensure_baseline():
+        if not self._step("ensure_baseline", self._ensure_baseline):
             return
-        self._batch_step()
-        self._dispatch_selftests()
+        self._step("batch", self._batch_step)
+        self._step("dispatch_selftests", self._dispatch_selftests)
 
     def _disk_protected(self) -> List[str]:
         """還在用的工作目錄：資料庫裡排隊中／執行中的工作、記憶體裡的執行中工作、分類用的 main 檢出。"""
         out = [j.workdir for j in self.jobs.values() if getattr(j, "workdir", None)]
+        out += list(getattr(self.repo, "regen_dirs", ()))          # 背景疊單正在重產的目錄
         for tbl in ("jetjobs", "runs"):
             try:
                 out += [r[0] for r in self.con.execute(
@@ -725,10 +741,12 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         out = [{"run": j.run_id, "kind": j.kind, "branch": j.branch, "size": j.size} for j in self.jobs.values()]
         if self.batch is not None and not out:
             out.append({"run": None, "kind": "batch", "branch": None, "size": None})
+        if self._stacker.running():
+            out.append({"run": None, "kind": "stack", "branch": None, "size": None})
         return out
 
     def idle(self) -> bool:
-        return not self.jobs and self.batch is None
+        return not self.jobs and self.batch is None and not self._stacker.running()
 
     def shutdown(self):
         """立刻停機前：殺掉所有測試行程群組、釋放核。批與狀態留給下次啟動的 recover 接續。"""
@@ -758,14 +776,20 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                 stats["new"] += 1
             elif before[name] != sha:
                 stats["changed"] += 1
-            row = store.get_branch(self.con, name)
-            if row is not None and row["state"] == S.MERGED.value and row["head_sha"] != sha:
-                self.con.execute("DELETE FROM branches WHERE name=?", (name,))
-                row = None
-            if row is None:
-                self._insert(name, sha, remote)
-            elif row["head_sha"] != sha:
-                self._updated(row, sha)
+            where = "insert"
+            try:                                             # 逐張接：一張卡算不出來只跳過它，下一輪再試，不拖住整輪
+                row = store.get_branch(self.con, name)
+                if row is not None and row["state"] == S.MERGED.value and row["head_sha"] != sha:
+                    self.con.execute("DELETE FROM branches WHERE name=?", (name,))
+                    row = None
+                if row is None:
+                    self._insert(name, sha, remote)
+                elif row["head_sha"] != sha:
+                    where = "updated"
+                    self._updated(row, sha)
+            except Exception as e:
+                log.error("JET_BRANCH_ERR branch=%s where=%s err=%s:%s", storable(name), where, type(e).__name__,
+                          storable(" ".join(str(e).split()))[:200])
         for row in store.list_branches(self.con):
             if row["name"] not in remote and row["state"] != S.MERGED.value:
                 stats["dropped"] += 1
@@ -993,7 +1017,10 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
 
     # ---------- 核 ----------
     def _own_pgids(self):
-        return {getattr(r.handle, "pgid", None) for r in self.jobs.values()} - {None}
+        own = {getattr(r.handle, "pgid", None) for r in self.jobs.values()} - {None}
+        if self._stacker.running():
+            own.add(os.getpgrp())                          # 背景重產是本行程的子孫：不當外人占核
+        return own
 
     # 外人行程把整池釘住（例如 presubmit 經 cpu_bind 綁整池 1-95）時，foreign_busy 會回整池，
     # 照字面標忙會讓所有配核全滅、整台停擺；覆蓋九成以上核池的視為 supervisor 型整池釘住，不算占用
@@ -1092,7 +1119,7 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
         if row is not None:      # 換版接管時要知道這次測的是哪個放行版本
             self.con.execute("UPDATE runs SET approved_sha=?, retest=? WHERE id=?", (row["approved_sha"], row["retest"], rid))
         self.jobs[rid] = Running(handle, ctx, cores, rid, kind, branch, head_sha or sha, size, batch_id, ncores,
-                                 row["approved_sha"] if row else None, row["retest"] if row else None, wd)
+                                 row["approved_sha"] if row else None, row["retest"] if row else None, wd, only=only)
         self._hold_note_dispatched(kind)       # 真的派出去了：逾時鎖存解除，之後再等核可重新升 hold
         return True
 
@@ -1490,35 +1517,41 @@ class Scheduler(CycleMixin, RoundMixin, SourceMixin, GuardMixin, StableMixin, Dr
                     and self._approved(r) and r["name"] not in self._blocked and not self._main_red():
                 if self._approved_sha_mismatch(r):
                     self._note_approved_mismatch(r)        # 要合的版本不是放行版本：不合，留待處理
-                else:
-                    self._merge_docs_only(r)
+                elif not self._merge_docs_only(r):
+                    break                                  # 疊單還在背景算：後面的等下一輪，順序不變
 
-    def _merge_docs_only(self, r):
+    def _merge_docs_only(self, r) -> bool:
+        """純文件直接合入。回 False＝疊單還沒算好，下一輪再來；其他（合了、退回、不該合）回 True。"""
+        if self._stacker.pending("docs"):
+            return False
         c, main = self.con, self.repo.main_sha()
         if not self._repull():
-            return
+            return True
         r = store.get_branch(c, r["name"])
         if r is None or r["state"] != S.PENDING.value or not self._approved(r) or not self._tracked_ok(r["name"]):
-            return
+            return True
         if self._approved_sha_mismatch(r):
             self._note_approved_mismatch(r)
-            return
+            return True
         if self._fresh_approved_mismatch(r):               # 合入當下現場再比一次（stack 前）
-            return
-        res = self.repo.stack(main, [(r["name"], r["head_sha"])])
+            return True
+        res = self._stack("docs", main, [(r["name"], r["head_sha"])])
+        if res is None:
+            return False
         if len(res.kept) != 1:
             why = self._stack_why(res, 0, "疊不上 main（撞檔）")
             store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
             store.add_event(c, "conflict", r["name"], "純文件" + why)
-            return
+            return True
         try:
             self.repo.fast_forward_main(res.prefixes[0], main)
         except MainMoved:
-            return
+            return True
         new = res.prefixes[0]
         self._note_docs_merge(r["name"], new, main)
         store.apply_event(c, r["name"], Event.DOCS_MERGED, merged_sha=new)
         self._after_merge([r["name"]], new, None, main_before=main)
+        return True
 
     SQUASHED_TIPS_MAX = 300
 

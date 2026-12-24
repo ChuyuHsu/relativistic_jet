@@ -95,7 +95,7 @@ class SelftestMixin:
     AGING_STEP_S = 3600     # 每等這麼久，有效優先序升一級（數字減 1），免得老卡被新來的小數字卡一直插隊
 
     def _selftest_order_key(self, r, now):
-        """自測派工順序：手動 prio_override（大的先）→ HOTFIX 最先 → 看板優先序（每等 60 分鐘升一級）→ 先到先排。
+        """自測派工順序：手動 prio_override（大的先）→ HOTFIX 最先 → 底是 staging 的卡 → 看板優先序（每等 60 分鐘升一級）→ 先到先排。
         父卡規則不在這裡（子卡要等父卡綠，由 _parent_waiting／_ancestor_unproven 擋，順序不影響）。"""
         base = self._board_prio(r["name"])
         if base == float("inf"):
@@ -105,7 +105,8 @@ class SelftestMixin:
         bname = r["name"].lower()
         bname = bname[4:] if bname.startswith("dev/") else bname
         hot = 0 if bname.startswith("hotfix-") else 1   # 只認 HOTFIX- 前綴；dev/fix-loop-*（背景輪次自動修卡）走一般優先序，不插隊
-        return (-r["prio_override"], hot, eff, r["seen_at"], r["name"])
+        stg = 0 if self._is_staging_card(r["name"]) else 1   # 穩定化在等的修卡：排在一般卡前面
+        return (-r["prio_override"], hot, stg, eff, r["seen_at"], r["name"])
 
     def _selftest_reserve_units(self) -> int:
         """有已放行卡在等自測時，要留給它們的核數（池單位，跟 selftest_cores 同單位）。
@@ -147,6 +148,8 @@ class SelftestMixin:
         c = self.con
         if self._nightly_starving():
             return                                            # 每日完整層等核太久：先不派新自測，讓核空出來給它
+        if self._stacker.pending("selftest"):
+            return                                            # 疊單還在背景算
         rows = [r for r in store.list_branches(c, S.PENDING.value) if not self._direct_docs(r)]
         now = self.clock()
         rows.sort(key=lambda r: self._selftest_order_key(r, now))
@@ -185,15 +188,34 @@ class SelftestMixin:
                 self._reject_stale(r)
                 continue
             chain = self._chain(r["name"])
-            base_sha = self._merge_base_sha(r["name"])   # TOOL-STAGING-BRANCH：staging 卡以 staging 頭為底，不是 main
-            res = self.repo.stack(base_sha, [(x["name"], x["head_sha"]) for x in chain])
-            if len(res.kept) != len(chain):
-                why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
-                if getattr(res, "empty", None):
+            # 底是合入目標的頭（main 或 staging），不是父卡的頭：父卡已經在 chain 裡，拿它當底會把它自己壓成空的
+            items = [(x["name"], x["head_sha"]) for x in chain]
+            res, base_sha = self._stack_selftest(self._target_head_sha(r["name"]) or self.main, items)   # base_sha＝算的時候的底
+            if res is None:
+                break                                         # 交給背景算了：好了再派，後面的卡不插隊
+            kept = set(res.kept)
+            empty = set(getattr(res, "empty", None) or ())
+            failed = getattr(res, "failed", None) or {}
+            skipped = [i for i in range(len(chain)) if i not in kept]
+            for i in skipped:
+                why_code = "empty" if i in empty else "regen" if i in failed else "conflict"
+                log.info("JET_STACK_SKIP card=%s who=%s idx=%d why=%s", r["name"], chain[i]["name"], i, why_code)
+            child_idx = len(chain) - 1
+            # 只有父卡是空的（內容已在底版）、子卡自己疊得上：照疊好的結果測子卡，不退。
+            if skipped and not (child_idx in kept and all(i in empty for i in skipped)):
+                anc_conflict = next((i for i in skipped if i < child_idx and i not in empty and i not in failed), None)
+                anc_failed = next((i for i in skipped if i < child_idx and i in failed), None)
+                if anc_conflict is not None:
+                    why = f"父卡 {chain[anc_conflict]['name']} 疊不上 main（撞檔），子卡退回"
+                elif child_idx in failed:
+                    why = failed[child_idx]
+                elif child_idx in empty:
                     why = "壓合結果是空的（內容已在 main？不測也不合）"
-                fails = getattr(res, "failed", None) or {}
-                if fails:
-                    why = fails[min(fails)]
+                elif anc_failed is not None:
+                    why = f"父卡 {chain[anc_failed]['name']} {failed[anc_failed]}，子卡退回"
+                else:
+                    why = "疊不上 main（撞檔）" if len(chain) == 1 else "疊不上 main 加父卡（撞檔）"
+                self._stack_spent(items)
                 store.apply_event(c, r["name"], Event.CONFLICT_MAIN, reject_reason=why)
                 store.add_event(c, "conflict", r["name"], "自測前" + why)
                 continue
@@ -201,6 +223,7 @@ class SelftestMixin:
                                 self.cfg.selftest_timeout_s, branch=r["name"],
                                 base_sha=base_sha, head_sha=r["head_sha"]):
                 break
+            self._stack_spent(items)
             store.apply_event(c, r["name"], Event.SELFTEST_START)
             jr = next((j for j in self.jobs.values() if j.branch == r["name"] and j.kind == "selftest"), None)
             if jr is not None:
@@ -280,11 +303,15 @@ class SelftestMixin:
             if row is None or row["state"] != S.SELFTESTING.value:
                 self._rc_wait.pop(name, None)
                 continue
-            tbase = self._merge_base_sha(name)   # TOOL-STAGING-BRANCH：複驗的乾淨底跟自測同一條（staging 卡對 staging 頭）
+            tbase = self._target_head_sha(name) or self.main   # 複驗的乾淨底跟自測同一條：合入目標的頭
             sha = tbase
             if rec.get("mode") == "retry":
                 chain = self._chain(name)
-                st = self.repo.stack(tbase, [(x["name"], x["head_sha"]) for x in chain])
+                if self._stacker.pending("recheck"):
+                    continue
+                st = self._stack("recheck", tbase, [(x["name"], x["head_sha"]) for x in chain])
+                if st is None:
+                    continue                               # 疊單還在背景算
                 if len(st.kept) != len(chain):
                     self._rc_wait.pop(name, None)
                     store.apply_event(self.con, name, Event.RETRY)   # 疊不上了：回待自測，照一般流程處理
