@@ -42,3 +42,4 @@ CHILD-CARRY _target_head_sha tests/test_child_carry.py
 DIRECT-DOCS _stack_direct tests/test_direct_docs.py
 PERF-NOTES perf_notes_from_log tests/test_perf_notes.py
 QUOTA-NO-LEASE-FREE _leased_seconds tests/test_jetjobs.py
+LOOP-WASTE can_start tests/test_loop_waste.py
